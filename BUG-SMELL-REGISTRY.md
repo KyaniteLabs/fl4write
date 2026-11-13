@@ -608,3 +608,11 @@ Finding shipped through the re-armed autoloop bridge-floor lane (one model call,
 cycle 4 of 60). Diff: estate receipts/cycle-4.diff; suite: full default
 run green post-apply; README re-stamped: yes. **Status:** Fixed locally
 (local-commits-only law; PR/push remains CEO-gated).
+
+> **FROZEN HISTORY.** Everything above the generated-rows marker is the
+> hand-written record and is never edited again. New rows are generated
+> from telemetry by `fl4write/failure_loop.py`, one per failure event,
+> and appended below the marker. Only `failure_loop` writes here.
+
+<!-- fl4write:generated-rows:begin -->
+## Generated failure rows (append-only, from telemetry)

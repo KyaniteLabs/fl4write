@@ -63,6 +63,20 @@ Run in shadow mode (`shadow: true`) first — findings log, nothing posts.
 Cutover checklist: 48h shadow diff reviewed → host decision recorded (always-on
 host OR explicitly accepted sleep gap) → PAT scopes enumerated + rotation set.
 
+## Failure loop (generated registry)
+
+One command runs the whole chain:
+`python3 -m fl4write.failure_loop --repo O/N --head <sha> --cmd "<failing cmd>"
+--branch <base> --config <yaml>`. It runs the command at the exact head,
+appends one scrubbed telemetry event through `fl4write.telemetry`, appends one
+generated row to [`BUG-SMELL-REGISTRY.md`](BUG-SMELL-REGISTRY.md) (the
+hand-written history above the marker is frozen), generates a regression test
+pinned to that head SHA and command, and hands the failing file to the existing
+fix lane, which writes the fix and opens the PR. `guard_refusal` events are
+record-only: they can never produce a fix that touches guard/auth/merge code.
+`--no-push` is the local and test path. See
+[`docs/FAILURE-LOOP.md`](docs/FAILURE-LOOP.md).
+
 ## Status — v0.4+ production (fleet of 130 central configs; see PILOT.md)
 
 All five review modes live (open-PR, post-merge, retro audit, ci_watch,
@@ -76,7 +90,7 @@ Current fleet state (2026-09-05; recovered [audit ledger](docs/pm-recovery/ROUND
 across GitHub + Forgejo in hourly cycles; the tier scheduler selects due repos
 (`run-cycle.sh`, hourly crontab, single-host law — LEARNINGS #17).
 
-The merged suite (exhaustive-loop candidate + main) is **1595 passing + 4 skipped** — count stamped by the doc-truth verifier run on a clean tree; hand-editing this figure is a false receipt (REVIEW LAWS 2026-09-19). (2026-10-26 restamp: +41 tests from the Layer 2 mutation lane, PR #53; the doc-truth verifier, `TestMECERound9Pins.test_readme_and_gh_wrap_laws`, computed this figure from its nested clean-tree run in CI run 195, where it failed against the stale 1554, and confirmed it in CI run 196, where it passed; not hand-declared.) (2026-10-15 restamp: +6 tests from the LAW-22 SSH-transport + cadence-preflight + local-fail-closed fix lane; verified by the doc-truth verifier, not hand-declared.) (2026-10-15 restamp 2: +24 tests from the reliability queue — signature-vote anchor determinism, honest-uncertainty confidence/ECE, FP law-note split; verified by the doc-truth verifier, not hand-declared.) (2026-10-15 reconciliation restamp: four-lineage merge tree (mainline 530005d + mini lineage e3097cd + loop 7375fad + mba docs patch), 1554 passing + 4 skipped per the doc-truth verifier's nested run; not hand-declared.)
+The merged suite (exhaustive-loop candidate + main) is **1605 passing + 4 skipped** — count stamped by the doc-truth verifier run on a clean tree; hand-editing this figure is a false receipt (REVIEW LAWS 2026-09-19). (2026-11-11 restamp: +10 from the failure loop — telemetry/row/generated-test/fix-lane/publish/guard/scrub pins plus the local end-to-end run; the doc-truth verifier's nested run reported 1605, so the count is derived, not hand-declared.) (2026-10-26 restamp: +41 tests from the Layer 2 mutation lane, PR #53; the doc-truth verifier, `TestMECERound9Pins.test_readme_and_gh_wrap_laws`, computed this figure from its nested clean-tree run in CI run 195, where it failed against the stale 1554, and confirmed it in CI run 196, where it passed; not hand-declared.) (2026-10-15 restamp: +6 tests from the LAW-22 SSH-transport + cadence-preflight + local-fail-closed fix lane; verified by the doc-truth verifier, not hand-declared.) (2026-10-15 restamp 2: +24 tests from the reliability queue — signature-vote anchor determinism, honest-uncertainty confidence/ECE, FP law-note split; verified by the doc-truth verifier, not hand-declared.) (2026-10-15 reconciliation restamp: four-lineage merge tree (mainline 530005d + mini lineage e3097cd + loop 7375fad + mba docs patch), 1554 passing + 4 skipped per the doc-truth verifier's nested run; not hand-declared.)
 
 The unmerged repair candidate at `81a97d5` passed **1039 live tests with zero
 skips**, Ruff and canonical Forgejo CI. Its default suite passed 1036 tests

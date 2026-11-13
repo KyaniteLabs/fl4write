@@ -421,7 +421,7 @@ def _run_tests(cwd: Path, config: RepoConfig) -> bool:
 
 
 def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
-                depth_used: int = 0) -> dict[str, Any]:
+                depth_used: int = 0, base: str | None = None) -> dict[str, Any]:
     """One fix attempt: rails → fetch file at PR head → model patch →
     worktree at PR head → sandboxed tests → PR. Returns a result dict.
 
@@ -669,7 +669,7 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
             if push2.returncode != 0:
                 return _finish("error", f"push failed: {push2.stderr[-100:]}")
 
-        base = _default_branch(pr.repo)
+        base = base or _default_branch(pr.repo)
         from .renderer import _md_escape_block, path_plain  # heading-safe
         # model prose; display-form paths (MECE round-5, terra F5-002)
 
