@@ -30,16 +30,38 @@ OUTPUT = (
 
 @pytest.fixture(autouse=True)
 def _telemetry_sink(tmp_path, monkeypatch):
-    """One fresh sink per test: telemetry caches the path on first use."""
-    monkeypatch.setenv("FL4WRITE_TELEMETRY", str(tmp_path / "telemetry.jsonl"))
+    """One fresh CUSTODY-CAPABLE sink per test (F1, t_1030735e): the failure
+    loop emits guard_refusal / merge_blocked custody records, which emit()
+    now refuses on a plain file sink, so the sink must look like journald to
+    emit(). Captured payloads land in a plain file read via _sink_text()."""
+    capture = tmp_path / "telemetry.jsonl"
+
+    def _send(ident, line):
+        with capture.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+    def _read(ident, max_lines=20000, timeout=30.0):
+        return capture.read_text(encoding="utf-8") if capture.exists() else ""
+
+    monkeypatch.setenv("FL4WRITE_TELEMETRY", "journald:fl4write-test")
+    monkeypatch.setattr(telemetry_module, "_send_journald", _send)
+    monkeypatch.setattr(telemetry_module, "_journal_lines", _read)
     telemetry_module._STREAM = None
+    global CAPTURE
+    CAPTURE = capture
     yield
     telemetry_module._STREAM = None
 
 
+CAPTURE: Path = Path("/nonexistent-fl4write-test-sink")
+
+
+def _sink_text() -> str:
+    return CAPTURE.read_text(encoding="utf-8")
+
+
 def _sink_events() -> list[dict]:
-    return [json.loads(line) for line in
-            Path(os.environ["FL4WRITE_TELEMETRY"]).read_text(encoding="utf-8").splitlines()]
+    return [json.loads(line) for line in _sink_text().splitlines()]
 
 
 def _event(**overrides):
@@ -53,7 +75,7 @@ def test_secret_absent_from_telemetry_and_registry(tmp_path):
     registry = tmp_path / "BUG-SMELL-REGISTRY.md"
     event = _event(registry_path=registry)
 
-    sink_text = Path(os.environ["FL4WRITE_TELEMETRY"]).read_text(encoding="utf-8")
+    sink_text = _sink_text()
     row_text = registry.read_text(encoding="utf-8")
     assert FAKE_TOKEN not in sink_text
     assert FAKE_TOKEN not in row_text
@@ -184,7 +206,7 @@ def test_local_loop_end_to_end(tmp_path, monkeypatch):
     assert event["head_sha"] == SHA and event["cmd"] == cmd
 
     registry_text = (root / "BUG-SMELL-REGISTRY.md").read_text(encoding="utf-8")
-    sink_text = Path(os.environ["FL4WRITE_TELEMETRY"]).read_text(encoding="utf-8")
+    sink_text = _sink_text()
     assert FAKE_TOKEN not in registry_text and FAKE_TOKEN not in sink_text
     assert str(Path.home()) not in registry_text  # throwaway HOME, no host path
 

@@ -50,8 +50,23 @@ def _config(*, github: bool = True, enabled: bool = True) -> RepoConfig:
 
 @pytest.fixture
 def tel(tmp_path, monkeypatch):
+    """Custody-capable test sink (F1, t_1030735e): the exhaustive lane emits
+    merge_blocked custody records at its merge gate, which emit() now refuses
+    on a file sink, so the sink must look like journald to emit(); captured
+    payloads land in a plain file the assertions read unchanged."""
     path = tmp_path / "telemetry.jsonl"
-    monkeypatch.setattr(telemetry, "_STREAM", path)
+
+    def _send(ident, line):
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+    def _read(ident, max_lines=20000, timeout=30.0):
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+    monkeypatch.setenv("FL4WRITE_TELEMETRY", "journald:fl4write-test")
+    monkeypatch.setattr(telemetry, "_send_journald", _send)
+    monkeypatch.setattr(telemetry, "_journal_lines", _read)
+    monkeypatch.setattr(telemetry, "_STREAM", None)
     return path
 
 
