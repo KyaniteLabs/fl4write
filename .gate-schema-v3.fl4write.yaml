@@ -1,0 +1,57 @@
+# Test fixture, NOT a fleet config (leading dot: the runner's shell glob and
+# the central-config census both skip dotfiles; only the pytest pathlib glob
+# picks it up — test_all_fleet_configs_load). Synthetic principals on purpose:
+# no real gate policy rides the loader PR (Security ruling 2, t_1030735e
+# comment 6347 — policy content is its own PR, PR #79). Loopback model
+# endpoint is implicitly trusted and needs no credential env.
+repo: fixture/gate-schema-v3
+forges:
+  github:
+    role: primary
+    api_base: https://api.github.com
+    token_env: FIXTURE_GATE_FORGE_TOKEN
+model:
+  endpoint: http://127.0.0.1:8908/v1/chat/completions
+  model: fixture-model
+  key_env: ''
+gate:
+  schema_version: 3
+  repo: github.com/example/project
+  merger: fixture-merger
+  approver: fixture-approver
+  repo_scope:
+    organizations:
+      github.com: example
+    additional_repositories: []
+  gates: [ci, security, code_review, adversarial, ultraqa, visual, operator_paths]
+  ci_contexts: ["ci / test (pull_request)"]
+  ci_producers:
+    "ci / test (pull_request)": forgejo-actions
+  required_paths: [src]
+  old_required_paths: []
+  visual_states: [headless]
+  freshness_seconds: 86400
+  producers:
+    ci: forgejo-actions
+    security: security
+    code_review: engineering
+    adversarial: security
+    ultraqa: product
+    visual: design
+    operator_paths: engineering
+  risk:
+    paths:
+      high: [auth/**]
+      medium: [src/**]
+      low: [docs/**]
+      additive_flagged: []
+    documentation_paths: [docs/*.md]
+    rendered_paths: []
+    low_max_lines: 200
+    medium_max_lines: 1000
+    low_max_files: 10
+  identities:
+    fixture-person: human
+    fixture-merger: agent
+    fixture-approver: agent
+  trusted_authors: []

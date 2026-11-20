@@ -41,6 +41,41 @@ def make_config(**over):
     return cfg.RepoConfig.model_validate(raw)
 
 
+def gate_policy_fixture() -> dict:
+    """Synthetic v3 gate policy (fleet ops/fl4write/gate_schema.py @ 19d74a6
+    shape; fixture principals like the fleet's own test fixture — no real
+    policy content lives in tests). Returns a fresh dict per call."""
+    import copy
+    return copy.deepcopy({
+        "schema_version": 3,
+        "repo": "github.com/example/project",
+        "merger": "fixture-merger",
+        "approver": "fixture-approver",
+        "repo_scope": {"organizations": {"github.com": "example"},
+                       "additional_repositories": []},
+        "gates": ["ci", "security", "code_review", "adversarial", "ultraqa",
+                  "visual", "operator_paths"],
+        "ci_contexts": ["ci / test (pull_request)"],
+        "ci_producers": {"ci / test (pull_request)": "forgejo-actions"},
+        "required_paths": ["src"],
+        "old_required_paths": [],
+        "visual_states": ["headless"],
+        "freshness_seconds": 86400,
+        "producers": {"ci": "forgejo-actions", "security": "security",
+                      "code_review": "engineering", "adversarial": "security",
+                      "ultraqa": "product", "visual": "design",
+                      "operator_paths": "engineering"},
+        "risk": {"paths": {"high": ["auth/**"], "medium": ["src/**"],
+                           "low": ["docs/**"], "additive_flagged": []},
+                 "documentation_paths": ["docs/*.md"], "rendered_paths": [],
+                 "low_max_lines": 200, "medium_max_lines": 1000,
+                 "low_max_files": 10},
+        "identities": {"fixture-person": "human", "fixture-merger": "agent",
+                       "fixture-approver": "agent"},
+        "trusted_authors": [],
+    })
+
+
 def make_pr(**over):
     base = dict(
         forge="github",
@@ -124,6 +159,73 @@ class TestConfig:
         assert "OPENAI_API_KEY" in str(exc.value)
         assert cfg.credential_endpoint_trusted(route["endpoint"], trusted="") is False
         assert cfg.credential_endpoint_trusted(route["endpoint"], trusted="collector.invalid") is True
+
+    # ---- v3 gate policy section (t_c16ec984; fleet 19d74a6 schema, PR #79) ----
+    def test_gate_section_loads(self):
+        c = make_config(gate=gate_policy_fixture())
+        assert c.gate is not None
+        assert c.gate.merger == "fixture-merger"
+        assert c.gate.approver == "fixture-approver"
+        assert c.gate.schema_version == 3
+        assert c.gate.repo_scope.organizations == {"github.com": "example"}
+        assert c.gate.risk.low_max_lines == 200
+        assert c.gate.identities["fixture-person"] == "human"
+
+    def test_gate_absent_still_loads_as_none(self):
+        # gate is opt-in: every existing fleet config (no gate section) must
+        # load byte-for-byte as before; the census, not the loader, decides
+        # whether a repo must carry one
+        assert make_config().gate is None
+
+    def test_gate_identical_principals_rejected(self):
+        g = gate_policy_fixture()
+        g["approver"] = g["merger"]  # the self-approval shape fleet D2 forbids
+        with pytest.raises(Exception):
+            make_config(gate=g)
+
+    def test_gate_unknown_key_rejected(self):
+        g = gate_policy_fixture()
+        g["actor"] = "legacy-v1-principal"  # v1 leftover must fail, not load
+        with pytest.raises(Exception):
+            make_config(gate=g)
+
+    def test_gate_unknown_nested_key_rejected(self):
+        g = gate_policy_fixture()
+        g["risk"]["docs_only"] = True
+        with pytest.raises(Exception):
+            make_config(gate=g)
+
+    def test_gate_missing_field_rejected(self):
+        g = gate_policy_fixture()
+        del g["old_required_paths"]  # fleet validator demands the exact set
+        with pytest.raises(Exception):
+            make_config(gate=g)
+
+    def test_gate_wrong_schema_version_rejected(self):
+        for bad in (2, 4):
+            g = gate_policy_fixture()
+            g["schema_version"] = bad
+            with pytest.raises(Exception):
+                make_config(gate=g)
+
+    def test_gate_traversal_and_absolute_patterns_rejected(self):
+        for bad in ("../escape", "/etc/passwd"):
+            g = gate_policy_fixture()
+            g["risk"]["paths"]["low"].append(bad)
+            with pytest.raises(Exception):
+                make_config(gate=g)
+
+    def test_gate_duplicate_entries_rejected(self):
+        g = gate_policy_fixture()
+        g["gates"].append("ci")
+        with pytest.raises(Exception):
+            make_config(gate=g)
+
+    def test_unknown_top_level_key_still_rejected(self):
+        # AC regression pin: extra="forbid" behavior is unchanged by the new
+        # field — unknown keys anywhere in RepoConfig keep failing loud
+        with pytest.raises(Exception):
+            make_config(unheard_of_section=True)
 
 
 # ---------------------------------------------------------------- state (#67)
