@@ -18,7 +18,7 @@ import yaml
 
 from fl4write import appauth
 from fl4write import config as cfg
-from fl4write import executor, forges, telemetry, tiers, writeguard
+from fl4write import executor, exhaustive_fix, forges, telemetry, tiers, writeguard
 
 ROOT = Path(__file__).resolve().parent.parent
 ENV_SEAMS = {
@@ -228,6 +228,59 @@ def test_personal_owner_on_the_org_forgejo_is_refused(tel, monkeypatch):
         forges.ForgejoAdapter(binding)._call("POST", "/repos/mallory/x/issues", {})
     assert calls == []
     assert excinfo.value.reason == "forgejo_owner_not_allowlisted"
+
+
+# ---------------------------------- exhaustive_fix._Forge.call (t_f883c4d0)
+def test_exhaustive_fix_forge_call_refuses_personal_repo_before_io(tel, monkeypatch):
+    """The fifth write transport gates like the other four (E1 residual).
+
+    Security's exact-head review of PR #81: ``_Forge.call`` was a write
+    transport with no writeguard choke. The pin is the same bar as the other
+    transports — OutOfBoundsWrite before the Request object exists, zero
+    sockets, exactly one ``guard_refusal`` custody event.
+    """
+    calls = _no_net(monkeypatch)
+    binding = cfg.ForgeBinding(role="primary",
+                               api_base="https://git.kyanitelabs.tech/api/v1",
+                               token_env="GHT")
+    forge = exhaustive_fix._Forge(binding, "synthetic-token")
+    with pytest.raises(writeguard.OutOfBoundsWrite) as excinfo:
+        forge.call("POST", "/repos/simongonzalezdc/x/issues", {"title": "t"})
+    assert calls == [], "refused write still opened a socket"
+    assert excinfo.value.reason == "forgejo_owner_not_allowlisted"
+    assert excinfo.value.repo == "simongonzalezdc/x"
+    assert excinfo.value.caller == "exhaustive_fix._Forge.call"
+    events = _events(tel)
+    assert len(events) == 1, f"expected exactly one guard_refusal line, got {events}"
+    assert events[0]["kind"] == "guard_refusal"
+    assert {k: events[0][k] for k in ("reason", "host", "repo", "method")} == {
+        "reason": "forgejo_owner_not_allowlisted",
+        "host": "git.kyanitelabs.tech",
+        "repo": "simongonzalezdc/x",
+        "method": "POST",
+    }
+    # D4 scrubbing on the custody wire (F1/#74 verified semantics): a
+    # >=16-char caller is redacted in telemetry; identity lives on the error.
+    assert events[0]["caller"] == "[redacted]"
+
+
+def test_exhaustive_fix_forge_call_passes_allowed_write_and_ungated_read(tel, monkeypatch):
+    """Control leg: the choke does not break legitimate traffic.
+
+    A KyaniteLabs write goes through to the transport, and a GET of a
+    personal repo stays available (the guard bounds WRITES; reads are the
+    migration/inspection path).
+    """
+    seen = _ok_net(monkeypatch)
+    binding = cfg.ForgeBinding(role="primary",
+                               api_base="https://git.kyanitelabs.tech/api/v1",
+                               token_env="GHT")
+    forge = exhaustive_fix._Forge(binding, "synthetic-token")
+    assert forge.call("POST", "/repos/KyaniteLabs/x/issues",
+                      {"title": "t"}) == {"id": 1}
+    assert forge.call("GET", "/repos/simongonzalezdc/x") == {"id": 1}
+    assert [s["method"] for s in seen] == ["POST", "GET"]
+    assert _events(tel) == []
 
 
 # ---------------------------------------------------------------- planning

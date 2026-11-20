@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .config import ForgeBinding, RepoConfig
-from . import mergepolicy
+from . import mergepolicy, writeguard
 from .fixlane import FixLaneBlocked, merge_own_pr
 
 
@@ -370,6 +370,11 @@ class _Forge:
         self.github = _is_github(binding)
 
     def call(self, method: str, path: str, data: dict | None = None) -> Any:
+        # E1 residual closed (t_f883c4d0, Security review of PR #81): this is
+        # the fifth write transport, and like the other four it must gate
+        # BEFORE the Request object exists — no socket, no token on the wire.
+        writeguard.check_forge_write(self.base, method, path,
+                                     caller="exhaustive_fix._Forge.call")
         headers = {"Accept": "application/vnd.github+json" if self.github else "application/json",
                    "Authorization": ("Bearer " if self.github else "token ") + self.token,
                    "Content-Type": "application/json", "User-Agent": "fl4write-exhaustive-fix/1"}
