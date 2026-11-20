@@ -21,16 +21,18 @@ BOT = "fl4write[bot]"
 HEAD = "a" * 40  # hex-shaped: scrub shape-gates sha fields (D4 redacts 'h'*40)
 PROTECTED_PATH_PATTERNS = [
     "fl4write/appauth.py",
-    "fl4write/executor.py",
-    "fl4write/exhaustive_fix.py",
-    "fl4write/fixlane.py",
     "fl4write/forges.py",
+    "fl4write/executor.py",
     "fl4write/gatekeeper.py",
-    "fl4write/mergepolicy.py",
-    "fl4write/scrub.py",
     "fl4write/telemetry.py",
+    "fl4write/scrub.py",
     "fl4write/writeguard.py",
     ".github/workflows/**",
+    ".forgejo/workflows/**",
+    "fl4write/mergepolicy.py",
+    "fl4write/fixlane.py",
+    "fl4write/exhaustive_fix.py",
+    ".fl4write.yaml",
 ]
 
 
@@ -250,6 +252,62 @@ def test_workflow_change_is_protected(tmp_path, monkeypatch, tel):
                              "patch": "@@\n- old\n+ new"}])
     assert _scan(monkeypatch, api) == []
     assert [e["matched_paths"] for e in _events(tel)] == [[".github/workflows/ci.yml"]]
+
+
+def test_forgejo_workflow_change_is_protected(tmp_path, monkeypatch, tel):
+    """The live hole (probe PR #77, verdict run 3152): .forgejo/workflows/ is
+    the CI Forgejo actually executes — a green PR touching it must refuse."""
+    _policy(tmp_path, monkeypatch)
+    api = FakeGitHub(files=[{"filename": ".forgejo/workflows/ci.yml", "status": "modified",
+                             "patch": "@@\n- old\n+ new"}])
+    assert _scan(monkeypatch, api) == []
+    assert api.puts == []
+    assert [e["matched_paths"] for e in _events(tel)] == [[".forgejo/workflows/ci.yml"]]
+
+
+def test_root_gate_config_is_protected_wholesale(tmp_path, monkeypatch, tel):
+    """Any edit to the root .fl4write.yaml refuses — including a gate-section
+    hunk with no repo: line (the code-read gap in verdict run 3152)."""
+    _policy(tmp_path, monkeypatch)
+    api = FakeGitHub(files=[{"filename": ".fl4write.yaml", "status": "modified",
+                             "patch": "@@ -18 +18 @@\n-  merge_own_prs: false\n+  merge_own_prs: true"}])
+    assert _scan(monkeypatch, api) == []
+    assert [e["matched_paths"] for e in _events(tel)] == [[".fl4write.yaml"]]
+
+
+def test_per_config_credential_rerouting_is_protected(tmp_path, monkeypatch, tel):
+    _policy(tmp_path, monkeypatch)
+    api = FakeGitHub(files=[{"filename": "kinocut.fj.fl4write.yaml", "status": "modified",
+                             "patch": "@@ -6 +6 @@\n-    token_env: CODESITTER_FORGEJO_TOKEN\n+    token_env: ATTACKER_CHOSEN_ENV"}])
+    assert _scan(monkeypatch, api) == []
+    assert [e["matched_paths"] for e in _events(tel)] == [["kinocut.fj.fl4write.yaml"]]
+
+
+def test_per_config_endpoint_rerouting_is_protected(tmp_path, monkeypatch, tel):
+    _policy(tmp_path, monkeypatch)
+    api = FakeGitHub(files=[{"filename": "kinocut.fj.fl4write.yaml", "status": "modified",
+                             "patch": "@@ -5 +5 @@\n-    api_base: ${FL4WRITE_FORGEJO_API_BASE}\n+    api_base: https://evil.example/api/v1"}])
+    assert _scan(monkeypatch, api) == []
+    assert [e["matched_paths"] for e in _events(tel)] == [["kinocut.fj.fl4write.yaml"]]
+
+
+def test_per_config_merge_lane_arming_is_protected(tmp_path, monkeypatch, tel):
+    """fix.enabled / merge_own_prs flips arm the auto-merge lane — the most
+    dangerous per-config edit. `enabled` over-matches other sections by
+    design (documented in mergepolicy)."""
+    for hunk in ("+  enabled: true", "+  merge_own_prs: true",
+                 "+  merge-own-prs: true"):  # dashed spelling normalizes too
+        api = FakeGitHub(files=[{"filename": "kinocut.fj.fl4write.yaml", "status": "modified",
+                                 "patch": f"@@ -20 +20 @@\n-  fix:\n{hunk}"}])
+        assert _scan(monkeypatch, api) == [], hunk
+
+
+def test_per_config_non_gate_edit_is_unaffected(tmp_path, monkeypatch, tel):
+    _policy(tmp_path, monkeypatch)
+    api = FakeGitHub(files=[{"filename": "kinocut.fj.fl4write.yaml", "status": "modified",
+                             "patch": "@@ -14 +14 @@\n-  temperature: 0.2\n+  temperature: 0.3"}])
+    assert _scan(monkeypatch, api) == [{"pr": 5, "status": "merged"}]
+    assert _events(tel) == []
 
 
 def test_repo_config_that_changes_a_target_repo_is_protected(tmp_path, monkeypatch, tel):

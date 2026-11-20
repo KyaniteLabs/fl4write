@@ -446,7 +446,8 @@ def _flow(tmp_path, monkeypatch, forge=_FakeForge, github=True, base_branch=None
         policy.write_text(json.dumps({"protected_paths": [
             "fl4write/appauth.py", "fl4write/executor.py", "fl4write/exhaustive_fix.py",
             "fl4write/fixlane.py", "fl4write/forges.py", "fl4write/mergepolicy.py",
-            "fl4write/scrub.py", "fl4write/telemetry.py", ".github/workflows/**"]}),
+            "fl4write/scrub.py", "fl4write/telemetry.py", ".github/workflows/**",
+            ".forgejo/workflows/**", ".fl4write.yaml"]}),
             encoding="utf-8")
         monkeypatch.setenv("FL4WRITE_PROTECTED_PATHS", str(policy))
     else:

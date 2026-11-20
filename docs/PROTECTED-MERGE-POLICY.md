@@ -33,9 +33,11 @@ required behaviour, not a regression.
     "fl4write/scrub.py",
     "fl4write/writeguard.py",
     ".github/workflows/**",
+    ".forgejo/workflows/**",
     "fl4write/mergepolicy.py",
     "fl4write/fixlane.py",
-    "fl4write/exhaustive_fix.py"
+    "fl4write/exhaustive_fix.py",
+    ".fl4write.yaml"
   ]
 }
 ```
@@ -48,9 +50,32 @@ set for card `t_5a7e1b77` (E1's outbound guard is `fl4write/writeguard.py`).
 client) are **required additions**: without them the mechanism could be
 edited by an unprotected PR.
 
-A changed `*.fl4write.yaml` is protected when its diff adds or removes a
-`repo:` binding, or when the file itself is added, deleted or renamed. Other
-edits in that file are unaffected.
+Two entries were added on 2026-11-18 (cards `t_f54af277` + `t_065203bc`),
+closing the two holes the adversarial verification measured (run 3152):
+
+- `.forgejo/workflows/**` — Forgejo executes *this* CI directory, not
+  `.github/workflows/**`. Before the entry, a green probe PR touching
+  `.forgejo/workflows/ci.yml` was ALLOWED by the auto lane (probe PR #77):
+  the required CI could be rewritten with a self-serving green check and no
+  second key. Both workflow directories are now protected.
+- `.fl4write.yaml` — the root gate config, protected WHOLESALE: any edit
+  refuses, including a gate-section hunk with no `repo:` line (that edit was
+  previously un-matched).
+
+A changed per-repo `*.fl4write.yaml` is protected when its diff adds or
+removes a **gate-key binding** — the original `repo:` target binding plus the
+lane/credential/routing keys: `forges`, `fix`, `post_merge`, `enabled`,
+`merge_own_prs`, `max_fix_depth`, `fork_policy`, `dependency_policy`,
+`token_env`, `key_env`, `api_base` (matched at any depth, quoted and dashed
+spellings included). Adding, deleting or renaming the config file itself is
+always protected. Other edits in a per-repo config (model parameters, review
+prompts) are unaffected.
+
+`enabled` is deliberately over-broad: a patch-only predicate cannot know the
+enclosing YAML section, so `enabled` also matches `ci_watch` / `issues`
+toggles. Refusing a harmless toggle costs one manual merge; allowing a
+`fix.enabled` flip would arm the auto-merge lane. That asymmetry is the
+intended trade.
 
 ## The two live merge clients
 

@@ -13,7 +13,7 @@ unset, the file is missing / unreadable / malformed, EVERY merge is refused
 (fail closed). A policy with an empty or non-list ``protected_paths`` is
 malformed for the same reason: an empty list would silently protect nothing.
 
-Policy document (JSON object):
+Policy document (JSON):
 
     {"protected_paths": [
         "fl4write/appauth.py",
@@ -24,18 +24,34 @@ Policy document (JSON object):
         "fl4write/scrub.py",
         "fl4write/writeguard.py",           # E1's outbound guard
         ".github/workflows/**",
+        ".forgejo/workflows/**",            # the CI Forgejo actually runs
         "fl4write/mergepolicy.py",          # this classifier
         "fl4write/fixlane.py",              # merge_own_pr, THE gate
-        "fl4write/exhaustive_fix.py"        # second merge client (SEC-E2-1)
+        "fl4write/exhaustive_fix.py",       # second merge client (SEC-E2-1)
+        ".fl4write.yaml"                    # the root gate config, wholesale
     ]}
+
+This 13-entry set is the agreed final set (2026-11-18, cards t_f54af277 +
+t_065203bc): the 11 D5/E2 entries plus `.forgejo/workflows/**` (probe PR #77
+proved the live hole — the CI file Forgejo executes could be changed through
+the auto lane with a self-serving green check) and `.fl4write.yaml` (any edit
+to the root gate config refuses; a gate-section-only edit with no ``repo:``
+hunk was previously un-matched).
 
 ``protected_paths`` is a non-empty list of POSIX glob patterns matched against
 each changed file name with case-sensitive ``fnmatch`` semantics. A changed
-``*.fl4write.yaml`` is protected when its diff adds or removes a ``repo:``
-binding (the target-repo rule); other edits in that file are unaffected.
-Adding, deleting or renaming the config file itself is always protected
-(conservative: the set of target repos can change without a visible binding
-diff).
+``*.fl4write.yaml`` (the per-repo configs — the wholesale rule above covers
+only the root file) is protected when its diff adds or removes a GATE-KEY
+binding: ``repo`` (the original target-repo rule), the forge/fix/merge lane
+sections (``forges``, ``fix``, ``post_merge`` and their arming keys), or a
+credential/routing binding at any depth (``token_env``, ``key_env``,
+``api_base``). ``enabled`` is deliberately over-broad — it also matches
+``ci_watch``/``issues`` toggles — because a patch-only predicate cannot know
+the enclosing section, and refusing a harmless toggle costs one manual merge
+while allowing a ``fix.enabled`` flip arms the auto-merge lane. Other edits in
+a per-repo config (model parameters, review prompts) are unaffected. Adding,
+deleting or renaming the config file itself is always protected (conservative:
+the set of target repos can change without a visible binding diff).
 
 The classifier decides ONLY from the PR's changed-file list — never from the
 title, the commit message or the author (card AC, "not from the title, the
@@ -59,10 +75,28 @@ log = logging.getLogger("fl4write.mergepolicy")
 POLICY_ENV = "FL4WRITE_PROTECTED_PATHS"
 REPO_CONFIG_SUFFIX = ".fl4write.yaml"
 
-# A YAML line that binds (or unbinds) a repo. Conservative on purpose: an
-# indented / quoted key is still a binding; refusing a harmless edit here is
-# safe, allowing a target-repo swap is not.
-_REPO_KEY_RE = re.compile(r"""^\s*["']?repo["']?\s*:""")
+# Gate-key bindings: a YAML line that adds or removes one of these keys (at
+# any depth — indented and quoted forms included) re-routes writes, credentials
+# or the merge lane, so it is a gate-config change. Conservative on purpose:
+# refusing a harmless edit here is safe; allowing a gate swap is not. The
+# underscore forms are canonical in this fleet; `[-_]` also catches a dashed
+# spelling so a rename cannot slip a gate edit through.
+_GATE_KEYS = (
+    "repo",              # target-repo binding (the original E2 rule)
+    "forges",            # forge routing block (hosts + token bindings)
+    "fix",               # the fix/merge lane block
+    "post_merge",        # the post-merge sweep lane block
+    "enabled",           # lane arming; over-broad by design (see docstring)
+    "merge_own_prs",
+    "max_fix_depth",
+    "fork_policy",
+    "dependency_policy",
+    "token_env",         # credential-name binding, any depth
+    "key_env",
+    "api_base",          # forge endpoint routing, any depth
+)
+_GATE_KEY_RE = re.compile(
+    r"^\s*[\"']?(?:" + "|".join(k.replace("_", "[-_]") for k in _GATE_KEYS) + r")[\"']?\s*:")
 
 # Reasons carried by a refusal. ``protected_path`` is the card's required
 # reason for a protected changed file; the others are fail-closed conditions.
@@ -136,14 +170,15 @@ def _is_repo_config(path: str) -> bool:
     return path.rsplit("/", 1)[-1].endswith(REPO_CONFIG_SUFFIX)
 
 
-def _changes_target_repo(record: dict) -> bool:
-    """True when this ``*.fl4write.yaml`` change adds or removes a target repo.
+def _changes_gate_config(record: dict) -> bool:
+    """True when this ``*.fl4write.yaml`` change edits a gate-key binding.
 
     Adding / deleting / renaming the file can add or remove a config without a
     visible binding hunk, so it is refused conservatively. For a content edit
-    the PR's own diff hunks decide: a ``repo:`` line added or removed is a
-    target change. A missing patch (binary / truncated / too large) cannot be
-    judged and therefore fails closed.
+    the PR's own diff hunks decide: a GATE-KEY line added or removed (``repo``
+    binding, forge/fix/merge lane keys, credential or endpoint routing at any
+    depth) is a gate change. A missing patch (binary / truncated / too large)
+    cannot be judged and therefore fails closed.
     """
     if record.get("status") in {"added", "removed", "renamed"}:
         return True
@@ -155,7 +190,7 @@ def _changes_target_repo(record: dict) -> bool:
             continue
         if not line or line[0] not in "+-":
             continue
-        if _REPO_KEY_RE.match(line[1:]):
+        if _GATE_KEY_RE.match(line[1:]):
             return True
     return False
 
@@ -194,7 +229,7 @@ def decide(*, repo: str, pr: int, head: str,
         if hits:
             matched.extend(hits)
         elif any(_is_repo_config(candidate) for candidate in names):
-            if _changes_target_repo(record):
+            if _changes_gate_config(record):
                 matched.append(name)
     if matched:
         # dict.fromkeys preserves the PR's file order while de-duplicating.
