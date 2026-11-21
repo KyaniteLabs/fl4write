@@ -358,7 +358,18 @@ def main() -> int:
     for a in report.alerts:
         print(f"ALERT: {a}")
     print(format_cycle_line(report, config))
-    return 0
+    return cycle_exit_code(report)
+
+
+def cycle_exit_code(report) -> int:
+    """A cycle whose LISTINGS failed is an ERROR cycle (t_0a2166a1): the
+    runner's aggregate counts this exit, and the old always-0 return
+    printed "N ok / 0 errors" next to a wall of HTTP 403 listing failures
+    (live 2026-11-20 17:00/18:00: 56 x 403, "16 ok / 0 errors"). Model
+    parks and contained per-PR forge errors stay non-fatal — they are
+    counted in the cycle line — but a listing failure means the cycle did
+    NOT see the repo it was asked to review."""
+    return 1 if report.listing_failures else 0
 
 
 def format_cycle_line(report, config) -> str:
@@ -373,7 +384,8 @@ def format_cycle_line(report, config) -> str:
         f"ci_red={report.ci_red_heads} ci_fix={report.ci_fix_prs_opened} "
         f"ci_esc={report.ci_escalations} "
         f"already_done={report.already_done} mirror_dedup={report.mirror_dedup} dep_skipped={report.skipped_dependency} model_down={report.model_unavailable} "
-        f"mirror_degraded={report.mirror_degraded} "
+        f"model_parked={report.model_parked} "
+        f"mirror_degraded={report.mirror_degraded} listing_failures={report.listing_failures} "
         f"gate_dropped={report.gatekeeper_dropped} gate_fail={report.gatekeeper_failed} "
         f"fix_attempts={report.fix_attempts} fix_fail={report.fix_failures} fix_prs={report.fix_prs_opened} "
         f"fix_merged={report.fix_prs_merged} issues_triaged={report.issues_triaged} "

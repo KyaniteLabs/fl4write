@@ -58,6 +58,8 @@ class CycleReport:
     mirror_dedup: int = 0
     fix_escalations: int = 0
     model_unavailable: int = 0
+    model_parked: int = 0  # t_0a2166a1: reviews parked by a dead model plane
+    _plane_down: bool = False  # t_0a2166a1: cycle latch set on first ModelPlaneDown
     shadow_only: bool = False
     gatekeeper_dropped: int = 0
     fix_prs_opened: int = 0
@@ -78,4 +80,14 @@ class CycleReport:
     fix_failures: int = 0
     _fix_failure_notes: list = field(default_factory=list)
     _merged_listing_incomplete: bool = False
+    listing_failures: int = 0  # t_0a2166a1: primary-forge listing calls that failed
     alerts: list[str] = field(default_factory=list)
+
+    def note_listing_failure(self) -> None:
+        """Count one failed primary-forge listing call (t_0a2166a1). Call
+        sites keep their specific ALERT lines; this maintains only the
+        counter the cycle line and the CLI exit code read — a cycle that
+        could not list what it was asked to review must never aggregate as
+        "ok" (live 2026-11-20 17:00/18:00: 56 x HTTP 403 listing failures,
+        cycle summary "16 ok / 0 errors")."""
+        self.listing_failures += 1

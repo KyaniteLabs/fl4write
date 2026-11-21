@@ -78,8 +78,56 @@ _bashrc_export() {  # $1 = VAR name; prints the unquoted value or nothing
         | head -1 | cut -d= -f2- \
         | sed -e "/^[\"']/!s/[[:space:]][[:space:]]*#.*$//" \
               -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
-              -e 's/^"\([^"]*\)".*$/\1/' -e "s/^'\([^']*\)'.*$/\1/"
+              -e 's/^\"\([^\"]*\)\".*$/\1/' -e "s/^'\([^']*\)'.*$/\1/"
 }
+# --- credential delivery, cron-safe (t_0a2166a1, 2026-11-20) -------------
+# Since the 2026-11-15 .bashrc refactor the runner host's secrets live in a
+# 0600 env file that ~/.bashrc SOURCES for interactive shells. cron never
+# sources .bashrc and the literal-export greps no longer match it, so the
+# armed 2026-11-20 cycles ran unauthenticated (56 x Forgejo 403 listings
+# while the summary said "16 ok / 0 errors"). Extract the credentials from
+# that file DIRECTLY here. Laws: an already-exported value (cron line,
+# interactive shell) always wins over the file; a file readable by
+# group/other is REFUSED, never read (chmod 600 — reading a permissive
+# secret file would launder the exposure into live credentials); VALUES
+# ARE NEVER LOGGED, only which name resolved. The .bashrc fallbacks below
+# stay for hosts that still inline literal exports.
+FL4WRITE_ENV_FILE=${FL4WRITE_ENV_FILE:-$HOME/.config/fl4write/env}
+_ENV_FILE_USABLE=no
+if [ -f "$FL4WRITE_ENV_FILE" ]; then
+    _env_mode=$(stat -c %a "$FL4WRITE_ENV_FILE" 2>/dev/null || echo '?')
+    case "$_env_mode" in
+        600|400) _ENV_FILE_USABLE=yes ;;
+        *)
+            echo "$(date -Iseconds) ALERT: $FL4WRITE_ENV_FILE mode $_env_mode is not owner-private — NOT read; chmod 600 it or deliver credentials another way (this cycle runs without them)" >> "$LOG"
+            ;;
+    esac
+elif [ -z "${CODESITTER_FORGEJO_TOKEN:-}${CODESITTER_DEEPSEEK_KEY:-}" ]; then
+    echo "$(date -Iseconds) WARN: $FL4WRITE_ENV_FILE missing and no credentials in the environment — Forgejo listings fail auth this cycle" >> "$LOG"
+fi
+_env_file_export() {  # $1 = VAR name; prints the unquoted value or nothing
+    # Self-contained on purpose (like _bashrc_export above, tests extract
+    # and execute this body standalone). Tolerates bare AND export-prefixed
+    # assignments — the env file uses bare lines; same quote rules as
+    # _bashrc_export (one wrapping layer stripped, interior quotes kept).
+    grep -E "^[[:space:]]*(export[[:space:]]+)?$1=" "$FL4WRITE_ENV_FILE" 2>/dev/null \
+        | head -1 | cut -d= -f2- \
+        | sed -e "/^[\"']/!s/[[:space:]][[:space:]]*#.*$//" \
+              -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+              -e 's/^\"\([^\"]*\)\".*$/\1/' -e "s/^'\([^']*\)'.*$/\1/"
+}
+for _cred in CODESITTER_DEEPSEEK_KEY CODESITTER_FORGEJO_TOKEN; do
+    if [ -z "${!_cred:-}" ] && [ "$_ENV_FILE_USABLE" = yes ]; then
+        _val=$(_env_file_export "$_cred")
+        if [ -n "$_val" ]; then
+            export "$_cred=$_val"
+            echo "$(date -Iseconds) env-file: $_cred loaded (0600 env file, cron-safe path)" >> "$LOG"
+        fi
+    fi
+    unset _val
+done
+unset _cred _env_mode
+# --- end credential delivery --------------------------------------------
 if [ -z "${CODESITTER_DEEPSEEK_KEY:-}" ]; then
     export CODESITTER_DEEPSEEK_KEY=$(_bashrc_export CODESITTER_DEEPSEEK_KEY)
 fi

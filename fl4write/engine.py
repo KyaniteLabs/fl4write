@@ -113,8 +113,14 @@ def _review_pr(
     cutover and stops on deferred outcomes ("diff-unavailable",
     "model-unavailable", "deferred", "fix-deferred") for later retry.
     Dependency filtering occurs separately before this function is called."""
-    from .analyzer import ModelUnavailable, analyze
+    from .analyzer import ModelPlaneDown, ModelUnavailable, analyze
 
+    if getattr(report, "_plane_down", False):
+        # t_0a2166a1: a sibling review this cycle already classified the
+        # plane as down — later PRs skip even the diff fetch and the verify
+        # lane; zero spend while parked, and parked SHAs stay retryable.
+        report.model_parked += 1
+        return "model-parked"
     diff = get_diff(pr)
     if diff is None:
         # Diff fetch failed: DO NOT review (vacuous grounding posts 🎉 over
@@ -159,6 +165,43 @@ def _review_pr(
 
     try:
         doc = analyze(pr, diff_files, diff_text, config)
+    except ModelPlaneDown as exc:
+        # t_0a2166a1: NO route answered — 402 unfunded / refused / unset
+        # key. Post the deterministic verify finding if the verify lane
+        # produced one (F6-C007: verify evidence is model-independent),
+        # then PARK: zero model_failures counters, no terminal mark, no
+        # needs_review loss. The live burn this prevents: evo-x2-ec#5 hit
+        # 2/3 of its cap on the 2026-11-20 18:00 cycle with the plane
+        # down; one more blind cycle would have terminalized a real PR
+        # SHA with no analysis ever produced.
+        deterministic = [f for f in findings if f.category == "CI"]
+        if deterministic:
+            rh = f"{pr.head_sha[:12]}{len(deterministic):04x}"
+            body = renderer.render_review(
+                pr, deterministic, config, rh, [], diff_truncated=False,
+                post_merge=post_merge)
+            if config.shadow:
+                if shadow_sink:
+                    shadow_sink(config.repo, pr.number, body)
+            else:
+                existing = primary.get_persistent_comment(config.repo, pr.number)
+                if existing:
+                    primary.update_comment(config.repo, pr.number, existing[0], body)
+                else:
+                    primary.create_comment(config.repo, pr.number, body)
+            report.reviewed += 1
+            report.alerts.append(
+                f"#{pr.number}: model plane down — deterministic verify finding "
+                f"posted (model analysis parked, zero failure counters)")
+        if not report.model_parked:
+            report.alerts.append(
+                f"model plane down — reviews PARKED this cycle, zero failure "
+                f"counters written: {exc}")
+        report.model_parked += 1
+        report._plane_down = True
+        log.warning("model plane down for %s#%s (parked, no counters): %s",
+                    config.repo, pr.number, exc)
+        return "model-parked"
     except ModelUnavailable as exc:
         deterministic = [f for f in findings if f.category == "CI"]
         if deterministic:
@@ -452,11 +495,13 @@ def _post_merge_sweep(
         report.alerts.append(f"post-merge listing failed (skipped this cycle): {exc}")
         log.warning("merged-PR listing failed for %s: %s", config.repo, exc)
         report._merged_listing_incomplete = True
+        report.note_listing_failure()
         return set()
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         # UltraQA round 3: shape drift degrades the lane, never crashes
         report.alerts.append(f"post-merge listing degraded (skipped this cycle): {exc}")
         report._merged_listing_incomplete = True
+        report.note_listing_failure()
         return set()
     if not isinstance(merged_prs, list):
         # MECE round-6 (luna-max F6-C012): a truthy non-list envelope
@@ -464,11 +509,13 @@ def _post_merge_sweep(
         report.alerts.append(
             f"post-merge listing wrong shape ({type(merged_prs).__name__}; skipped this cycle)")
         report._merged_listing_incomplete = True
+        report.note_listing_failure()
         return set()
     _raw_rows = merged_prs
     merged_prs = [p for p in merged_prs if isinstance(p, PullRequest)]
     if len(merged_prs) != len(_raw_rows):
         report._merged_listing_incomplete = True
+        report.note_listing_failure()
         first_bad = next(i for i, r in enumerate(_raw_rows) if not isinstance(r, PullRequest))
         report.alerts.append(
             f"post-merge: {len(_raw_rows) - len(merged_prs)} malformed merged rows "
@@ -640,6 +687,7 @@ def run_cycle(
                 prs = primary.list_open_prs(config.repo)
             except ForgeError as exc:
                 listing_failed = True
+                report.note_listing_failure()
                 report.alerts.append(f"primary unreachable: {exc}")
                 log.warning("primary unreachable for %s: %s", config.repo, exc)
                 prs = []
@@ -648,6 +696,7 @@ def run_cycle(
                 # fields, unexpected types) is an external-surface failure,
                 # not a bug in the cycle — degrade this lane, never crash it.
                 listing_failed = True
+                report.note_listing_failure()
                 report.alerts.append(f"primary list_open_prs degraded: {exc}")
                 log.warning("list_open_prs shape failure for %s (degraded): %s", config.repo, exc)
                 prs = []
@@ -657,6 +706,7 @@ def run_cycle(
             # listing_failed stayed False (prune then deleted live state)
             if not isinstance(prs, list):
                 listing_failed = True
+                report.note_listing_failure()
                 report.alerts.append(
                     f"primary list_open_prs wrong envelope ({type(prs).__name__}; "
                     "degraded this cycle)")
@@ -675,6 +725,7 @@ def run_cycle(
                 log.warning("dropped %d malformed PR rows for %s", dropped_rows, config.repo)
                 prs = [p for p in prs if isinstance(p, PullRequest)]
                 listing_failed = True
+                report.note_listing_failure()
 
             open_numbers = set()
             truncated_by_deadline = False
@@ -763,6 +814,7 @@ def run_cycle(
                         # destructive pruning (empty keep set = closed!)
                         report.alerts.append(f"post-merge degraded ({exc}) — prune barred")
                         merged_lane_failed = True
+                        report.note_listing_failure()
 
             if config.ci_watch.enabled:
                 if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
@@ -783,6 +835,7 @@ def run_cycle(
                     except ForgeError as exc:
                         report.alerts.append(f"retro degraded ({exc}) — prune barred")
                         merged_lane_failed = True
+                        report.note_listing_failure()
 
             if config.omnisweep.enabled:
                 if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:

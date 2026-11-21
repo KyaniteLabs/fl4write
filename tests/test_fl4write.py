@@ -601,9 +601,15 @@ class TestEngine:
             lambda route, prompt, mode="pr": (_ for _ in ()).throw(RuntimeError("down")),
         )
         r = run_cycle(c, tmp_path / "s.json", get_diff=lambda pr: ({"x.py"}, "d"))
-        assert r.model_unavailable == 1 and forge.posts == []
+        # t_0a2166a1: a dead plane PARKS the review before any spend — the
+        # old contract (model_unavailable burned a retry counter per SHA,
+        # terminal at the cap) is reserved for a plane that answers the
+        # pre-flight but fails the review itself.
+        assert r.model_parked == 1 and r.model_unavailable == 0
+        assert forge.posts == []
         st = state.load_state(tmp_path / "s.json")
         assert st["prs"] == {}  # stays unreviewed: next cycle retries
+        assert not st.get("model_failures")  # no counter without an analysis
 
     def test_reason_cannot_bypass_predicate(self, tmp_path, monkeypatch):
         """ULTRAQA: no trigger reason short-circuits the head-SHA predicate."""

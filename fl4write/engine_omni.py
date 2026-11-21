@@ -275,14 +275,17 @@ def _omnisweep_step(
     tree = tree_getter(config.repo) if callable(tree_getter) else None
     if tree is None:
         report.alerts.append("omnisweep: tree listing unqueryable (skipped this cycle)")
+        report.note_listing_failure()
         return
     if not (isinstance(tree, (tuple, list)) and len(tree) == 2):
         # UltraQA round 3: wrong-shape tree response degrades, never crashes
         report.alerts.append(f"omnisweep: tree listing wrong shape ({type(tree).__name__}, skipped)")
+        report.note_listing_failure()
         return
     files, truncated = tree
     if not isinstance(files, list):
         report.alerts.append("omnisweep: tree files not a list (skipped this cycle)")
+        report.note_listing_failure()
         return
     if truncated:
         # MECE round-5 (sol F5-007): a known-truncated listing must NEVER
@@ -297,6 +300,7 @@ def _omnisweep_step(
         report.alerts.append(
             "omnisweep: tree listing TRUNCATED by the forge — completion BLOCKED; "
             "files past the truncation are unaudited (widen caps/excludes or split the repo)")
+        report.note_listing_failure()
     elif st.pop("omni_truncated_seen", None) and (
             st.get("omni_cursor") or st.get("omni_complete")
             or st.get("omni_findings") or st.get("omni_fp")):
@@ -715,11 +719,13 @@ def _retro_sweep(
     except ForgeError as exc:
         report.alerts.append(f"retro listing failed (skipped this cycle): {exc}")
         report._merged_listing_incomplete = True
+        report.note_listing_failure()
         return set()
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         # UltraQA round 2: API shape drift degrades the lane, never crashes
         report.alerts.append(f"retro listing degraded (skipped this cycle): {exc}")
         report._merged_listing_incomplete = True
+        report.note_listing_failure()
         return set()
 
     # F9-C001: envelope guard — a truthy dict iterated its keys as 'rows',
@@ -728,6 +734,7 @@ def _retro_sweep(
         report.alerts.append(
             f"retro listing wrong envelope ({type(listed).__name__}; skipped this cycle)")
         report._merged_listing_incomplete = True
+        report.note_listing_failure()
         return set()
 
     # row-shape guard (UltraQA round 2): one malformed merged row must not
@@ -737,6 +744,7 @@ def _retro_sweep(
                         if not isinstance(p, PullRequest) or parse_iso(p.merged_at) is None)
     if _dropped_rows:
         report._merged_listing_incomplete = True
+        report.note_listing_failure()
         report.alerts.append(
             f"retro listing: {_dropped_rows} malformed merged rows \u2014 "
             "completion BLOCKED (retry next cycle)")
@@ -886,9 +894,14 @@ def _retro_review_pr(
 ) -> str:
     """One retro review: same pipeline as post-merge, plus the freshness gate.
     Returns 'reviewed' | 'shadow' | 'deferred' (deferred = retried later)."""
-    from .analyzer import ModelUnavailable, analyze
+    from .analyzer import ModelPlaneDown, ModelUnavailable, analyze
     from . import gatekeeper
 
+    if getattr(report, "_plane_down", False):
+        # t_0a2166a1: the open/post-merge lane already classified the plane
+        # down this cycle — defer the retro too, zero spend while parked.
+        report.model_parked += 1
+        return "deferred"
     diff = get_diff(pr)
     if diff is None:
         report.skipped_diff_unavailable += 1
@@ -897,6 +910,16 @@ def _retro_review_pr(
 
     try:
         doc = analyze(pr, diff_files, diff_text, config)
+    except ModelPlaneDown as exc:
+        # t_0a2166a1: dead plane — defer without a counter. Retro never
+        # caps, so this is cost/noise control (a dead plane would otherwise
+        # burn a diff fetch + model attempt per retro PR every cycle).
+        if not report.model_parked:
+            report.alerts.append(
+                f"model plane down — retro reviews PARKED this cycle: {exc}")
+        report.model_parked += 1
+        report._plane_down = True
+        return "deferred"
     except ModelUnavailable:
         report.model_unavailable += 1
         return "deferred"  # retro never caps: the cursor already passed it; retry is free

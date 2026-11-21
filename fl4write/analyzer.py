@@ -240,6 +240,10 @@ def _call_sample(route: ModelRoute, prompt: str, mode: str = "pr",
     return _call_model(route, prompt, mode, system)
 
 
+# t_0a2166a1 (2026-11-20): the plane-down classification lives at the
+# failure source — see ModelPlaneDown below.
+
+
 def verdict_signature(findings: list[Finding]) -> list[tuple[str, str, str, int]]:
     """The stable verdict identity: which findings, at what severity,
     anchored where. Message text is EXCLUDED (prose wording varies;
@@ -252,6 +256,17 @@ def verdict_signature(findings: list[Finding]) -> list[tuple[str, str, str, int]
 
 class ModelUnavailable(RuntimeError):
     pass
+
+
+class ModelPlaneDown(ModelUnavailable):
+    """NO model route physically answered (t_0a2166a1): transport, auth or
+    balance killed every route — 402 unfunded, connection refused, unset
+    key. Distinct from an answered-but-unparseable model: a plane-down
+    failure must PARK the review (no model_failures counter, no terminal
+    model-failed-cap mark — at the retry cap a real PR SHA was terminalized
+    with zero analysis ever produced: evo-x2-ec#5 burned 2/3 of its cap on
+    the 2026-11-20 18:00 cycle while the plane was down). Subclass of
+    ModelUnavailable so existing catch sites degrade exactly as before."""
 
 
 def extract_json(content: str, envelope_key: str | None = None) -> dict:
@@ -645,6 +660,7 @@ def _analyze_once(
 
     last_err: Exception | None = None
     raw: dict | None = None
+    answered_any = False  # t_0a2166a1: did ANY route physically answer?
     for route in routes:
         try:
             content = _call_sample(route, prompt, mode, slot=slot)
@@ -671,11 +687,18 @@ def _analyze_once(
             # _call_model (ok=True with latency/tokens) — a parse failure is a
             # parse signal, NOT a second route call (this used to double
             # count and report failed routes as 2/2 healthy)
+            answered_any = True  # t_0a2166a1: transport worked; parse didn't
             _tel.emit("parse", model=route.model, ok=False, error=str(exc)[:100])
             log.warning("route %s parse failed for %s#%s: %s", route.model, pr.repo, pr.number, exc)
             last_err = exc
             continue  # try the fallback route with the SAME prompt (Sol#4)
     if raw is None:
+        # t_0a2166a1: distinguish a DEAD PLANE (no route ever answered —
+        # 402 unfunded / refused / unset key) from a flaky parse: the first
+        # parks (no counters, no terminal mark), the second keeps the
+        # per-(PR, SHA) cap law.
+        if not answered_any:
+            raise ModelPlaneDown(f"model plane down — no route answered: {last_err}")
         raise ModelUnavailable(f"all model routes failed: {last_err}")
 
     items = raw.get("findings")
@@ -979,15 +1002,24 @@ def analyze(
     docs: list[ReviewDoc] = []
     sigs: list[tuple[tuple[str, str, str, int], ...]] = []
     last_err: Exception | None = None
+    plane_down = 0  # t_0a2166a1: samples where NO route answered at all
     for slot in range(n):
         try:
             doc = _analyze_once(pr, diff_files, diff_text, config, mode, slot=slot)
         except ModelUnavailable as exc:
             last_err = exc
+            if isinstance(exc, ModelPlaneDown):
+                plane_down += 1
             continue
         docs.append(doc)
         sigs.append(tuple(verdict_signature(doc.findings)))
     if not docs:
+        # t_0a2166a1: only ALL-plane-down samples mean the plane is down —
+        # any parse-level sample failure proves some route answers, so the
+        # ordinary ModelUnavailable (counter) law applies.
+        if plane_down == n:
+            raise ModelPlaneDown(
+                f"model plane down — all {n} signature-vote samples dead: {last_err}")
         raise ModelUnavailable(f"all {n} signature-vote samples failed: {last_err}")
 
     counts = Counter(sigs)
