@@ -23,10 +23,11 @@ import sys
 from pathlib import Path
 from typing import Callable
 
-from . import writeguard
-from .config import load_config
+from . import scrub, writeguard
+from .config import assert_credential_endpoints_trusted, load_config
 from .engine import run_cycle
 from .models import PullRequest
+from .telemetry import TelemetryCustodyError
 
 log = logging.getLogger("fl4write.cli")
 
@@ -44,8 +45,32 @@ def _gh(*args: str) -> str:
         # unavailable, not a raw traceback through the cycle
         raise RuntimeError(f"gh {' '.join(args[:2])} unavailable: {exc}") from exc
     if out.returncode != 0:
-        raise RuntimeError(f"gh {' '.join(args[:2])} failed: {out.stderr[-200:]}")
+        raise RuntimeError(
+            f"gh {' '.join(args[:2])} failed: {scrub.redact_credentials(out.stderr[-200:])}"
+        )
     return out.stdout
+
+
+def _find_provider_api_key(node: object, provider_name: str) -> str | None:
+    if isinstance(node, dict):
+        if node.get("provider") == provider_name or node.get("name") == provider_name:
+            key = node.get("apiKey")
+            if isinstance(key, str) and key:
+                return key
+        for k, v in node.items():
+            if k == provider_name and isinstance(v, dict):
+                key = v.get("apiKey")
+                if isinstance(key, str) and key:
+                    return key
+            found = _find_provider_api_key(v, provider_name)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_provider_api_key(item, provider_name)
+            if found:
+                return found
+    return None
 
 
 def _org_model_keys() -> None:
@@ -53,18 +78,22 @@ def _org_model_keys() -> None:
     key reading — keys are never inlined into prompts or configs)."""
     store = Path.home() / ".sinter/config.json"
     try:
-        cfg = json.loads(store.read_text())
-    except (OSError, json.JSONDecodeError):
+        cfg = json.loads(store.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if not isinstance(cfg, dict):
         return
     if not os.environ.get("CODESITTER_QWEN_KEY"):
         try:
-            os.environ["CODESITTER_QWEN_KEY"] = cfg["fallbacks"]["harness"][0]["apiKey"]
+            qkey = cfg["fallbacks"]["harness"][0]["apiKey"]
+            if isinstance(qkey, str) and qkey:
+                os.environ["CODESITTER_QWEN_KEY"] = qkey
         except (KeyError, IndexError, TypeError):
             pass
     if not os.environ.get("CODESITTER_DEEPSEEK_KEY"):
-        m = re.search(r'"deepinfra"[^}]*?"apiKey":\s*"([^"]+)"', json.dumps(cfg))
-        if m:
-            os.environ["CODESITTER_DEEPSEEK_KEY"] = m.group(1)
+        dkey = _find_provider_api_key(cfg, "deepinfra")
+        if dkey:
+            os.environ["CODESITTER_DEEPSEEK_KEY"] = dkey
 
 
 def make_get_diff(repo: str) -> Callable[[PullRequest], tuple[set[str], str] | None]:
@@ -234,6 +263,8 @@ def main() -> int:
         # F8-005: a missing/unreadable/malformed config is a concise CLI
         # error with exit 2 — never an uncaught traceback
         config = load_config(config_path)
+        if os.environ.get("FL4WRITE_TRUSTED_MODEL_ENDPOINTS") is not None:
+            assert_credential_endpoints_trusted(config, source=str(config_path))
     except Exception as exc:  # noqa: BLE001 — fail loudly but readably
         # F13-D005: validation errors embed INPUT VALUES — a secret-bearing
         # extra field used to print its value verbatim. Surface only field
@@ -308,6 +339,8 @@ def main() -> int:
                 if binding.token_env and _gh_host(binding.api_base):
                     os.environ[binding.token_env] = os.environ.get("CODESITTER_GITHUB_TOKEN", "")
             config = config.model_copy(update={"bot_login": "fl4write[bot]"})
+        except TelemetryCustodyError:
+            raise
         except Exception as exc:
             # PAT fallback is a WRITE path: it must never hand a personal
             # account's full-scope token to a repo outside KyaniteLabs. Fail
@@ -324,11 +357,11 @@ def main() -> int:
                     detail = err
                 else:
                     detail = exc
-                print(f"ERROR: GitHub App auth failed ({detail}); {config.repo} is "
+                print(f"ERROR: GitHub App auth failed ({scrub.redact_credentials(str(detail))}); {config.repo} is "
                       f"outside the write allowlist — refusing the PAT fallback "
                       f"and skipping this repo", file=sys.stderr)
                 return 2
-            print(f"WARNING: GitHub App auth failed ({exc}); falling back to PAT", file=sys.stderr)
+            print(f"WARNING: GitHub App auth failed ({scrub.redact_credentials(str(exc))}); falling back to PAT", file=sys.stderr)
             # The configured identity belongs to the selected PAT account.
             # Keep it so existing comments remain recognizable on fallback.
     _org_model_keys()

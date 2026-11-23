@@ -26,6 +26,8 @@ from typing import Any
 from .config import RepoConfig
 from .forges import ForgeAdapter, ForgeError
 from .renderer import parse_finding_lines
+from .telemetry import TelemetryCustodyError
+from .writeguard import OutOfBoundsWrite
 
 log = logging.getLogger("fl4write.metrics")
 
@@ -34,6 +36,8 @@ def comment_signals(forge: ForgeAdapter, repo: str, pr_number: int) -> dict[str,
     """Signals for one PR from our persistent comment, or None without one."""
     try:
         existing = forge.get_persistent_comment(repo, pr_number)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except (ValueError, TypeError, KeyError, AttributeError, IndexError):
         return None  # UltraQA round 2: malformed comment tuples degrade, never raise
     if not existing or not isinstance(existing, (tuple, list)) or len(existing) < 2:
@@ -46,8 +50,15 @@ def comment_signals(forge: ForgeAdapter, repo: str, pr_number: int) -> dict[str,
     # starts — a model-quoted message containing the marker substring used to
     # inflate resolved/acceptance counts
     import re as _re
+    # Scope resolved counting to the Resolved section when present so finding
+    # message lines cannot inflate acceptance counts.
+    resolved_header = "### ✅ Resolved since last review"
+    if resolved_header in body:
+        resolved_block = body.split(resolved_header, 1)[1].split("\n---\n", 1)[0]
+    else:
+        resolved_block = body
     # The renderer widens this fence when the resolved path contains backticks.
-    resolved = len(_re.findall(r"(?m)^- ✅ `+~", body))
+    resolved = len(_re.findall(r"(?m)^- ✅ `+~", resolved_block))
     reactions = 0
     summary = getattr(forge, "reaction_summary", None)
     if summary is not None:
@@ -55,12 +66,19 @@ def comment_signals(forge: ForgeAdapter, repo: str, pr_number: int) -> dict[str,
         # acceptance contents (+1/hooray); an 👀 or 🚀 must not count as
         # "addressed". Values are {login: n} dicts — malformed rows degrade.
         try:
-            groups = summary(repo, existing[0]) or {}
-            for content, voters in groups.items():
-                if content not in ("+1", "hooray"):
-                    continue
-                if isinstance(voters, dict):
-                    reactions += sum(1 for v in voters.values() if v)
+            groups = summary(repo, existing[0])
+            if isinstance(groups, dict):
+                for content, voters in groups.items():
+                    if content not in ("+1", "hooray"):
+                        continue
+                    if isinstance(voters, dict):
+                        reactions += sum(
+                            1 for v in voters.values()
+                            if (isinstance(v, bool) and v)
+                            or (isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0)
+                        )
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except (ForgeError, ValueError, TypeError, KeyError, AttributeError):
             pass  # reactions are an enhancement, never a dependency
     return {
@@ -79,7 +97,10 @@ def acceptance_snapshot(forge: ForgeAdapter, config: RepoConfig) -> dict[str, An
     total = addressed = 0
     prs: list = []
     try:
-        prs = list(forge.list_open_prs(config.repo))
+        raw_open = forge.list_open_prs(config.repo)
+        prs = list(raw_open) if isinstance(raw_open, (list, tuple)) else []
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except (ForgeError, ValueError, TypeError, KeyError, AttributeError) as exc:
         # UltraQA round 2: shape errors are external-surface failures — this
         # function's contract is "never raises" (acceptance=n/a on the line)
@@ -103,6 +124,8 @@ def acceptance_snapshot(forge: ForgeAdapter, config: RepoConfig) -> dict[str, An
                         and isinstance(p.number, int)
                         and not isinstance(p.number, bool)
                         and p.number not in _open_nums]
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except (ForgeError, NotImplementedError, ValueError, TypeError, KeyError,
                 AttributeError):
             pass  # merged sampling is additive, never load-bearing

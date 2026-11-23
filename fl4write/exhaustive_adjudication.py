@@ -4,7 +4,10 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import tempfile
+import urllib.parse
 from pathlib import Path
 
 from .exhaustive_evidence import EvidenceError, verify_bundle
@@ -106,19 +109,28 @@ def accepted_lan_endpoint(finding: dict) -> bool:
     if match is None:
         return False
     url = match.group(1)
+    if any(ord(c) < 0x20 for c in url):
+        return False
     _, _, rest = url.partition("://")
     authority = re.split(r"[/?#\s]", rest, maxsplit=1)[0]
     if "@" in authority:
         return False  # credential in userinfo: still flags
     if authority.startswith("["):  # bracketed IPv6 literal
-        host = authority[1:authority.find("]")]
+        close = authority.find("]")
+        if close <= 1:
+            return False
+        host = authority[1:close]
+        tail = authority[close + 1:]
+        if tail and not tail.startswith(":"):
+            return False
     else:
         host = authority.split(":", 1)[0]
     host = host.strip().lower()
     if not host or not _non_routable_private(host):
         return False
     query = url.split("?", 1)[1].split("#", 1)[0] if "?" in url else ""
-    if any(_credential_query_key(part.split("=", 1)[0]) for part in query.split("&") if part):
+    if any(_credential_query_key(urllib.parse.unquote(part.split("=", 1)[0]))
+           for part in query.split("&") if part):
         return False
     message = str(finding.get("message", "")).lower()
     return not _message_asserts_leak(message)
@@ -189,7 +201,17 @@ def apply_decision(directory: Path, head: str, common: dict, artifacts: Path, pe
             raise AdjudicationError(f"desk decisions required for recon {recon['sha256']}; see desk-request.json")
     value, raw = read_decision(source)
     active = actionable(value, head, recon, common["findings"])
-    (artifacts / "desk-adjudication.json").write_bytes(raw)
+    target = artifacts / "desk-adjudication.json"
+    fd, tmp_name = tempfile.mkstemp(prefix=".desk-adj-", suffix=".tmp", dir=artifacts)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
     common.update(recon_evidence_bundle=recon, adjudication_sha256=hashlib.sha256(raw).hexdigest(),
                   valid_finding_count=len(active))
     return active

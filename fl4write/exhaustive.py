@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from . import scrub
-from .config import ModelRoute, assert_credential_endpoints_trusted, load_config
+from .config import ModelRoute, UntrustedConfigError, assert_credential_endpoints_trusted, load_config
 from .executor import _sandbox_env_for
 from .exhaustive_evidence import EvidenceError, seal_bundle, verify_bundle
 from .exhaustive_adjudication import AdjudicationError, apply_decision, verified_findings
@@ -98,11 +98,23 @@ def _bind_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
 
 
 def _pack(repo: Path, head: str, output: Path) -> tuple[Path, Path]:
+    if not _valid_sha(head):
+        raise Deferred("invalid HEAD SHA for archive pack")
     output.mkdir(parents=True, exist_ok=False)
     archive = output / "head.tar"
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "HOME": tempfile.gettempdir(),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
     with archive.open("wb") as stream:
         result = subprocess.run(
-            ["git", "archive", "--format=tar", head], cwd=repo, stdout=stream, stderr=subprocess.PIPE
+            ["git", "-c", f"core.hooksPath={os.devnull}", "archive", "--format=tar", head],
+            cwd=repo, env=env, stdout=stream, stderr=subprocess.PIPE, timeout=120,
         )
     if result.returncode:
         raise Deferred("git archive failed")
@@ -115,6 +127,8 @@ def _pack(repo: Path, head: str, output: Path) -> tuple[Path, Path]:
         manifest, {"version": VERSION, "head": head, "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
     )
     for p in tree.rglob("*"):
+        if p.is_symlink():
+            continue
         executable = p.is_dir() or bool(p.stat().st_mode & 0o111)
         p.chmod(0o500 if executable else 0o400)
     tree.chmod(0o500)
@@ -198,18 +212,31 @@ def _recon(
                 if not os.environ.get(_route.key_env):
                     raise Deferred(f"configured model credential {_route.key_env} is unavailable")
                 env[_route.key_env] = os.environ[_route.key_env]
-        done = _run([sys.executable, "-m", "fl4write.exhaustive", "--trusted-worker", str(request)], tree, timeout, env)
+        # Run inside the empty worker dir so untrusted repo modules cannot shadow stdlib on sys.path.
+        done = _run(
+            [sys.executable, "-m", "fl4write.exhaustive", "--trusted-worker", str(request)],
+            Path(home), timeout, env, new_session=True,
+        )
         if done.returncode or not result.is_file():
             raise Deferred(f"trusted recon worker failed ({done.returncode}): {scrub.inline(done.stderr, 200)}")
-        value = json.loads(result.read_text())
+        try:
+            value = json.loads(result.read_text(encoding="utf-8"))
+            if not isinstance(value, dict):
+                raise ValueError("worker result must be an object")
+            coverage_entries = value["coverage"]
+            findings = value["findings"]
+            calls = value["calls"]
+            reserved_tokens = value["reserved_output_tokens"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise Deferred(f"trusted recon worker result invalid: {scrub.inline(str(exc), 160)}") from exc
     finally:
         shutil.rmtree(home, ignore_errors=True)
     coverage = artifact_dir / "coverage-manifest.json"
-    _atomic_json(coverage, {"version": VERSION, "entries": value["coverage"]})
+    _atomic_json(coverage, {"version": VERSION, "entries": coverage_entries})
     return (
-        value["findings"],
+        findings,
         coverage,
-        {"calls": value["calls"], "reserved_output_tokens": value["reserved_output_tokens"]},
+        {"calls": calls, "reserved_output_tokens": reserved_tokens},
     )
 
 
@@ -370,8 +397,12 @@ def run(args: argparse.Namespace) -> int:
         with CycleLock(state_dir / "loop.lock"), ExitStack() as transports:
             state = _load_state(state_path, identity)
             config_path = args.config or repo / ".fl4write.yaml"
-            config = load_config(config_path)
-            if _repo_supplied_config(config_path, repo):
+            repo_supplied = _repo_supplied_config(config_path, repo)
+            try:
+                config = load_config(config_path, expand_env=not repo_supplied)
+            except (UntrustedConfigError, ValueError, OSError) as exc:
+                raise Deferred(str(exc)) from exc
+            if repo_supplied:
                 try:
                     assert_credential_endpoints_trusted(config, source=str(config_path))
                 except ValueError as exc:
@@ -652,12 +683,22 @@ def run(args: argparse.Namespace) -> int:
         return 2
 
 
+def _split_command(raw: str) -> list[str]:
+    try:
+        argv = shlex.split(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid --test-command: {exc}") from exc
+    if not argv:
+        raise argparse.ArgumentTypeError("--test-command must not be empty")
+    return argv
+
+
 def _parser():
     p = argparse.ArgumentParser()
     p.add_argument("--repo", type=Path, required=True)
     p.add_argument("--state-dir", type=Path, required=True)
     p.add_argument("--config", type=Path)
-    p.add_argument("--test-command", type=shlex.split, required=True)
+    p.add_argument("--test-command", type=_split_command, required=True)
     p.add_argument("--max-rounds", type=int, default=1)
     p.add_argument("--round-cap", type=int, default=12)
     p.add_argument("--max-model-calls", type=int, default=64)

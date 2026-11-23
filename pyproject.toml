@@ -7,12 +7,16 @@ name = "fl4write"
 version = "0.4.0"
 description = "Self-hosted multi-forge code review bot - the org's CodeRabbit replacement."
 requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = ["pydantic>=2.5", "pyyaml>=6", "pyjwt[crypto]>=2.8"]  # RSA signing is the primary App auth path
 
 [project.optional-dependencies]
 # Cycle-3: ruff pinned EXACT (was a >= floor floating to latest) — the
 # tree is verified green under this version; CI installs the same bits.
-dev = ["pytest>=8", "ruff==0.16.5"]
+# mypy is advisory in CI (continue-on-error) until full typing lands; pinned
+# exact like ruff so the advisory signal does not drift with the release.
+dev = ["pytest>=8", "ruff==0.16.5", "mypy==1.18.2", "types-PyYAML"]
 
 [tool.ruff]
 line-length = 120
@@ -24,6 +28,17 @@ target-version = "py311"
 # contract is what the code was written against, stated here so ANY ruff
 # version checks the same set; widen it deliberately, never by version drift.
 select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+# Baseline: checks the package only, no strict flags yet (63 known findings at
+# the 2026-11-23 baseline, 18 files). CI runs it advisory; tighten per module
+# with [[tool.mypy.overrides]] and flip continue-on-error off when it is clean.
+python_version = "3.11"
+files = ["fl4write"]
+ignore_missing_imports = true
+warn_unused_configs = true
+show_error_codes = true
+pretty = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

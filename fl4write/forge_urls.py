@@ -16,10 +16,17 @@ def is_github_base(api_base: str) -> bool:
     used to raise raw ValueError out of CLI routing."""
     from urllib.parse import urlsplit
 
+    if not isinstance(api_base, str) or any(c in api_base for c in ("\r", "\n", "\t", "\x00")):
+        return False
     try:
         parts = urlsplit(api_base)
         return (parts.scheme == "https"
                 and parts.hostname == "api.github.com"
-                and parts.port in (None, 443))
+                and parts.port in (None, 443)
+                and parts.path in ("", "/")
+                and not parts.query
+                and not parts.fragment
+                and parts.username is None
+                and parts.password is None)
     except (ValueError, TypeError):
         return False

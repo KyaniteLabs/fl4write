@@ -28,14 +28,25 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.request
 from pathlib import Path
 
-from . import writeguard
+from . import forge_urls, http_client, scrub, writeguard
+from .timestamps import parse_iso
 
 TIER_CADENCE_S = {"hot": 3600, "warm": 4 * 3600, "cold": 24 * 3600}
 STATE_DIR = Path.home() / ".fl4write"
+_MAX_PROBE_BYTES = 4 * 1024 * 1024
+_MAX_KNOWN_BYTES = 16 * 1024 * 1024
+_OWNER_SEG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+_ORIG_URLOPEN = urllib.request.urlopen
+_NoRedirect = http_client.NoRedirectHandler
+
+
+def _urlopen(req: urllib.request.Request, timeout: float = 20):
+    return http_client.urlopen(req, timeout=timeout, module_urlopen=_ORIG_URLOPEN)
 try:
     from .state import STATE_VERSION  # one source of truth (state.py)
 except ImportError:  # pragma: no cover - standalone invocation
@@ -46,11 +57,58 @@ def _known_repo(repo: str) -> bool:
     """Has this repo EVER cycled? The telemetry stream is the durable record
     (a result-file or telemetry line naming the repo = established)."""
     tel = STATE_DIR / "telemetry.jsonl"
+    needle = f'"repo": {json.dumps(repo)}'
     try:
-        with tel.open(encoding="utf-8", errors="ignore") as fh:
-            return any(f'"repo": "{repo}"' in line for line in fh)
+        size = tel.stat().st_size
+        with tel.open("rb") as fh:
+            if size > _MAX_KNOWN_BYTES:
+                fh.seek(size - _MAX_KNOWN_BYTES)
+            chunk = fh.read(_MAX_KNOWN_BYTES).decode("utf-8", errors="ignore")
+        return any(needle in line for line in chunk.splitlines())
     except OSError:
         return False
+
+
+_REPO_FIELD_RE = re.compile(r'"repo": ("(?:[^"\\\n]|\\.)*")')
+
+
+def _known_repos() -> frozenset[str]:
+    """Every repo named in the bounded tail of the telemetry stream, read ONCE
+    (same 16 MiB tail window and ``"repo": "<json>"`` convention as
+    ``_known_repo``). due() calls this once per planning pass instead of
+    re-reading the whole tail for every repo that lacks a state file."""
+    tel = STATE_DIR / "telemetry.jsonl"
+    try:
+        size = tel.stat().st_size
+        with tel.open("rb") as fh:
+            if size > _MAX_KNOWN_BYTES:
+                fh.seek(size - _MAX_KNOWN_BYTES)
+            chunk = fh.read(_MAX_KNOWN_BYTES).decode("utf-8", errors="ignore")
+    except OSError:
+        return frozenset()
+    found: set[str] = set()
+    for token in set(_REPO_FIELD_RE.findall(chunk)):
+        try:
+            value = json.loads(token)
+        except ValueError:
+            continue
+        if isinstance(value, str):
+            found.add(value)
+    return frozenset(found)
+
+
+class _LazyKnownRepos:
+    """Container that performs the single ``_known_repos()`` read on first
+    membership test — a plan whose repos all have state files never reads the
+    telemetry tail at all, and one that needs it reads it exactly once."""
+
+    def __init__(self) -> None:
+        self._repos: frozenset[str] | None = None
+
+    def __contains__(self, repo: object) -> bool:
+        if self._repos is None:
+            self._repos = _known_repos()
+        return repo in self._repos
 
 
 def _state_path(repo: str) -> Path:
@@ -100,6 +158,8 @@ def _read_state(repo: str) -> dict | None:
 def _probe_pushed(owner_type: str, owner: str, token_env: str = "CODESITTER_GITHUB_TOKEN") -> dict[str, float]:
     """One probe per owner: {repo_name: pushed_at_epoch}. User accounts need
     /users/ (the /orgs/ endpoint 404s on them — the Critic's amendment 4)."""
+    if not isinstance(owner, str) or not _OWNER_SEG_RE.fullmatch(owner):
+        return {}
     endpoint = (
         f"https://api.github.com/orgs/{owner}/repos?sort=pushed&per_page=100"
         if owner_type == "org"
@@ -112,30 +172,41 @@ def _probe_pushed(owner_type: str, owner: str, token_env: str = "CODESITTER_GITH
                  **({"Authorization": f"token {token}"} if token else {})},
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            rows = json.loads(resp.read().decode())
-        import calendar
-
+        with _urlopen(req, timeout=20) as resp:
+            try:
+                raw = resp.read(_MAX_PROBE_BYTES + 1)
+            except TypeError:
+                raw = resp.read()
+            if len(raw) > _MAX_PROBE_BYTES:
+                return {}
+            rows = json.loads(raw.decode("utf-8", errors="replace"))
         out = {}
         for r in rows if isinstance(rows, list) else []:
-            pushed = r.get("pushed_at") or ""
-            try:
-                out[r.get("name", "")] = calendar.timegm(time.strptime(pushed, "%Y-%m-%dT%H:%M:%SZ"))
-            except ValueError:
+            if not isinstance(r, dict):
                 continue
+            pushed = r.get("pushed_at") or ""
+            dt = parse_iso(pushed)
+            name = r.get("name")
+            if dt is not None and isinstance(name, str) and name:
+                out[name] = dt.timestamp()
         return out
     except Exception:  # noqa: BLE001 — probe failure never blocks scheduling
         return {}
 
 
 def classify(repo: str, forge_github: bool, pushed_epoch: float | None,
-             now: float) -> tuple[str, str]:
+             now: float, known_repos=None) -> tuple[str, str]:
     """-> (tier, reason). Hot = pushed in the last 25h OR bootstrap OR
     watermark/open-PR activity. Warm = pushed in 7d or unknown. Cold = quiet
-    beyond 7d with healthy state."""
+    beyond 7d with healthy state.
+
+    ``known_repos`` (optional set/container from ``_known_repos()``) replaces
+    the per-repo telemetry-tail scan; ``None`` keeps the original
+    ``_known_repo(repo)`` behavior for existing callers."""
     st = _read_state(repo)
     if st is None:
-        if not _state_path(repo).exists() and not _known_repo(repo):
+        if not _state_path(repo).exists() and not (
+                _known_repo(repo) if known_repos is None else repo in known_repos):
             return "hot", "bootstrap (no state file AND never cycled — new repo)"
         # deleted/missing state on an ESTABLISHED repo is UNKNOWN, never
         # bootstrap-hot and never cold (Sol#9: absence is unproven, not new)
@@ -148,7 +219,7 @@ def classify(repo: str, forge_github: bool, pushed_epoch: float | None,
         base = "hot"
     elif pushed_epoch is not None and (now - pushed_epoch) < 7 * 86400:
         base = "warm"
-    elif pushed_epoch:
+    elif pushed_epoch is not None:
         base = "cold"
     else:
         base = "warm"  # probe failed for this repo — never fail toward cold
@@ -200,10 +271,11 @@ def due(configs: list[tuple[str, str, bool]], now: float | None = None,
         by_repo[repo] = fname
     out = []
     counts = {"hot": 0, "warm": 0, "cold": 0}
+    known = _LazyKnownRepos()  # ONE telemetry-tail read per due() call
     for repo, fname in by_repo.items():
         forge_github = next(g for f, r, g in configs if r == repo)
         pushed = (pushed_map or {}).get(repo) if forge_github else None
-        tier, reason = classify(repo, forge_github, pushed, now)
+        tier, reason = classify(repo, forge_github, pushed, now, known_repos=known)
         counts[tier] = counts.get(tier, 0) + 1
         # stagger by a STABLE FULL-RANGE hash (Sol#5: additive ASCII sums
         # cluster real repo names into the same hourly slot)
@@ -242,7 +314,7 @@ def main() -> int:
         try:
             c = load_config(f)
             primary = next(b for b in c.forges.values() if b.role == "primary")
-            github = "api.github.com" in primary.api_base
+            github = forge_urls.is_github_base(primary.api_base)
             if not writeguard.write_allowed(primary.api_base, c.repo):
                 # The outbound write guard refuses every mutating call to this
                 # target (card t_c7791d3f). Scheduling it would only produce
@@ -252,7 +324,9 @@ def main() -> int:
                 continue
             parsed.append((f, c.repo, github))
         except Exception as exc:  # noqa: BLE001 — a bad config cycles anyway
-            alerts.append(f"config {f} unparseable ({str(exc)[:60]}) — scheduled hot as fallback")
+            alerts.append(
+                f"config {f} unparseable ({scrub.redact_credentials(str(exc))[:60]}) — scheduled hot as fallback"
+            )
             parsed.append((f, f"__unparsed__{f}", True))
     org_map = _probe_pushed("org", "KyaniteLabs")
     user_map = _probe_pushed("user", "simongonzalezdc")

@@ -85,7 +85,10 @@ def _receive(stream, limit, deadline=None):
     size = struct.unpack("!I", _read(stream, 4, deadline))[0]
     if size > limit:
         raise ProxyError("model transport frame exceeds limit")
-    return json.loads(_read(stream, size, deadline))
+    try:
+        return json.loads(_read(stream, size, deadline))
+    except (ValueError, UnicodeError) as exc:
+        raise ProxyError(code="invalid_response") from exc
 
 
 def _encode(value, limit):
@@ -101,11 +104,15 @@ def _send(stream, value, limit):
 
 
 def request(socket_path: str, endpoint: str, payload: dict) -> dict:
+    deadline = time.monotonic() + 190
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
         stream.settimeout(190)
-        stream.connect(socket_path)
-        _send(stream, {"endpoint": endpoint, "payload": payload}, MAX_REQUEST)
-        response = _receive(stream, MAX_FRAME)
+        try:
+            stream.connect(socket_path)
+            _send(stream, {"endpoint": endpoint, "payload": payload}, MAX_REQUEST)
+            response = _receive(stream, MAX_FRAME, deadline=deadline)
+        except TimeoutError as exc:
+            raise ProxyError(code="request_timeout") from exc
     return _unwrap(response)
 
 
@@ -116,10 +123,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _provider(value):
     """Run only in the owned subprocess so timeout/cleanup can stop HTTP I/O."""
+    import urllib.parse
+
+    endpoint = value.get("endpoint", "")
+    parsed = urllib.parse.urlsplit(endpoint) if isinstance(endpoint, str) else None
+    if parsed is None or parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ProxyError("invalid provider endpoint")
+    key = value.get("key", "")
+    if not isinstance(key, str) or any(c in key for c in ("\r", "\n", "\x00")):
+        raise ProxyError("invalid provider credential")
     headers = {"Content-Type": "application/json", "User-Agent": "fl4write/model-test-proxy"}
-    if value["key"]:
-        headers["Authorization"] = "Bearer " + value["key"]
-    req = urllib.request.Request(value["endpoint"], data=json.dumps(value["payload"]).encode(),
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(endpoint, data=json.dumps(value["payload"]).encode(),
                                  headers=headers, method="POST")
     with urllib.request.build_opener(_NoRedirect()).open(req, timeout=180) as response:
         raw = response.read(MAX_RESPONSE + 1)
@@ -232,7 +248,13 @@ class ModelProxy:
                 expected["thinking"] = {"type": route.thinking}
             if (value["endpoint"] == route.endpoint and isinstance(payload, dict)
                     and set(payload) == set(expected) | {"messages"}
-                    and all(payload[k] == v and type(payload[k]) is type(v) for k, v in expected.items())):
+                    and all(
+                        (payload[k] == v and (
+                            type(payload[k]) is type(v)
+                            or (k == "temperature" and type(payload[k]) in (int, float) and type(v) in (int, float))
+                        ))
+                        for k, v in expected.items()
+                    )):
                 return route, key
         return None
 
@@ -260,7 +282,7 @@ class ModelProxy:
         try:
             result = self._forward(value["payload"], route.endpoint, key)
             _encode(result, MAX_RESPONSE)
-        except Exception:
+        except BaseException:
             with self.lock:
                 self.failed += 1
             raise
@@ -283,30 +305,43 @@ class ModelProxy:
                         return
                     owner.streams.add(self.request)
                     owner.handlers.add(threading.current_thread())
+                sent = False
                 try:
                     value = _receive(self.request, MAX_REQUEST, time.monotonic() + FRAME_TIMEOUT_S)
                     response = {"ok": True, "data": owner._dispatch(value)}
                     self.request.settimeout(FRAME_TIMEOUT_S)
+                    sent = True
                     _send(self.request, response, MAX_FRAME)
                 except Exception as exc:
-                    try:
-                        self.request.settimeout(FRAME_TIMEOUT_S)
-                        _send(self.request, _error_response(exc), MAX_FRAME)
-                    except OSError:
-                        pass
+                    if not sent:
+                        try:
+                            self.request.settimeout(FRAME_TIMEOUT_S)
+                            _send(self.request, _error_response(exc), MAX_FRAME)
+                        except OSError:
+                            pass
                 finally:
                     with owner.lock:
                         owner.streams.discard(self.request)
                         owner.handlers.discard(threading.current_thread())
         self.directory = tempfile.TemporaryDirectory(prefix="fl4write-model-proxy-", dir="/tmp")
         self.socket_path = Path(self.directory.name) / "model.sock"
-        self.server = _Server(str(self.socket_path), Handler)
-        Path(self.directory.name).chmod(0o711)
-        self.socket_path.chmod(0o600)
-        if os.getuid() == 0:
-            os.chown(self.socket_path, 65534, 65534)
-        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-        self.thread.start()
+        self.server = None
+        try:
+            self.server = _Server(str(self.socket_path), Handler)
+            self.socket_path.chmod(0o600)
+            if os.getuid() == 0:
+                os.chown(self.socket_path, 65534, 65534)
+            Path(self.directory.name).chmod(0o711)
+            self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            self.thread.start()
+        except BaseException:
+            if self.server is not None:
+                try:
+                    self.server.server_close()
+                except OSError:
+                    pass
+            self.directory.cleanup()
+            raise
         return self
 
     def __exit__(self, *args):
@@ -314,19 +349,29 @@ class ModelProxy:
             self.closed = True
             children, streams, handlers = list(self.children), list(self.streams), list(self.handlers)
             self.key = ""
-        for child in children:
-            if child.poll() is None:
-                child.kill()
-            child.wait(timeout=5)
-        for stream in streams:
+            self._pairs = [(r, "") for r, _ in self._pairs]
+        try:
+            for child in children:
+                try:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            for stream in streams:
+                try:
+                    stream.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        finally:
             try:
-                stream.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=1)
-        self.directory.cleanup()
+                self.server.shutdown()
+            finally:
+                try:
+                    self.server.server_close()
+                finally:
+                    self.thread.join(timeout=1)
+                    self.directory.cleanup()
         for handler in handlers:
             handler.join(timeout=1)
         if any(handler.is_alive() for handler in handlers):
@@ -337,7 +382,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--provider"]:
     try:
         result = {"ok": True, "data": json.loads(_provider(json.load(sys.stdin)))}
     except urllib.error.HTTPError as exc:
-        retry = exc.headers.get("Retry-After", "") if exc.headers else ""
+        retry = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
         retry = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) <= 5 else None
         result = _error_response(ProxyError(code="provider_http", http_status=exc.code, retry_after=retry))
     except TimeoutError:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class PullRequest(BaseModel):
@@ -20,6 +20,20 @@ class PullRequest(BaseModel):
     is_bot_author: bool = False
     state: str = "open"
     merged_at: str = ""  # ISO timestamp; "" = not merged (post-merge sweep key)
+
+    @field_validator("number", mode="before")
+    @classmethod
+    def _reject_bool_number(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("PR number must be an integer, not bool")
+        return v
+
+
+# A credential the analyzer proved in the anchored source. Owner decision
+# (2026-11-10): such a finding is always Critical, so the model nit-filter
+# (gatekeeper) may neither drop nor demote it. Only the analyzer sets this
+# category, and it strips it from any finding the source does not prove.
+VERIFIED_SECRET_CATEGORY = "secret (verified in source)"
 
 
 class Finding(BaseModel):
@@ -38,6 +52,20 @@ class Finding(BaseModel):
     # or any invented default. Invalid values are stripped upstream (never
     # coerced), so an out-of-range or non-numeric claim degrades to "absent".
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @field_validator("line", mode="before")
+    @classmethod
+    def _reject_bool_line(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("finding line must be an integer, not bool")
+        return v
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _reject_bool_confidence(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("finding confidence must be a number in [0, 1], not bool")
+        return v
 
 
 class ReviewDoc(BaseModel):

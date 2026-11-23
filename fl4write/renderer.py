@@ -64,8 +64,9 @@ _TONES = {
 
 def _tone_for(pr: PullRequest, config: RepoConfig) -> str:
     if pr.is_fork:
-        return config.tone_fork_override
-    return config.tone
+        tone = config.tone_fork_override
+        return "balanced" if tone == "roast" or tone not in _TONES else tone
+    return config.tone if config.tone in _TONES else "balanced"
 
 
 def _md_escape_block(text: str) -> str:
@@ -107,6 +108,8 @@ def parse_finding_lines(body: str) -> list[tuple[str, str, int, str]]:
             # Zero-findings review: absurd line magnitudes (e.g. 5000-digit
             # integers, which CPython refuses to convert) must skip the row,
             # not crash comment parsing — bodies come back from the forge.
+            continue
+        if lineno <= 0:
             continue
         findings.append((match.group("sev"), match.group("path"), lineno, rule))
     return findings
@@ -275,7 +278,9 @@ def render_review(
 
     if findings or resolved:
         head += _severity_table(findings) + "\n\n"
-        head += f"`{pr.repo}#{pr.number}` @ `{pr.head_sha[:8]}` · {len(findings)} findings"
+        repo_span = _code_span(f"{scrub.inline(pr.repo, 128)}#{pr.number}")
+        sha_span = _code_span(scrub.inline(pr.head_sha[:8], 16))
+        head += f"{repo_span} @ {sha_span} · {len(findings)} findings"
         if gatekeeper_dropped:
             head += f" · 🧹 {gatekeeper_dropped} nits filtered"
         head += "\n\n"
@@ -291,7 +296,7 @@ def render_review(
             )
         if resolved:
             lines = "\n".join(
-                f"- ✅ {_code_span('~' + f.path + ':' + str(f.line))} "
+                f"- ✅ {_code_span('~' + scrub.scrub(scrub.controls(f.path)) + ':' + str(f.line))} "
                 f"({_code_span(_rule_display(f.rule_id))})" for f in resolved)
             sections.append(f"### ✅ Resolved since last review\n\n{lines}")
         body = "\n\n---\n\n".join(sections)
@@ -304,18 +309,18 @@ def render_review(
         # the banner above already carries the disclosure
         body = _TONES[tone] + "Review incomplete (diff truncated) — no merge signal.\n"
 
+    safe_hash = re.sub(r"[^A-Za-z0-9_.-]", "", str(review_hash))[:64] or "0"
+    marker_line = f"<!-- {MARKER.format(review_hash=safe_hash)} -->\n"
     footer = (
         f"\n\n---\n"
         f"*Reviewed by **FL4WRITE** · tone: {tone} · "
         f"[org law](https://github.com/KyaniteLabs/fl4write/blob/main/fl4write/law.py)*\n"
-        f"<!-- {MARKER.format(review_hash=review_hash)} -->\n"
+        f"{marker_line}"
     )
     out = head + body + footer
 
-
-    # F9-A10: validate the CORE body — the bot's own trailing HTML comment
-    # marker is legitimate; everything else must be clean
-    _core = re.sub(r"\n?<!--.*?-->\s*$", "", out)
+    # Validate everything except the exact trailing marker we just emitted.
+    _core = out[:-len(marker_line)]
     scrub.assert_clean(_core)
     return out
 

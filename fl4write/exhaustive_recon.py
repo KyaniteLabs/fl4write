@@ -121,6 +121,10 @@ class ReconProgress:
         try:
             return extract_json(call(route, prompt, "file", system), envelope_key=envelope)
         except Exception as exc:
+            from .telemetry import TelemetryCustodyError
+            from .writeguard import OutOfBoundsWrite
+            if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
+                raise
             raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
 
     def response(self, index, prompt, request, route, call, system):
@@ -258,6 +262,10 @@ def _concurrent_pass(sources, request, route, screen_route, ledger, progress, ca
                     try:
                         value = future.result()
                     except Exception as exc:
+                        from .telemetry import TelemetryCustodyError
+                        from .writeguard import OutOfBoundsWrite
+                        if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
+                            raise
                         raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
                     findings += _validated(value, path, start, end, source)
                     progress.accept(prompt, value)
@@ -292,6 +300,10 @@ def _concurrent_pass(sources, request, route, screen_route, ledger, progress, ca
                 except Deferred:
                     raise
                 except Exception as exc:
+                    from .telemetry import TelemetryCustodyError
+                    from .writeguard import OutOfBoundsWrite
+                    if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
+                        raise
                     raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
                 if set(verdict) != {"flag"} or not isinstance(verdict["flag"], bool):
                     raise Deferred("model unavailable or returned unusable output: screen verdict is not a boolean flag")
@@ -317,6 +329,10 @@ def _concurrent_pass(sources, request, route, screen_route, ledger, progress, ca
                 except Deferred:
                     raise
                 except Exception as exc:
+                    from .telemetry import TelemetryCustodyError
+                    from .writeguard import OutOfBoundsWrite
+                    if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
+                        raise
                     raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
             for offset in range(admissible):
                 path, source, digest, start, end, prompt = window[offset]
@@ -339,6 +355,15 @@ def worker(request_path, caller=None):
     from .exhaustive_core import Deferred, _RECON_SYSTEM, _atomic_json, _recon_prompts, _text_sources, _validated
 
     request = json.loads(request_path.read_text(encoding="utf-8"))
+    if not isinstance(request, dict):
+        raise Deferred("recon worker request must be a JSON object")
+    for field in ("max_calls", "max_tokens", "chunk_chars"):
+        val = request.get(field)
+        if type(val) is not int or val <= 0:
+            raise Deferred(f"recon worker parameter {field} must be a positive integer")
+    concurrency = request.get("concurrency", 1)
+    if type(concurrency) is not int or concurrency <= 0:
+        raise Deferred("recon worker parameter concurrency must be a positive integer")
     route = ModelRoute.model_validate(request["route"])
     screen_route = ModelRoute.model_validate(request["screen_route"]) if request.get("screen_route") else None
     sources = list(_text_sources(Path(request["tree"])))

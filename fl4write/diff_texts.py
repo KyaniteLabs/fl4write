@@ -9,6 +9,17 @@ from __future__ import annotations
 import re
 
 
+def _split_lines(text: str) -> list[str]:
+    """Split ONLY on ASCII CR/LF so Unicode line separators (U+2028/U+2029)
+    inside diff content cannot inject fake diff/hunk headers."""
+    if not text:
+        return []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    return normalized.split("\n")
+
+
 
 def _diff_block_path(header: str, lines: list[str]) -> str | None:
     """Prefer unambiguous destination metadata before the diff body starts."""
@@ -117,14 +128,16 @@ def _diff_path_texts(diff_text: str) -> dict[str, str]:
     out: dict[str, str] = {}
     header: str | None = None
     parts: list[str] = []
-    for line in diff_text.splitlines():
+    for line in _split_lines(diff_text):
         if line.startswith("diff --git "):
             if header is not None and (path := _diff_block_path(header, parts)) is not None:
-                out[path] = "\n".join(parts)
+                block = "\n".join(parts)
+                out[path] = f"{out[path]}\n{block}" if path in out else block
             header = line
             parts = []
         elif header is not None:
             parts.append(line)
     if header is not None and (path := _diff_block_path(header, parts)) is not None:
-        out[path] = "\n".join(parts)
+        block = "\n".join(parts)
+        out[path] = f"{out[path]}\n{block}" if path in out else block
     return out

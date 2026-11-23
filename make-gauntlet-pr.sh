@@ -15,14 +15,32 @@ if [ "${1:-}" = "--refresh" ]; then
   shift
 fi
 R="${1:?usage: make-gauntlet-pr.sh [--refresh] <owner>/<repo> [workdir]}"
-WD="${2:-$(mktemp -d)}"
+if [[ ! "$R" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  echo "error: invalid repo '$R' (expected owner/repo)" >&2
+  exit 2
+fi
+AUTO_WD=0
+if [ -n "${2:-}" ]; then
+  WD="$2"
+  case "$WD" in
+    -*) echo "error: workdir '$WD' must not start with '-'" >&2; exit 2 ;;
+  esac
+else
+  WD="$(mktemp -d)"
+  AUTO_WD=1
+  trap 'rm -rf "$WD"' EXIT
+fi
 
 if [ ! -d "$WD/.git" ]; then
   git clone -q "https://github.com/$R.git" "$WD"
 fi
 cd "$WD"
 DEFAULT=$(gh repo view "$R" --json defaultBranchRef --jq .defaultBranchRef.name)
-git fetch -q origin "$DEFAULT"
+if [ -z "$DEFAULT" ] || [[ "$DEFAULT" == -* ]]; then
+  echo "error: could not resolve default branch for $R" >&2
+  exit 1
+fi
+git fetch -q origin -- "$DEFAULT"
 ROOT=$(git rev-list --max-parents=0 "origin/$DEFAULT" | tail -1)
 EMPTY_TREE=$(git hash-object -t tree /dev/null)
 BASE_C=$(git commit-tree "$EMPTY_TREE" -p "$ROOT" -m "gauntlet: empty baseline (root-anchored) — full-tree review vehicle, never merges")
@@ -49,7 +67,7 @@ if [ -n "$PRN" ]; then
   CF=$(gh pr view "$PRN" -R "$R" --json changedFiles --jq .changedFiles)
   TOTAL=$(gh api "repos/$R/git/trees/$(git rev-parse origin/$DEFAULT)" --jq '.tree | length' 2>/dev/null || echo "?")
   echo "gauntlet PR #$PRN: changed_files=$CF (tree has ~$TOTAL files)"
-  if [ "$CF" -lt 5 ]; then
+  if [[ "$CF" =~ ^[0-9]+$ ]] && [ "$CF" -lt 5 ]; then
     echo "WARNING: changed_files < 5 — possible delta-only diff (epoch void class). Check head is gauntlet/target, not main."
   fi
 fi

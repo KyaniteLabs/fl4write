@@ -4,6 +4,7 @@ import pytest
 from fl4write import engine, state
 from fl4write import engine_omni
 from fl4write.models import Finding, ReviewDoc
+from fl4write.outcomes import ReviewMark
 from test_fl4write import FakeForge, make_config, make_pr
 
 
@@ -115,7 +116,7 @@ def test_gated_off_open_pr_drops_stale_pending(lane, monkeypatch, tmp_path):
     forge.prs = [pr]
     monkeypatch.setattr(engine, "adapter_for", lambda *a: forge)
     monkeypatch.setattr(engine, "_poll_fix_merges", lambda *a, **k: None)
-    state.mark_reviewed(st, pr.number, pr.head_sha, "test")
+    state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.REVIEWED, 0)
     st["prs"]["1"]["pending_fixes"] = [findings[0].model_dump()]
     st["prs"]["1"]["pending_fix_sha"] = pr.head_sha
     path = tmp_path / "state.json"
@@ -134,7 +135,7 @@ def test_open_pr_resume_stall_alerts_like_post_merge(lane, monkeypatch, tmp_path
     forge.prs = [pr]
     monkeypatch.setattr(engine, "adapter_for", lambda *a: forge)
     monkeypatch.setattr(engine, "_poll_fix_merges", lambda *a, **k: None)
-    state.mark_reviewed(st, pr.number, pr.head_sha, "test")
+    state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.REVIEWED, 0)
     st["prs"]["1"]["pending_fixes"] = [findings[0].model_dump()]
     st["prs"]["1"]["pending_fix_sha"] = pr.head_sha
     path = tmp_path / "state.json"

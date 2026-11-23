@@ -19,6 +19,9 @@ from .analyzer import MAX_FILE_BYTES
 from .config import RepoConfig
 from .forges import ForgeAdapter, ForgeError
 from .models import CycleReport, Finding, PullRequest
+from .outcomes import FIX_FAILURES, FixStatus, ReviewMark, ReviewStep, fix_status, raw_fix_status
+from .telemetry import TelemetryCustodyError
+from .writeguard import OutOfBoundsWrite
 
 log = logging.getLogger(__name__)
 
@@ -89,10 +92,11 @@ def _omni_report_body(config: RepoConfig, findings: list[dict], scanned: int, to
     Capped — the rest live in state (GitHub issue bodies cap at 64KB)."""
     cap = config.omnisweep.max_findings_in_issue
     sev_order = {s: i for i, s in enumerate(config.severity_vocab)}
-    ordered = sorted(findings, key=lambda f: sev_order.get(f["sev"], 99))
+    ordered = sorted(findings, key=lambda f: sev_order.get(f.get("sev", "Nit"), 99))
     counts: dict[str, int] = {}
     for f in findings:
-        counts[f["sev"]] = counts.get(f["sev"], 0) + 1
+        sev_key = f.get("sev", "Nit")
+        counts[sev_key] = counts.get(sev_key, 0) + 1
     table = "| Severity | Count |\n|---|---|\n" + "\n".join(
         f"| {s} | {counts.get(s, 0)} |" for s in config.severity_vocab
     )
@@ -105,7 +109,13 @@ def _omni_report_body(config: RepoConfig, findings: list[dict], scanned: int, to
         "",
     ]
     for f in ordered[:cap]:
-        lines.append(f"### {f['sev']} — `{f['path']}:{f['line']}` — `{f['rule']}`\n{f['msg']}\n")
+        sev_safe = scrub.inline(str(f.get("sev", "Nit")), 24)
+        path_safe = renderer.path_display(str(f.get("path", "?")))
+        line_no = f.get("line", 0)
+        rule_safe = renderer._code_span(scrub.inline(str(f.get("rule", "?")), 80))
+        msg_safe = renderer._md_escape_block(scrub.redact_credentials(scrub.scrub(str(f.get("msg", "")))))
+        loc_safe = renderer._code_span(f"{path_safe}:{line_no}")
+        lines.append(f"### {sev_safe} — {loc_safe} — {rule_safe}\n{msg_safe}\n")
     if len(ordered) > cap:
         lines.append(f"… and {len(ordered) - cap} more findings recorded in sweep state.\n")
     if complete:
@@ -116,7 +126,9 @@ def _omni_report_body(config: RepoConfig, findings: list[dict], scanned: int, to
         lines.append("_This finding-based score is subject to missing-evidence caps; "
                      "it is not an exhaustive certification._\n")
         lines.append("_Sweep complete. Findings above are at current HEAD; the fix lane (if enabled for this repo) will open PRs for qualifying severities._")
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    scrub.assert_clean(body)
+    return body
 
 
 def _omni_fix_phase(
@@ -179,25 +191,35 @@ def _omni_fix_phase(
             rule_id=f["rule"], severity=f["sev"], path=f["path"], line=f["line"],
             category="omnisweep", message=f["msg"],
         )
-        # Cycle-3: one-shot synth context — no tracked depth exists here;
-        # bounded instead by fix_attempted flags + the per-cycle cap.
-        result = executor.attempt_fix(synth, finding, config, depth_used=0)
-        status = result.get("status")
-        if status == "error":
+        try:
+            result = executor.attempt_fix(synth, finding, config, depth_used=0)
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            f["fix_attempted"] = False
+            report.fix_failures += 1
+            report._fix_failure_notes.append(f"omni {f['path']}:{f['line']} crash: {type(exc).__name__}")
+            continue
+        status = fix_status(result)
+        if status is FixStatus.ERROR:
             # MECE round-6 (M3 stream candidate, desk-verified): a transient
             # error (network/model) marked the finding attempted BEFORE the
             # call, so it was never retried on a later cycle — un-mark it:
             # terminal outcomes (pr_opened/testfail/nofix) stay attempted,
             # transient errors retry (per-cycle cap still bounds the burn)
             f["fix_attempted"] = False
-        if status == "pr_opened":
+        if status is FixStatus.PR_OPENED:
             report.fix_prs_opened += 1
-        elif status in ("error", "testfail", "nofix"):
+        elif status is not None:
+            # failures, rail blocks and policy skips: the finding did not get
+            # its fix, so each is counted under its real name
             report.fix_failures += 1
-            report._fix_failure_notes.append(f"omni {f['path']}:{f['line']} {status}: {str(result.get('reason'))[:60]}")
+            report._fix_failure_notes.append(
+                f"omni {f['path']}:{f['line']} {status.value}: {str(result.get('reason'))[:60]}")
         else:
             report.fix_failures += 1
-            report._fix_failure_notes.append(f"omni {f['path']}:{f['line']} unknown-status {status!r}")
+            report._fix_failure_notes.append(
+                f"omni {f['path']}:{f['line']} unknown-status {raw_fix_status(result)!r}")
 
 
 def _omni_completed_actions(config, primary, st, report, *, allow_fixes=True,
@@ -238,7 +260,7 @@ def _omnisweep_step(
     import fnmatch
 
     from . import gatekeeper
-    from .analyzer import ModelUnavailable, analyze
+    from .analyzer import ModelPlaneDown, ModelUnavailable, analyze
 
     if config.shadow:
         # MECE round-6 (sol F6-E01): shadow is a dry run — omnisweep under
@@ -246,6 +268,9 @@ def _omnisweep_step(
         # the live sweep; the cutover scans from scratch and publishes).
         # Zero model spend: shadow omnisweep has no consumer.
         log.info("omnisweep: shadow mode — sweep skipped (dry-run law)")
+        return
+    if getattr(report, "_plane_down", False):
+        report.model_parked += 1
         return
     if st.get("omni_complete"):
         report.omni_findings = len(st.get("omni_findings", []))  # F5-011
@@ -388,7 +413,7 @@ def _omnisweep_step(
                 and not any(fnmatch.fnmatch(pp, pat) for pat in excludes)]
         fp_meta = "\x00".join(f"{pp}:{sz}" for (pp, sz) in sorted(_eff))
         fp_meta += "\x00excl:" + "\x00".join(sorted(excludes))
-        _anchor = _probe_head(primary, config.repo)
+        _anchor = _anchor0
         if _anchor:
             fp_meta += "\x00head:" + _anchor
         fp = _hl.sha256(fp_meta.encode()).hexdigest()[:16]
@@ -475,6 +500,15 @@ def _omnisweep_step(
         try:
             doc = analyze(synth, {path}, content, config, mode="file")
             st.setdefault("omni_file_fails", {}).pop(path, None)
+        except ModelPlaneDown as exc:
+            if not report.model_parked:
+                report.alerts.append(
+                    f"model plane down — omnisweep PARKED this cycle, zero failure counters written: {exc}"
+                )
+            report.model_parked += 1
+            report._plane_down = True
+            log.warning("omnisweep model plane down at %s (parked, no counters): %s", path, exc)
+            break
         except ModelUnavailable as exc:
             report.model_unavailable += 1
             fails = int(st.setdefault("omni_file_fails", {}).get(path, 0)) + 1
@@ -483,7 +517,9 @@ def _omnisweep_step(
             # a file whose review exceeds max_tokens deferred forever, stalling
             # everything behind it). One retry, then skip-and-record.
             if fails >= 2:
-                st.setdefault("omni_unscannable", []).append(path)
+                unsc = st.setdefault("omni_unscannable", [])
+                if path not in unsc:
+                    unsc.append(path)
                 st["omni_cursor"] = path
                 log.warning("omnisweep: %s unscannable after %d attempts — skipped, recorded", path, fails)
                 continue
@@ -809,9 +845,9 @@ def _retro_sweep(
                 oldest_processed = pr.merged_at
             continue  # already reviewed at this SHA while it was open — nothing to catch
         try:
-            outcome = _retro_review_pr(
+            outcome = ReviewStep(_retro_review_pr(
                 pr, config, primary, get_diff, shadow_sink, st, report,
-            )
+            ))
         except ForgeError as exc:
             # MECE round-3 (glm F3-1): per-PR containment like post-merge —
             # a forge hiccup defers THIS PR, never crashes the cycle
@@ -821,15 +857,19 @@ def _retro_sweep(
                 st["retro_seen"] = {int(n): True for n in seen}
             state.save_state(state_path, st)
             break
-        if outcome == "shadow":
+        if outcome is ReviewStep.SHADOW:
             shadow_belt[str(pr.number)] = pr.head_sha
             if not config.shadow:
                 oldest_processed = pr.merged_at
             continue
-        if outcome == "deferred":
+        if outcome is ReviewStep.DEFERRED:
             seen.discard(pr.number)  # retry next cycle
             if not config.shadow:
-                st["retro_seen"] = {n: True for n in seen}
+                st["retro_seen"] = {str(n): True for n in seen}
+            if getattr(report, "_plane_down", False):
+                # Model plane outage: park cleanly with zero defer/park counters.
+                state.save_state(state_path, st)
+                break
             # MECE round-4 (luna F4-004): consecutive deferrals on one PR burn
             # the lane every cycle while the model/env is down — park after a
             # bounded retry count, surfaced by the alert
@@ -901,11 +941,11 @@ def _retro_review_pr(
         # t_0a2166a1: the open/post-merge lane already classified the plane
         # down this cycle — defer the retro too, zero spend while parked.
         report.model_parked += 1
-        return "deferred"
+        return ReviewStep.DEFERRED
     diff = get_diff(pr)
     if diff is None:
         report.skipped_diff_unavailable += 1
-        return "deferred"
+        return ReviewStep.DEFERRED
     diff_files, diff_text = diff
 
     try:
@@ -919,10 +959,10 @@ def _retro_review_pr(
                 f"model plane down — retro reviews PARKED this cycle: {exc}")
         report.model_parked += 1
         report._plane_down = True
-        return "deferred"
+        return ReviewStep.DEFERRED
     except ModelUnavailable:
         report.model_unavailable += 1
-        return "deferred"  # retro never caps: the cursor already passed it; retry is free
+        return ReviewStep.DEFERRED  # retro never caps: the cursor already passed it; retry is free
 
     findings = doc.findings
     dropped_here = 0  # MECE round-4 (luna F4-006): per-PR count for the comment
@@ -944,8 +984,8 @@ def _retro_review_pr(
     if not findings and not _has_prior_findings(primary, config, pr.number):
         # all-zombie or clean: post NOTHING on the old PR (zero-noise law);
         # the state record is the audit trail.
-        state.mark_reviewed(st, pr.number, pr.head_sha, "retro:0")
-        return "reviewed"
+        state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.RETRO, 0)
+        return ReviewStep.REVIEWED
 
     rh = f"{pr.head_sha[:12]}{len(findings):04x}"
     previous: list[Finding] = []
@@ -961,16 +1001,16 @@ def _retro_review_pr(
         if shadow_sink:
             shadow_sink(config.repo, pr.number, body)
         report.shadow_only = True
-        state.mark_reviewed(st, pr.number, pr.head_sha, f"shadow:{len(findings)}")
+        state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.SHADOW, len(findings))
         report.retro_reviewed += 1
-        return "shadow"
+        return ReviewStep.SHADOW
     if existing:
         primary.update_comment(config.repo, pr.number, existing[0], body)
     else:
         primary.create_comment(config.repo, pr.number, body)
-    state.mark_reviewed(st, pr.number, pr.head_sha, f"retro:{len(findings)}")
+    state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.RETRO, len(findings))
     report.retro_reviewed += 1
-    return "reviewed"
+    return ReviewStep.REVIEWED
 
 
 def _has_prior_findings(primary: ForgeAdapter, config: RepoConfig, number: int) -> bool:
@@ -1081,9 +1121,13 @@ def _ci_watch_step(
             if not a.get("path") or not a.get("message"):
                 continue
             try:
-                # annotation line is forge-external: non-numeric values must not
-                # crash the watch (UltraQA round 2)
-                ann_line = int(a.get("start_line") or a.get("line") or 0) or 1
+                raw_line = a.get("start_line")
+                if raw_line is None or isinstance(raw_line, bool):
+                    raw_line = a.get("line")
+                if isinstance(raw_line, bool) or raw_line is None:
+                    ann_line = 1
+                else:
+                    ann_line = max(1, int(raw_line))
             except (TypeError, ValueError, OverflowError):
                 ann_line = 1
             # MECE round-5 (sol F5-008): every annotation field is forge-
@@ -1125,7 +1169,7 @@ def _ci_watch_step(
         # persist the acted belt (the head stays summonable)
         report.alerts.append("ci_watch: cycle deadline reached — red head deferred to next cycle")
         return
-    if findings and run_fixes and config.fix.enabled and not config.shadow:
+    if findings and run_fixes and config.fix.enabled and not config.shadow and primary.name == "github":
         # Synthetic PR anchored at the red head: the fix lane fetches the file
         # at this SHA, patches, tests sandboxed, opens a follow-up PR. A
         # sha-derived number keeps branch names unique per red head.
@@ -1147,15 +1191,32 @@ def _ci_watch_step(
             report.fix_attempts += 1
             # Cycle-3: one-shot synth context like omnisweep — bounded by
             # max_annotations, not by a tracked depth.
-            result = executor.attempt_fix(synth, f, config, depth_used=0)
-            status = result.get("status")
-            if status == "pr_opened":
-                report.ci_fix_prs_opened += 1
-            elif status in ("error", "testfail", "nofix"):
+            try:
+                result = executor.attempt_fix(synth, f, config, depth_used=0)
+            except (OutOfBoundsWrite, TelemetryCustodyError):
+                raise
+            except Exception as exc:  # noqa: BLE001
                 report.fix_failures += 1
-                report._fix_failure_notes.append(f"ci@{head[:8]} {status}: {str(result.get('reason'))[:80]}")
-                if status == "error":
+                report._fix_failure_notes.append(f"ci@{head[:8]} crash: {type(exc).__name__}")
+                break
+            status = fix_status(result)
+            if status is FixStatus.PR_OPENED:
+                report.ci_fix_prs_opened += 1
+            elif status in FIX_FAILURES:
+                report.fix_failures += 1
+                report._fix_failure_notes.append(
+                    f"ci@{head[:8]} {status.value}: {str(result.get('reason'))[:80]}")
+                if status is FixStatus.ERROR:
                     break  # environmental failure: stop burning attempts this cycle
+            elif status in (FixStatus.BLOCKED, FixStatus.SKIPPED):
+                # a rail or policy refused this red-head fix: the issue
+                # escalation below is the human surface, but it is noted
+                report._fix_failure_notes.append(
+                    f"ci@{head[:8]} {status.value}: {str(result.get('reason'))[:80]}")
+            else:
+                report.fix_failures += 1
+                report._fix_failure_notes.append(
+                    f"ci@{head[:8]} unknown-status {raw_fix_status(result)!r}")
         opened = report.ci_fix_prs_opened
     else:
         opened = 0
@@ -1168,19 +1229,25 @@ def _ci_watch_step(
             # limit and the escalation failed forever at that HEAD
             _names = [scrub.inline(r.get("name") or "?", 60) for r in failing]
             _title = f"CI red on main @ {head[:8]} — {', '.join(_names)}"
-            executor.open_issue(
-                config.repo,
-                title=_title[:140],
-                body=(
-                    "## FL4WRITE CI watch — human action required\n\n"
-                    f"Default-branch HEAD `{head}` is red; no automated fix landed.\n\n"
-                    f"Failing checks:\n" + "\n".join(summaries) +
-                    "\n\n_Findings from annotations:_\n"
-                    + ("\n".join(f"- {renderer._code_span(renderer.path_display(f.path) + ':' + str(f.line))} — {scrub.inline(f.message, 120)}" for f in findings) or "(no file-level annotation findings — run-level/meta annotations only, or none)")
-                ),
+            _title = _title[:140]
+            _body = (
+                "## FL4WRITE CI watch — human action required\n\n"
+                f"Default-branch HEAD `{head}` is red; no automated fix landed.\n\n"
+                f"Failing checks:\n" + "\n".join(summaries) +
+                "\n\n_Findings from annotations:_\n"
+                + ("\n".join(f"- {renderer._code_span(renderer.path_display(f.path) + ':' + str(f.line))} — {scrub.inline(f.message, 120)}" for f in findings) or "(no file-level annotation findings — run-level/meta annotations only, or none)")
             )
+            scrub.assert_clean(_body)
+            if primary.name == "github":
+                executor.open_issue(config.repo, title=_title, body=_body)
+            else:
+                created = primary.open_issue(config.repo, _title, _body)
+                if created is None:
+                    raise ForgeError(f"primary.open_issue returned None for {config.repo}")
             report.ci_escalations += 1
             st[f"ci_acted:{head}"] = True
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:  # noqa: BLE001 — escalation must not kill the cycle
             report.alerts.append(f"ci_watch escalation failed for {config.repo}: {exc}")
     elif opened:

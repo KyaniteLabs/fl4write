@@ -33,8 +33,10 @@ import urllib.parse
 from . import telemetry
 
 MUTATING_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
+READ_ONLY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 GITHUB_API_HOST = "api.github.com"
+GITHUB_WEB_HOST = "github.com"
 ORG_FORGEJO_HOST = "git.kyanitelabs.tech"
 
 GITHUB_WRITE_OWNERS = frozenset({"kyanitelabs"})
@@ -48,6 +50,7 @@ ALLOWLIST = {
 }
 
 _OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$")
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
 class OutOfBoundsWrite(RuntimeError):
@@ -66,6 +69,25 @@ class OutOfBoundsWrite(RuntimeError):
         self.repo = repo
         self.method = method
         self.caller = caller
+
+
+def _parse_origin(raw: str) -> tuple[str, str, int] | None:
+    if not isinstance(raw, str) or not raw.strip() or any(ord(c) < 0x20 for c in raw):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(raw.strip())
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if scheme not in _DEFAULT_PORTS or not host:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    return scheme, host.casefold(), port if port is not None else _DEFAULT_PORTS[scheme]
 
 
 def _org_forgejo_hosts() -> frozenset[str]:
@@ -89,6 +111,16 @@ def _org_forgejo_hosts() -> frozenset[str]:
     return frozenset(hosts)
 
 
+def _org_forgejo_origins() -> frozenset[tuple[str, str, int]]:
+    origins = {("https", ORG_FORGEJO_HOST, 443)}
+    raw = os.environ.get("FL4WRITE_FORGEJO_API_BASE", "").strip()
+    if raw:
+        origin = _parse_origin(raw if "://" in raw else f"http://{raw}")
+        if origin is not None:
+            origins.add(origin)
+    return frozenset(origins)
+
+
 def host_of(base: str) -> str:
     """Hostname of an api_base/URL, or "" when it cannot be parsed."""
     try:
@@ -97,21 +129,58 @@ def host_of(base: str) -> str:
         return ""
 
 
+def _valid_repo_name(repo: str | None) -> bool:
+    if not isinstance(repo, str) or not repo or repo.count("/") != 1:
+        return False
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        return False
+    return bool(_OWNER_RE.fullmatch(owner) and _OWNER_RE.fullmatch(name))
+
+
+def _has_traversal_segment(raw_path: str) -> bool:
+    if "\\" in raw_path or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_path):
+        return True
+    for seg in raw_path.split("/"):
+        if not seg:
+            continue
+        once = urllib.parse.unquote(seg)
+        twice = urllib.parse.unquote(once)
+        for cand in (seg, once, twice):
+            if cand in (".", "..") or "/" in cand or "\\" in cand or "\x00" in cand:
+                return True
+    return False
+
+
 def repo_from_api_path(path: str) -> str | None:
     """``owner/repo`` from a REST path, or None when the path names no repo.
 
     Handles ``/repos/<owner>/<repo>/...`` (the only shape either forge client
-    writes to) and tolerates a full URL. Anything else is unparseable and the
-    caller refuses it: fail closed, never "no repo found, so allow".
+    writes to) and rejects traversal segments, backslashes, scheme-relative
+    URLs, and malformed URLs. Fail closed, never "no repo found, so allow".
     """
     if not isinstance(path, str) or not path:
         return None
-    candidate = urllib.parse.urlsplit(path).path if "://" in path else path
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
+        return None
+    if path.startswith("//"):
+        return None
+    if "://" in path:
+        try:
+            candidate = urllib.parse.urlsplit(path).path
+        except ValueError:
+            return None
+    else:
+        candidate = path
     candidate = candidate.split("?", 1)[0].split("#", 1)[0]
+    if _has_traversal_segment(candidate):
+        return None
     parts = [urllib.parse.unquote(p) for p in candidate.split("/") if p]
     if len(parts) < 3 or parts[0] != "repos":
         return None
     owner, name = parts[1], parts[2]
+    if owner in (".", "..") or name in (".", ".."):
+        return None
     if not _OWNER_RE.fullmatch(owner) or not _OWNER_RE.fullmatch(name):
         return None
     return f"{owner}/{name}"
@@ -126,12 +195,41 @@ def classify(host: str, repo: str | None) -> tuple[bool, str]:
         owners, denied = ORG_FORGEJO_WRITE_OWNERS, "forgejo_owner_not_allowlisted"
     else:
         return False, "host_not_allowlisted"
-    if repo is None:
+    if not _valid_repo_name(repo):
         return False, "unparseable_write_target"
     owner = repo.split("/", 1)[0].casefold()
     if owner not in owners:
         return False, denied
     return True, "allowed"
+
+
+def _classify_base(base: str, repo: str | None, *, allow_git_web: bool = False) -> tuple[bool, str, str]:
+    origin = _parse_origin(base)
+    host = host_of(base)
+    if origin is None:
+        return False, "host_not_allowlisted", host
+    scheme, h, port = origin
+    parsed = urllib.parse.urlsplit(base.strip())
+    if _has_traversal_segment(parsed.path):
+        return False, "unparseable_write_target", h
+    if h == GITHUB_API_HOST or (allow_git_web and h == GITHUB_WEB_HOST):
+        if scheme != "https" or port != 443:
+            return False, "host_not_allowlisted", h
+        if not allow_git_web and parsed.path not in ("", "/"):
+            return False, "unparseable_write_target", h
+        owners, denied = GITHUB_WRITE_OWNERS, "github_owner_not_allowlisted"
+    elif origin in _org_forgejo_origins():
+        if not allow_git_web and parsed.path not in ("", "/", "/api/v1", "/api/v1/"):
+            return False, "unparseable_write_target", h
+        owners, denied = ORG_FORGEJO_WRITE_OWNERS, "forgejo_owner_not_allowlisted"
+    else:
+        return False, "host_not_allowlisted", h
+    if not _valid_repo_name(repo):
+        return False, "unparseable_write_target", h
+    owner = repo.split("/", 1)[0].casefold()
+    if owner not in owners:
+        return False, denied, h
+    return True, "allowed", h
 
 
 def write_allowed(base: str, repo: str) -> bool:
@@ -140,7 +238,7 @@ def write_allowed(base: str, repo: str) -> bool:
     Used by the tier planner to keep configs whose writes the guard will
     refuse out of the schedule. Emits nothing — planning is not a write.
     """
-    return classify(host_of(base), repo)[0]
+    return _classify_base(base, repo)[0]
 
 
 def refuse(reason: str, host: str, repo: str | None, method: str, caller: str,
@@ -156,28 +254,49 @@ def refuse(reason: str, host: str, repo: str | None, method: str, caller: str,
     )
 
 
+def _normalize_method(method: str) -> str:
+    return method.strip().upper() if isinstance(method, str) else ""
+
+
 def check_github_write(method: str, path: str,
                        caller: str = "executor._gh_api") -> None:
     """Gate every mutating api.github.com request before the socket opens."""
-    m = (method or "").upper()
-    if m not in MUTATING_METHODS:
+    m = _normalize_method(method)
+    if m in READ_ONLY_METHODS:
         return
+    if isinstance(path, str) and "://" in path:
+        path_origin = _parse_origin(path)
+        if path_origin is None or path_origin != ("https", GITHUB_API_HOST, 443):
+            raise refuse("host_not_allowlisted", host_of(path), None, m or "UNKNOWN", caller, path=path)
     repo = repo_from_api_path(path)
     allowed, reason = classify(GITHUB_API_HOST, repo)
     if not allowed:
-        raise refuse(reason, GITHUB_API_HOST, repo, m, caller, path=path)
+        raise refuse(reason, GITHUB_API_HOST, repo, m or "UNKNOWN", caller, path=path)
 
 
 def check_forge_write(base: str, method: str, path: str, caller: str) -> None:
     """Gate every mutating forge-adapter request before the socket opens."""
-    m = (method or "").upper()
-    if m not in MUTATING_METHODS:
+    m = _normalize_method(method)
+    if m in READ_ONLY_METHODS:
         return
-    host = host_of(base)
+    if isinstance(path, str) and "://" in path:
+        base_origin = _parse_origin(base)
+        path_origin = _parse_origin(path)
+        if base_origin is None or path_origin != base_origin:
+            raise refuse("host_not_allowlisted", host_of(path) or host_of(base),
+                         None, m or "UNKNOWN", caller, path=path)
     repo = repo_from_api_path(path)
-    allowed, reason = classify(host, repo)
+    allowed, reason, host = _classify_base(base, repo)
     if not allowed:
-        raise refuse(reason, host, repo, m, caller, path=path)
+        raise refuse(reason, host, repo, m or "UNKNOWN", caller, path=path)
+
+
+def check_git_push(remote_url: str, repo: str, caller: str) -> None:
+    """Gate every git push before credentials or sockets open."""
+    allowed, reason, host = _classify_base(remote_url, repo, allow_git_web=True)
+    if not allowed:
+        raise refuse(reason, host, repo if _valid_repo_name(repo) else None,
+                     "PUSH", caller, path=remote_url)
 
 
 def check_github_installation_repo(repo: str,

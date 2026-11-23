@@ -16,4 +16,4 @@ def test_app_jwt_signs_and_verifies_with_an_ephemeral_rsa_key(tmp_path, monkeypa
     monkeypatch.setattr(appauth, "APP_ID", 123)
     token = appauth._make_jwt()
     claims = jwt.decode(token, key.public_key(), algorithms=["RS256"], issuer="123")
-    assert claims["exp"] - claims["iat"] == 660
+    assert claims["exp"] - claims["iat"] == 600

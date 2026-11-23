@@ -240,9 +240,12 @@ def _load_state(path: Path, identity: str) -> dict[str, Any]:
     return data
 
 def _text_sources(tree: Path):
-    for path in sorted(p for p in tree.rglob("*") if p.is_file()):
+    root = tree.resolve()
+    for path in sorted(p for p in tree.rglob("*") if not p.is_symlink() and p.is_file()):
         rel = path.relative_to(tree).as_posix()
         try:
+            if not path.resolve().is_relative_to(root):
+                raise Deferred(f"tracked text candidate escapes archived tree: {rel}")
             raw = path.read_bytes()
             if b"\0" in raw:
                 continue
@@ -281,8 +284,10 @@ def _validated(value: Any, path: str, start: int, end: int, source: str):
             or row.get("path") != path
             or isinstance(line, bool)
             or not isinstance(line, int)
+            or line < 1
             or line < start
             or line > end
+            or line > len(lines)
             or not isinstance(evidence, str)
             or not evidence
             # P2d: an empty archived file reports one fabricated chunk line
@@ -300,6 +305,8 @@ def _validated(value: Any, path: str, start: int, end: int, source: str):
         ev = evidence.strip() if isinstance(evidence, str) else ""
 
         def _ground(lo: int, hi: int) -> int | None:
+            hi = min(hi, len(lines))
+            lo = max(1, lo)
             if ev and (ev in lines[line - 1] or ev in lines[line - 1].strip()):
                 return line
             for probe in range(max(lo, line - 2), min(hi, line + 3)):
@@ -406,14 +413,24 @@ def _recon_prompts(source: str, limit: int, ledger: dict, path: str, route: Mode
     for start, end, body in _chunks(source, limit):
         yield from fit(start, end, body)
 
+_MAX_JUNIT_BYTES = 16 * 1024 * 1024
+
+
 def _number(v: str | None, name: str) -> int:
-    if not isinstance(v, str) or not re.fullmatch(r"[0-9]+", v):
+    if not isinstance(v, str) or len(v) > 12 or not re.fullmatch(r"[0-9]+", v):
         raise NonGreen(f"JUnit {name} is not a nonnegative integer")
     return int(v)
 
 def _junit(path: Path):
     try:
-        raw = path.read_bytes()
+        if path.is_symlink() or not path.is_file():
+            raise NonGreen("JUnit evidence is missing or not a regular file")
+        if path.stat().st_size > _MAX_JUNIT_BYTES:
+            raise NonGreen("JUnit evidence exceeds size cap")
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_JUNIT_BYTES + 1)
+        if len(raw) > _MAX_JUNIT_BYTES:
+            raise NonGreen("JUnit evidence exceeds size cap")
         if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
             raise NonGreen("JUnit document declarations are unsupported")
         root = ET.fromstring(raw)

@@ -15,6 +15,8 @@ call sites, not only in config:
 
 from __future__ import annotations
 
+import re
+
 from . import mergepolicy, scrub
 from .config import RepoConfig
 from .forges import is_own_identity
@@ -28,6 +30,8 @@ class FixLaneBlocked(RuntimeError):
 def fix_allowed(pr: PullRequest, config: RepoConfig, depth_used: int) -> str | None:
     """Return None if a fix may proceed, else the blocking reason (posted as
     an escalation comment — never silently skipped)."""
+    if isinstance(depth_used, bool) or not isinstance(depth_used, int) or depth_used < 0:
+        raise FixLaneBlocked(f"invalid fix depth_used={depth_used!r}")
     if pr.is_fork:
         # fork_policy knob is comment-only by schema AND by code rail — the
         # knob exists so the policy is VISIBLE in config; the rail is here.
@@ -46,6 +50,10 @@ def fix_allowed(pr: PullRequest, config: RepoConfig, depth_used: int) -> str | N
     return None
 
 
+_SKIP_ALWAYS_RE = re.compile(r"\b(?:lockfile|pin|pinned|pins|digest)\b|\block[ -]?file\s+maintenance\b")
+_PATCH_RE = re.compile(r"\bpatch\b")
+
+
 def dependency_depth(pr: PullRequest, title: str, config: RepoConfig) -> str:
     """Lane C policy: how deeply to review dependency PRs."""
     if not pr.is_bot_author:
@@ -53,9 +61,11 @@ def dependency_depth(pr: PullRequest, title: str, config: RepoConfig) -> str:
     title_l = title.lower()
     if config.fix.dependency_policy == "skip-all":
         return "skip"
-    if any(k in title_l for k in ("lockfile", "pin", "digest")):
+    # Whole-word matching (GitHub PR #30 mutation bug): substring tests fired
+    # on "typing-extensions" / "pinia" (pin) and "dispatcher" (patch).
+    if _SKIP_ALWAYS_RE.search(title_l):
         return "skip"
-    if config.fix.dependency_policy == "skip-patch" and "patch" in title_l:
+    if config.fix.dependency_policy == "skip-patch" and _PATCH_RE.search(title_l):
         return "skip"
     return "shallow"
 
@@ -76,7 +86,7 @@ def merge_precheck(
         raise FixLaneBlocked("merge_own_prs disabled")
     if not is_own_identity(author, bot_identity):  # current + legacy bot slugs
         raise FixLaneBlocked(f"refusing to merge PR authored by {author!r}, not {bot_identity!r}")
-    if not ci_green:
+    if ci_green is not True:
         raise FixLaneBlocked("CI not green — merge refused")
 
 
@@ -96,9 +106,9 @@ def merge_own_pr(
     ``merge_blocked`` telemetry event here, at the gate, before raising.
     """
     merge_precheck(author=author, bot_identity=bot_identity, ci_green=ci_green, config=config)
-    if merge_decision is None:
+    if not isinstance(merge_decision, mergepolicy.MergeDecision):
         raise FixLaneBlocked("no protected-merge decision supplied — merge refused")
-    if not merge_decision.allowed:
+    if merge_decision.allowed is not True:
         mergepolicy.record_block(merge_decision)
         raise FixLaneBlocked(f"merge refused: {merge_decision.describe()}")
 
@@ -109,12 +119,15 @@ def escalate(pr: PullRequest, findings: list[Finding], reason: str) -> str:
     # filename can forge comment structure or leak credential-shaped content —
     # render paths via the display transform (scrub + structure chars + redact)
 
+    safe_reason = scrub.inline(str(reason), 240)
     listing = "\n".join(
-        f"- [{f.severity}] {path_plain(f.path)}:{f.line} — {scrub.inline(f.message, 100)}"
+        f"- [{scrub.inline(str(f.severity), 24)}] {path_plain(f.path)}:{f.line} — {scrub.inline(f.message, 100)}"
         for f in findings
     )
-    return (
+    body = (
         f"## FL4WRITE fix lane — human action required\n\n"
-        f"Blocked: {reason}\n\nOutstanding findings:\n{listing or '(none recorded)'}\n\n"
+        f"Blocked: {safe_reason}\n\nOutstanding findings:\n{listing or '(none recorded)'}\n\n"
         "_This is an escalation, not a retry; the lane stops here by design._"
     )
+    scrub.assert_clean(body)
+    return body

@@ -42,9 +42,16 @@ def _read_report():
 
 
 def main():
+    if len(sys.argv) < 2:
+        return 2
     mode = sys.argv[1]
     if mode == "wait":
-        deadline = time.monotonic() + int(sys.argv[2])
+        if len(sys.argv) < 3:
+            return 2
+        wait_s = int(sys.argv[2])
+        if wait_s <= 0:
+            return 2
+        deadline = time.monotonic() + wait_s
         while not STATUS.exists() and time.monotonic() < deadline:
             time.sleep(0.1)
         if not STATUS.is_file():
@@ -59,9 +66,11 @@ def main():
         return 0
     if mode != "run":
         return 2
+    if len(sys.argv) < 6:
+        return 2
     uid, gid, timeout = map(int, sys.argv[2:5])
     command = json.loads(sys.argv[5])
-    if uid <= 0 or gid < 0 or not isinstance(command, list) or not command:
+    if uid <= 0 or gid < 0 or timeout <= 0 or not isinstance(command, list) or not command:
         return 2
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8",
            "PYTHONPATH": "/work", "PYTHONDONTWRITEBYTECODE": "1",
@@ -75,11 +84,17 @@ def main():
             return 2
         env.update(FL4WRITE_EVAL="1", FL4WRITE_LIVE_EVAL_PROXY_SOCKET="/model-proxy/model.sock",
                    FL4WRITE_EVAL_MODEL=json.dumps(route))
+    def _enter_work():
+        # Run after CPython drops to (uid, gid): with --cap-drop ALL, uid 0 lacks
+        # CAP_DAC_OVERRIDE so chdir('/work') before setuid fails on 0500 _pack() trees.
+        os.chdir("/work")
+
     result = {"kind": "deferred", "reason": "test process unavailable"}
     process = None
     try:
-        process = subprocess.Popen(command, cwd="/work", env=env, user=uid, group=gid,
+        process = subprocess.Popen(command, cwd=None, env=env, user=uid, group=gid,
                                    extra_groups=[], start_new_session=True,
+                                   preexec_fn=_enter_work,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL)
         try:
@@ -94,13 +109,14 @@ def main():
             # Kill the whole group on EVERY exit path, then snapshot the
             # report bytes into the ROOT-OWNED /control status document so
             # the host never trusts evidence the test uid can still write.
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            process.wait()
+            if process is not None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                process.wait()
     except OSError:
-        pass
+        result = {"kind": "deferred", "reason": "test process unavailable"}
     embedded = _read_report()
     if embedded is not None:
         result["report_b64"] = embedded

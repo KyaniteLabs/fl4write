@@ -38,24 +38,35 @@ import re
 import os
 import shutil
 import shlex
-import signal
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import mergepolicy, scrub, writeguard
+from . import forge_urls, git_client, http_client, mergepolicy, scrub, writeguard
 from .analyzer import _call_model
-from .config import RepoConfig
+from .config import ForgeBinding, RepoConfig
 from .fixlane import FixLaneBlocked, dependency_depth, escalate, fix_allowed, merge_own_pr, merge_precheck
 from .forges import ForgeError
 from .models import Finding, PullRequest
+from .outcomes import FixStatus
+from .telemetry import TelemetryCustodyError
 
 log = logging.getLogger("fl4write.executor")
+_ORIG_URLOPEN = urllib.request.urlopen
+_NoRedirect = http_client.NoRedirectHandler  # back-compat alias
+_NO_REDIRECT_OPENER = http_client._NO_REDIRECT_OPENER
+
+
+def _urlopen(req: urllib.request.Request, timeout: float = 30):
+    return http_client.urlopen(req, timeout=timeout, module_urlopen=_ORIG_URLOPEN)
+
 
 PATCH_SYSTEM = (
     "You are a code-fixer. You receive a finding, the file's current content, "
@@ -85,53 +96,20 @@ def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 120,
     daemon (setsid writer outliving the suite) can no longer rewrite
     evidence or the workdir after the verdict was read. Timeout keeps the
     subprocess.TimeoutExpired contract. Git plumbing callers keep False.
+    The outbound push guard runs here; the process mechanics are shared
+    with exhaustive_fix via git_client.run_subprocess.
     """
-    if not new_session:
-        return subprocess.run(  # fixed argv, no shell
-
-            cmd,
-            cwd=str(cwd) if cwd else None,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-        )
-    proc = subprocess.Popen(
-        cmd, cwd=str(cwd) if cwd else None,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, env=env, start_new_session=True)
-    try:
-        pgid = os.getpgid(proc.pid)
-    except (ProcessLookupError, PermissionError, OSError):
-        pgid = None
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        # Cycle-5 review: the second communicate() must also be bounded —
-        # a pipe-holding survivor past SIGKILL would wedge the cycle here.
-        _kill_group(pgid)
-        try:
-            out, err = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            out, err = proc.communicate(timeout=10)
-        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
-    _kill_group(pgid)
-    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    _guard_git_push(cmd, cwd, env)
+    return git_client.run_subprocess(cmd, cwd=cwd, timeout=timeout, env=env,
+                                     new_session=new_session)
 
 
-def _kill_group(pgid: int | None) -> None:
-    """Best-effort SIGKILL of the whole process group (straggler daemons).
+def _guard_git_push(cmd: list[str], cwd: Path | None, env: dict[str, str] | None) -> None:
+    """Enforce outbound writeguard before any real `git push` subprocess launches."""
+    git_client.guard_git_push(cmd, cwd, env, caller="executor._run")
 
-    The pgid is captured before communicate() — looking it up after the
-    leader is reaped misses the surviving group (observed live).
-    """
-    if pgid is None:
-        return
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+
+_kill_group = git_client.kill_group
 
 
 def _sandbox_home() -> str:
@@ -154,6 +132,12 @@ def _sandbox_home() -> str:
 def _sandbox_env_for(home: str) -> dict[str, str]:
     """Build a sandboxed env: allowlisted vars + isolated HOME, no secrets."""
     out = {k: os.environ[k] for k in _TEST_ENV_ALLOW if k in os.environ}
+    # Prepend active interpreter's bin dir so bare `python3` resolves to the
+    # active venv/runtime (including pytest) even when PATH was not activated.
+    py_bin = str(Path(sys.executable).parent)
+    cur_path = out.get("PATH", "")
+    if py_bin and py_bin not in cur_path.split(os.pathsep):
+        out["PATH"] = py_bin + (os.pathsep + cur_path if cur_path else "")
     out["HOME"] = home
     # user-site packages (e.g. pytest) live under the REAL home's .local —
     # re-expose ONLY that library dir (never the secret stores in ~/.sinter)
@@ -181,16 +165,9 @@ def _git_hardened_env(base: dict[str, str]) -> dict[str, str]:
     (commit/push) must be blind to anything executed test code could write —
     a test that polluted its HOME with ~/.gitconfig (core.hooksPath, url
     rewrites) used to steer the post-test commit/push in the REAL worktree.
-    Global/system config and hooks are disabled explicitly."""
-    out = dict(base)
-    out.update({
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_SYSTEM": os.devnull,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_TERMINAL_PROMPT": "0",
-        "HOME": base.get("HOME", _sandbox_home()),
-    })
-    return out
+    Global/system config (GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM) and hooks are
+    disabled explicitly by the shared git_client.hardened_git_env."""
+    return git_client.hardened_git_env(base=base, home=_sandbox_home())
 
 
 def _gh_api(method: str, path: str, data: dict | None = None) -> Any:
@@ -209,26 +186,117 @@ def _gh_api(method: str, path: str, data: dict | None = None) -> Any:
         method=method,
         headers={"Authorization": f"token {token}", "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with _urlopen(req, timeout=30) as resp:
         # Round-4 hunt: same unbounded-read class as the forge lanes and
         # appauth (both capped) — a compromised endpoint must not OOM us.
         # ForgeError matches the forge lanes: every _gh_api caller already
         # degrades it (row skip / None / error result / contained alert).
         from .forges import MAX_BODY as _MAX_BODY
 
-        raw = resp.read(_MAX_BODY + 1)
-        if len(raw) > _MAX_BODY:
-            raise ForgeError(f"github api {method} {path}: response exceeds {_MAX_BODY} bytes")
+        try:
+            raw = http_client.bounded_read(resp, _MAX_BODY)
+        except http_client.ResponseTooLarge:
+            raise ForgeError(f"github api {method} {path}: response exceeds {_MAX_BODY} bytes") from None
         return json.loads(raw.decode())
 
 
-def _get_file_content(repo: str, path: str, ref: str) -> str | None:
+# --- Forgejo primary parity ---------------------------------------------
+# The fix lane was GitHub-only: every API call went through _gh_api against
+# api.github.com with CODESITTER_GITHUB_TOKEN. A Forgejo-primary repo now
+# routes the SAME lane through its configured binding (Forgejo v1 API paths,
+# the binding's own token_env, the binding host's git remote). GitHub
+# primaries keep calling _gh_api with the exact same arguments, so every
+# existing monkeypatch seam on _gh_api is untouched.
+
+def _primary_forge_binding(config: Any) -> ForgeBinding | None:
+    """The config's primary ForgeBinding, or None when none can be read
+    (callers treat None as the legacy GitHub default)."""
+    forges = getattr(config, "forges", None)
+    if not isinstance(forges, dict):
+        return None
+    for binding in forges.values():
+        if getattr(binding, "role", None) == "primary":
+            return binding
+    return None
+
+
+def _binding_is_github(binding: ForgeBinding | None) -> bool:
+    """None (no readable binding) keeps the legacy GitHub behavior."""
+    return binding is None or forge_urls.is_github_base(binding.api_base)
+
+
+def _forge_api(binding: ForgeBinding, method: str, path: str,
+               data: dict | None = None) -> Any:
+    """One Forgejo/Gitea v1 API call with the binding's own token.
+
+    Mutations pass the outbound write guard BEFORE the request exists."""
+    base = binding.api_base.rstrip("/")
+    writeguard.check_forge_write(base, method, path, caller="executor._forge_api")
+    token = os.environ.get(binding.token_env, "")
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"token {token}"
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=json.dumps(data).encode() if data is not None else None,
+        method=method, headers=headers,
+    )
+    with _urlopen(req, timeout=30) as resp:
+        from .forges import MAX_BODY as _MAX_BODY
+
+        try:
+            raw = http_client.bounded_read(resp, _MAX_BODY)
+        except http_client.ResponseTooLarge:
+            raise ForgeError(f"forgejo api {method} {path}: response exceeds {_MAX_BODY} bytes") from None
+    if not raw:
+        return {}  # Forgejo's merge endpoint answers 200 with an empty body
+    try:
+        return json.loads(raw.decode())
+    except ValueError as exc:
+        raise ForgeError(f"forgejo api {method} {path}: non-JSON response") from exc
+
+
+def _call_api(binding: ForgeBinding | None, method: str, path: str,
+              data: dict | None = None) -> Any:
+    """Route one call to the binding's forge. GitHub keeps the legacy
+    `_gh_api(method, path[, data])` arity (monkeypatch seam)."""
+    if _binding_is_github(binding):
+        return _gh_api(method, path) if data is None else _gh_api(method, path, data)
+    return _forge_api(binding, method, path, data)
+
+
+def _remote_url(binding: ForgeBinding | None, repo: str) -> str:
+    """Git clone/fetch/push URL for the primary forge."""
+    if _binding_is_github(binding):
+        return f"https://github.com/{repo}.git"
+    parsed = urllib.parse.urlsplit(binding.api_base)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/api/v1"):
+        path = path[:-7]
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, f"{path}/{repo}.git", "", ""))
+
+
+def _forge_token(binding: ForgeBinding | None) -> str:
+    """Credential for git over the primary forge (never logged, never argv)."""
+    if _binding_is_github(binding):
+        return os.environ.get("CODESITTER_GITHUB_TOKEN", "")
+    return os.environ.get(binding.token_env, "")
+
+
+def _list_page_params(binding: ForgeBinding | None) -> tuple[str, int]:
+    """(page-size query param, page size) — Forgejo clamps `limit` at 50."""
+    return ("per_page", 100) if _binding_is_github(binding) else ("limit", 50)
+
+
+def _get_file_content(repo: str, path: str, ref: str,
+                      binding: ForgeBinding | None = None) -> str | None:
     """Fetch a file at an exact ref. Files >1MB come back with empty content
-    and encoding 'none' — the model must never 'fix' an empty premise."""
+    and encoding 'none' — the model must never 'fix' an empty premise.
+    `binding` selects a Forgejo primary (None = GitHub, the legacy path)."""
     qpath = urllib.parse.quote(path, safe="")
     qref = urllib.parse.quote(ref, safe="")
     try:
-        data = _gh_api("GET", f"/repos/{repo}/contents/{qpath}?ref={qref}")
+        data = _call_api(binding, "GET", f"/repos/{repo}/contents/{qpath}?ref={qref}")
         if not isinstance(data, dict):
             log.warning("contents API returned non-dict for %s@%s (dir match?)", path, ref[:8])
             return None
@@ -264,28 +332,36 @@ def _get_file_content(repo: str, path: str, ref: str) -> str | None:
         return None
 
 
-def _default_branch(repo: str) -> str:
-    """Fetch the default branch name for a repo via GitHub API."""
-    return _gh_api("GET", f"/repos/{repo}").get("default_branch", "main")
+def _default_branch(repo: str, binding: ForgeBinding | None = None) -> str:
+    """Fetch the default branch name for a repo via the primary forge API."""
+    return _call_api(binding, "GET", f"/repos/{repo}").get("default_branch", "main")
 
 
 def _write_contained(workdir: Path, rel_path: str, content: str) -> str | None:
-    """Write `content` to workdir/rel_path, REFUSING symlinks and escapes
-    (incl. backslash separators — Windows semantics, UltraQA round 2).
-    Returns an error reason, or None on success."""
-    if (not rel_path or rel_path.startswith(("/", "\\"))
-            or ".." in Path(rel_path).parts or "\\" in rel_path):
+    """Write `content` to workdir/rel_path, REFUSING symlinks (including parent
+    components), .git paths, control bytes, and escapes. Returns an error
+    reason, or None on success."""
+    if (not isinstance(rel_path, str) or not rel_path
+            or any(ord(c) < 0x20 or ord(c) == 0x7F for c in rel_path)
+            or rel_path.startswith(("/", "\\"))
+            or "\\" in rel_path):
         return f"refusing unsafe path {rel_path!r}"
-    target = workdir / rel_path
-    if target.is_symlink():
-        return f"refusing symlink path {rel_path!r}"
-    resolved = target.resolve()  # dereferences symlinks; escape guard below
-    if not str(resolved).startswith(str(workdir.resolve()) + os.sep):
+    parts = Path(rel_path).parts
+    if not parts or any(p in ("", ".", "..") or p.casefold() == ".git" for p in parts):
+        return f"refusing unsafe path {rel_path!r}"
+    root_resolved = workdir.resolve()
+    cur = workdir
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return f"refusing symlink path {rel_path!r}"
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root_resolved):
         return f"path escapes workdir: {rel_path!r}"
+    rel_resolved = resolved.relative_to(root_resolved)
+    if any(p.casefold() == ".git" for p in rel_resolved.parts):
+        return f"refusing .git path {rel_path!r}"
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    # MECE round-4 (glm F4-5): the post-resolve is_symlink() re-check was
-    # dead — resolve() already followed any symlink; containment is proven
-    # by the startswith guard above
     resolved.write_text(content, encoding="utf-8")
     return None
 
@@ -314,8 +390,42 @@ def _drop_askpass(env: dict[str, str]) -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+TEST_IMAGE_ENV = "FL4WRITE_TEST_IMAGE"
+
+
+def _test_image(explicit: str | None = None) -> str | None:
+    """Opt-in Docker isolation image: an explicit argument wins, else the
+    FL4WRITE_TEST_IMAGE env var. Unset/blank = the process sandbox (legacy)."""
+    if explicit is not None:
+        return explicit.strip() or None
+    return os.environ.get(TEST_IMAGE_ENV, "").strip() or None
+
+
+def _isolated_result(argv: list[str], cwd: Path, junit_path: Path, timeout: int,
+                     image: str) -> subprocess.CompletedProcess[str]:
+    """Run argv (carrying one `{junit}` token) in the Docker sandbox.
+
+    FAIL CLOSED: an invalid/unavailable image or runtime returns a non-zero
+    result — never falls back to running untrusted code on the host."""
+    from . import exhaustive_sandbox as _sbx
+
+    try:
+        done = _sbx.run_isolated(argv, cwd, junit_path, timeout, image)
+    except _sbx.SandboxCleanupPending as exc:
+        # the report was written and the verdict is decided; only the
+        # container cleanup is unresolved (retained record, next run consumes)
+        log.warning("isolated test cleanup pending (verdict kept): %s", exc)
+        done = exc.result
+    except _sbx.SandboxUnavailable as exc:
+        log.warning("fix-gate fail-closed: Docker test isolation unavailable (%s)", exc)
+        return subprocess.CompletedProcess(argv, 125, "", f"isolation unavailable: {exc}")
+    return subprocess.CompletedProcess(argv, done.returncode, done.stdout or "",
+                                       done.stderr or "")
+
+
 def _pytest_evidence(argv: list[str], cwd: Path, timeout: int,
-                     env: dict[str, str], junit_path: Path) -> tuple[bool, subprocess.CompletedProcess[str]]:
+                     env: dict[str, str], junit_path: Path,
+                     test_image: str | None = None) -> tuple[bool, subprocess.CompletedProcess[str]]:
     """Run a pytest-style suite and require COMPLETION evidence: a --junitxml
     file, which pytest writes only when the session genuinely finishes — this
     defeats the accidental-kill and flush-then-exit classes (a killed process
@@ -350,9 +460,15 @@ def _pytest_evidence(argv: list[str], cwd: Path, timeout: int,
         sep = xml_argv.index("--")
     except ValueError:
         sep = len(xml_argv)
-    xml_argv = xml_argv[:sep] + ["--junitxml", str(junit_path)] + xml_argv[sep:]
-    result = _run(xml_argv, cwd=cwd, timeout=timeout, env=env,
-                   new_session=True)
+    if test_image:
+        # Docker isolation: the container writes its report to /evidence and
+        # run_isolated copies it to junit_path ({junit} is substituted there)
+        xml_argv = xml_argv[:sep] + ["--junitxml", "{junit}"] + xml_argv[sep:]
+        result = _isolated_result(xml_argv, cwd, junit_path, timeout, test_image)
+    else:
+        xml_argv = xml_argv[:sep] + ["--junitxml", str(junit_path)] + xml_argv[sep:]
+        result = _run(xml_argv, cwd=cwd, timeout=timeout, env=env,
+                       new_session=True)
     if result.returncode != 0:
         return False, result
     try:
@@ -372,9 +488,11 @@ def _pytest_evidence(argv: list[str], cwd: Path, timeout: int,
         tests = sum(int(s.get("tests", "0") or 0) for s in suites)
         failures = sum(int(s.get("failures", "0") or 0) for s in suites)
         errors = sum(int(s.get("errors", "0") or 0) for s in suites)
-        if tests <= 0 or failures or errors:
-            log.warning("pytest junit evidence not green (tests=%s failures=%s errors=%s)",
-                        tests, failures, errors)
+        skipped = sum(int(s.get("skipped", "0") or 0) for s in suites)
+        executed = tests - skipped
+        if executed <= 0 or failures or errors:
+            log.warning("pytest junit evidence not green (tests=%s skipped=%s failures=%s errors=%s)",
+                        tests, skipped, failures, errors)
             return False, result
         return True, result
     except Exception as exc:  # noqa: BLE001 — evidence failure is a gate failure
@@ -382,7 +500,7 @@ def _pytest_evidence(argv: list[str], cwd: Path, timeout: int,
         return False, result
 
 
-def _run_tests(cwd: Path, config: RepoConfig) -> bool:
+def _run_tests(cwd: Path, config: RepoConfig, test_image: str | None = None) -> bool:
     """Run the repo's test suite in the sandbox env; True only on a genuine
     green with host-controlled evidence.
 
@@ -393,6 +511,11 @@ def _run_tests(cwd: Path, config: RepoConfig) -> bool:
     the fix gate FAILS CLOSED for them with a clear reason until a per-runner
     evidence mapping lands (the fix lane is GitHub-only v1 and 0 fixes have
     landed — blocking is free).
+
+    Opt-in Docker isolation: with `test_image` (or FL4WRITE_TEST_IMAGE set) the
+    pytest run goes through exhaustive_sandbox.run_isolated (no network, no
+    credentials, read-only tree) and fails CLOSED when the image/runtime is
+    invalid or unavailable. Unset keeps the process sandbox.
     """
     default = os.environ.get("CODESITTER_TEST_CMD", "python3 -m pytest tests/ -x -q --tb=line")
     if config.test_cmd and any(m in config.test_cmd for m in ("&&", ";", "|")):
@@ -405,7 +528,11 @@ def _run_tests(cwd: Path, config: RepoConfig) -> bool:
     except ValueError as exc:
         log.warning("fix-gate fail-closed: unparseable test_cmd %r (%s)", cmd, exc)
         return False
-    if "pytest" in cmd:
+    is_pytest = bool(argv) and (
+        Path(argv[0]).name == "pytest"
+        or (len(argv) >= 3 and argv[1] == "-m" and argv[2] == "pytest")
+    )
+    if is_pytest:
         for excl in config.known_env_failures:
             argv += ["--deselect", excl]
         junit = Path(tempfile.mkdtemp(prefix="fl4write-junit-")) / "results.xml"
@@ -413,9 +540,13 @@ def _run_tests(cwd: Path, config: RepoConfig) -> bool:
         # sandbox home was reusable and writable by executed code, which
         # could plant ~/.gitconfig for the post-test privileged git calls
         home = tempfile.mkdtemp(prefix="fl4write-test-home-")
+        image = _test_image(test_image)
+        # the kwarg rides ONLY when isolation is on — the unset path keeps the
+        # exact legacy call shape (monkeypatch seam on _pytest_evidence)
+        iso = {"test_image": image} if image else {}
         try:
             green, _ = _pytest_evidence(argv, cwd, config.test_timeout,
-                                        _sandbox_env_for(home), junit)
+                                        _sandbox_env_for(home), junit, **iso)
             return green
         finally:
             shutil.rmtree(home, ignore_errors=True)
@@ -437,43 +568,52 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
     """
     from . import telemetry as _tel
 
-    _t0 = __import__("time").time()
+    _t0 = time.monotonic()
 
-    def _finish(status: str, reason: str = "", **extra) -> dict[str, Any]:
+    def _finish(status: FixStatus, reason: str = "", **extra) -> dict[str, Any]:
+        status = FixStatus(status)  # only an enumerated outcome leaves this lane
         # F10-B002: ONE guarded terminal fix_attempt outcome event per attempt.
         # Infrastructure error returns used to omit the event entirely and
         # telemetry undercounted failures; every path records exactly once.
         try:
             _tel.emit("fix_attempt", repo=pr.repo, path=finding.path,
-                      status=status, reason=reason[:80],
-                      latency_s=round(__import__("time").time() - _t0, 1))
+                      status=status.value, reason=reason[:80],
+                      latency_s=round(time.monotonic() - _t0, 1))
+        except TelemetryCustodyError:
+            raise
         except Exception:  # noqa: BLE001 — telemetry never aborts the attempt
             pass
-        pass
         out: dict[str, Any] = {"status": status, "reason": reason}
         out.update(extra)
         return out
 
     try:
         blocked_reason = fix_allowed(pr, config, depth_used)
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 — rail checks must not escape
         # (the fork_policy assert fires before any belt); fail as an error
         # result so the engine keeps the pending entry for retry.
-        return _finish("error", f"fix rail crashed: {type(exc).__name__}")
+        return _finish(FixStatus.ERROR, f"fix rail crashed: {type(exc).__name__}")
     if blocked_reason:
-        return _finish("blocked", blocked_reason,
+        return _finish(FixStatus.BLOCKED, blocked_reason,
                        escalation=escalate(pr, [finding], blocked_reason))
 
     if dependency_depth(pr, pr.title, config) == "skip":
-        return _finish("skipped", "dependency PR")
+        return _finish(FixStatus.SKIPPED, "dependency PR")
 
+    binding = _primary_forge_binding(config)
     try:
-        content = _get_file_content(pr.repo, finding.path, pr.head_sha)
+        content = (_get_file_content(pr.repo, finding.path, pr.head_sha)
+                   if _binding_is_github(binding)
+                   else _get_file_content(pr.repo, finding.path, pr.head_sha, binding=binding))
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 - F11-B001: containment belt
         log.warning("file fetch crashed for %s@%s: %s", finding.path, pr.head_sha[:8], exc)
-        return _finish("error", f"cannot fetch {finding.path}@{pr.head_sha[:8]}: {type(exc).__name__}")
+        return _finish(FixStatus.ERROR, f"cannot fetch {finding.path}@{pr.head_sha[:8]}: {type(exc).__name__}")
     if content is None:
-        return _finish("error", f"cannot fetch {finding.path}@{pr.head_sha[:8]}")
+        return _finish(FixStatus.ERROR, f"cannot fetch {finding.path}@{pr.head_sha[:8]}")
 
     from .renderer import path_display  # MECE round-5 (terra F5-002): raw
     # paths in the fix prompt can carry control/credential-shaped content —
@@ -504,7 +644,9 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
     ) != (config.model.endpoint, config.model.model):
         _routes.append(config.fallback_model)
     try:
-        response = None
+        from .analyzer import extract_json
+
+        parsed = None
         _last: Exception | None = None
         for _route in _routes:
             try:
@@ -512,28 +654,30 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
                     _route, prompt,
                     system=PATCH_SYSTEM + "\n\n" + SYSTEM_PROMPT_ADDENDUM,
                 )
+                parsed = extract_json(response, envelope_key="fixed_content")
                 break
-            except Exception as exc:  # transport on ONE route is not fatal:
+            except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+                raise
+            except Exception as exc:  # transport OR parse failure on ONE route:
                 # the next route gets the same prompt (mirror of analyze Sol#4)
                 _last = exc
                 continue
-        if response is None:
+        if parsed is None:
             raise _last if _last is not None else RuntimeError("no model routes")
-        from .analyzer import extract_json
-
-        parsed = extract_json(response, envelope_key="fixed_content")
         fixed = parsed.get("fixed_content")
     except ValueError as exc:  # parse-level (UltraQA round 2): ambiguous or
         # unparseable model output is NOT a transport failure — label it so ops
         # triage doesn't chase the model route for a parse problem
-        return _finish("error", f"model output unparseable: {str(exc)[:120]}")
+        return _finish(FixStatus.ERROR, f"model output unparseable: {str(exc)[:120]}")
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # audit A6: network/HTTP/RuntimeError classes
         # crashed whole cycles through the narrow tuple — fail-open means
         # except Exception or it isn't (LEARNINGS #25c)
-        return _finish("error", f"model unavailable: {str(exc)[:120]}")
+        return _finish(FixStatus.ERROR, f"model unavailable: {str(exc)[:120]}")
 
     if fixed is None or not isinstance(fixed, str):
-        return _finish("nofix", "model returned no fix")
+        return _finish(FixStatus.NOFIX, "model returned no fix")
     if fixed == content:
         # F10-E001: the no-op compare is EXACT bytes — a whitespace-only
         # (indentation) change is a REAL fix and must reach the tree. The old
@@ -541,17 +685,17 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         # Live-caught (first real attempt, 2026-09-02): a no-op patch flowed
         # through worktree→commit→push→PR and died as an opaque 422. A patch
         # identical to the original is a nofix, caught BEFORE any writes.
-        return _finish("nofix", "model patch identical to original (no-op)")
+        return _finish(FixStatus.NOFIX, "model patch identical to original (no-op)")
 
-    token = os.environ.get("CODESITTER_GITHUB_TOKEN", "")
+    token = _forge_token(binding)
     workdir = Path(tempfile.mkdtemp(prefix="fl4write-fix-"))
     askpass_envs: list[dict[str, str]] = []
     try:
         # Fetch the EXACT PR head into a fresh workdir (clone -b HEAD was an
         # invalid ref; cloning the default branch reverted main-side changes).
-        fetch_url = f"https://github.com/{pr.repo}.git"
+        fetch_url = _remote_url(binding, pr.repo)
         if _run(["git", "init", "-q"], cwd=workdir).returncode != 0:
-            return _finish("error", "git init failed")
+            return _finish(FixStatus.ERROR, "git init failed")
         pull_env = _git_hardened_env(_push_token_env(workdir, token))
         askpass_envs.append(pull_env)
         fetch = _run(
@@ -560,16 +704,16 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         )
         _drop_askpass(pull_env)  # token helper gone before any code checkout
         if fetch.returncode != 0:
-            return _finish("error", f"fetch of PR head failed: {fetch.stderr[-100:]}")
+            return _finish(FixStatus.ERROR, f"fetch of PR head failed: {fetch.stderr[-100:]}")
         if _run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], cwd=workdir).returncode != 0:
-            return _finish("error", "checkout of PR head failed")
+            return _finish(FixStatus.ERROR, "checkout of PR head failed")
         head_verify = _run(["git", "rev-parse", "HEAD"], cwd=workdir)
         if head_verify.stdout.strip() != pr.head_sha:
-            return _finish("error", "checked-out SHA does not match PR head — refusing")
+            return _finish(FixStatus.ERROR, "checked-out SHA does not match PR head — refusing")
 
         err = _write_contained(workdir, finding.path, fixed)
         if err:
-            return _finish("error", err)
+            return _finish(FixStatus.ERROR, err)
 
         # F8-002: untrusted test code must never run in the tree we commit
         # from — copy the tree (minus .git) and execute the suite there, so
@@ -578,14 +722,14 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         try:
             copy = _run(["cp", "-a", f"{workdir}/.", f"{testdir}/"], cwd=workdir)
             if copy.returncode != 0:
-                return _finish("error", "test-tree copy failed")
+                return _finish(FixStatus.ERROR, "test-tree copy failed")
             import shutil as _sh
             _sh.rmtree(testdir / ".git", ignore_errors=True)
             tested = _run_tests(testdir, config)
         finally:
             shutil.rmtree(testdir, ignore_errors=True)
         if not tested:
-            return _finish("testfail", "tests failed with fix applied")
+            return _finish(FixStatus.TESTFAIL, "tests failed with fix applied")
 
         # F8-002 + F10-E001: the bytes about to be staged must still be the
         # model-tested patch, byte for byte (tests ran in an isolated copy;
@@ -595,12 +739,12 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         try:
             staged_now = (workdir / finding.path).read_bytes().decode("utf-8")
         except OSError:
-            return _finish("error", "target unreadable before staging (integrity) — refused")
+            return _finish(FixStatus.ERROR, "target unreadable before staging (integrity) — refused")
         if staged_now != fixed:
-            return _finish("error", "target changed after tests (integrity) — refused")
+            return _finish(FixStatus.ERROR, "target changed after tests (integrity) — refused")
         staged = _run(["git", "add", "--", finding.path], cwd=workdir)
         if staged.returncode != 0:
-            return _finish("error", f"git add failed: {staged.stderr[-80:]}")
+            return _finish(FixStatus.ERROR, f"git add failed: {staged.stderr[-80:]}")
         # F12-B001: privileged git ignores global/system config and hooks
         # (test-polluted HOME .gitconfig must never steer the real commit)
         commit_env = _git_hardened_env(_sandbox_env())
@@ -619,7 +763,7 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         # never ride into the commit)
         tree_before = _run(["git", "write-tree"], cwd=workdir, env=commit_env)
         if tree_before.returncode != 0 or not tree_before.stdout.strip():
-            return _finish("error", "cannot capture pre-commit tree (integrity) — refused")
+            return _finish(FixStatus.ERROR, "cannot capture pre-commit tree (integrity) — refused")
         commit = _run(
             ["git", "commit", "-q", "-m",
              f"fix({finding.rule_id}): {scrub.inline(finding.message, 60)}\n\n"
@@ -630,13 +774,13 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
             # empty commit vs environmental failure must be told apart (A8):
             # nofix would misroute ops triage and the ci-watch break heuristic
             if "nothing to commit" in (commit.stderr or ""):
-                return _finish("nofix", "nothing to commit (patch was a no-op)")
-            return _finish("error", f"git commit failed: {commit.stderr[-80:]}")
+                return _finish(FixStatus.NOFIX, "nothing to commit (patch was a no-op)")
+            return _finish(FixStatus.ERROR, f"git commit failed: {commit.stderr[-80:]}")
         tree_after = _run(["git", "rev-parse", "HEAD^{tree}"], cwd=workdir, env=commit_env)
         if tree_after.returncode != 0 or tree_after.stdout.strip() != tree_before.stdout.strip():
             # F12-B001: committed tree != the tree whose bytes were tested —
             # something modified content between staging and commit
-            return _finish("error", "committed tree differs from staged tree (integrity) — refused")
+            return _finish(FixStatus.ERROR, "committed tree differs from staged tree (integrity) — refused")
         # F8-003: a stable hash of head/rule/path/line — plain rule-id
         # branches collided across fix rounds and findings (non-fast-forward
         # pushes failed silently)
@@ -647,7 +791,7 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         branch = f"fl4write/fix-{pr.number}-{_tag}"
         _run(["git", "branch", "-M", branch], cwd=workdir)
         # F13-B001: privileged push env is hardened (global/system git config
-        # can never steer an authenticated push)
+        # can never steer an authenticated push).
         push_env = _git_hardened_env(_push_token_env(workdir, token))
         askpass_envs.append(push_env)
         push = _run(
@@ -673,26 +817,35 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
             )
             _drop_askpass(push2_env)
             if push2.returncode != 0:
-                return _finish("error", f"push failed: {push2.stderr[-100:]}")
+                return _finish(FixStatus.ERROR, f"push failed: {push2.stderr[-100:]}")
 
-        base = base or _default_branch(pr.repo)
+        base = base or (_default_branch(pr.repo) if _binding_is_github(binding)
+                        else _default_branch(pr.repo, binding=binding))
         from .renderer import _md_escape_block, path_plain  # heading-safe
         # model prose; display-form paths (MECE round-5, terra F5-002)
 
-        new_pr = _gh_api("POST", f"/repos/{pr.repo}/pulls", {
-            "title": f"fix({finding.rule_id}): {scrub.inline(finding.message, 60)}",
+        safe_proposal = _md_escape_block(scrub.redact_credentials(scrub.scrub(finding.proposal or "")))
+        pr_body = (
+            "Automated fix by FL4WRITE.\n\n"
+            f"Finding: [{scrub.inline(finding.severity, 24)}] {path_plain(finding.path)}:{finding.line} — {scrub.inline(finding.message)}\n"
+            f"Proposal: {safe_proposal}\n\nTests pass. Review and merge."
+        )
+        scrub.assert_clean(pr_body)
+        new_pr = _call_api(binding, "POST", f"/repos/{pr.repo}/pulls", {
+            "title": f"fix({scrub.inline(finding.rule_id, 60)}): {scrub.inline(finding.message, 60)}",
             "head": branch,
             "base": base,
-            "body": (
-                "Automated fix by FL4WRITE.\n\n"
-                f"Finding: [{finding.severity}] {path_plain(finding.path)}:{finding.line} — {scrub.inline(finding.message)}\n"
-                f"Proposal: {_md_escape_block(finding.proposal)}\n\nTests pass. Review and merge."
-            ),
+            "body": pr_body,
         })
-        return _finish("pr_opened", "", pr_number=new_pr["number"],
+        if not isinstance(new_pr, dict) or not isinstance(new_pr.get("number"), int) \
+                or isinstance(new_pr.get("number"), bool) or not isinstance(new_pr.get("html_url"), str):
+            return _finish(FixStatus.ERROR, "PR creation returned malformed envelope")
+        return _finish(FixStatus.PR_OPENED, "", pr_number=new_pr["number"],
                        pr_url=new_pr["html_url"], branch=branch)
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # contained into a result dict
-        return _finish("error", str(exc)[:200])
+        return _finish(FixStatus.ERROR, str(exc)[:200])
     finally:
         # MECE round-1 (luna F1-04): token-bearing askpass helpers lived in
         # sibling temp dirs and survived EXCEPTION paths (timeouts etc.) —
@@ -802,7 +955,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
     fetch (180s) plus suite (test_timeout) never observed expiry mid-run."""
     from .models import Finding as _Finding
 
-    token = os.environ.get("CODESITTER_GITHUB_TOKEN", "")
+    token = _forge_token(_primary_forge_binding(config))
     workdir = Path(tempfile.mkdtemp(prefix="fl4write-verify-"))
     import time as _clock
 
@@ -824,11 +977,12 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
         if _expired():
             _v_unverified('cycle deadline already reached — UNVERIFIED')
             return None
-        fetch_url = f"https://github.com/{pr.repo}.git"
-        if _run(["git", "init", "-q"], cwd=workdir).returncode != 0:
+        fetch_url = _remote_url(_primary_forge_binding(config), pr.repo)
+        git_env = _git_hardened_env(_sandbox_env())
+        if _run(["git", "init", "-q"], cwd=workdir, env=git_env).returncode != 0:
             _v_unverified("git init failed")
             return None
-        pull_env = _push_token_env(workdir, token)
+        pull_env = _git_hardened_env(_push_token_env(workdir, token))
         verify_askpass.append(pull_env)
         if _expired():
             _v_unverified('cycle deadline reached before fetch — UNVERIFIED')
@@ -840,7 +994,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
         _drop_askpass(pull_env)  # MECE round-3 (sol F3-002): the token helper
         # must be gone BEFORE untrusted test code executes — it used to live
         # until finally, readable by same-user tests during the run
-        if _run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], cwd=workdir).returncode != 0:
+        if _run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], cwd=workdir, env=git_env).returncode != 0:
             _v_unverified('git checkout failed')
             return None
         # ONLY the diff's own test files — the whole-suite default would
@@ -914,8 +1068,10 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
             # test_cmds — the default pytest path silently ran a changed
             # known-broken test and minted a false deterministic Critical
             extra: list[str] = ["-q", "--tb=line"] if not config.test_cmd else []
+            seen_deselects: set[str] = set()
             for excl in config.known_env_failures:
-                if not any(excl in a for a in extra):
+                if excl not in seen_deselects:
+                    seen_deselects.add(excl)
                     extra += ["--deselect", excl]
             if extra:
                 try:
@@ -931,8 +1087,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
         # finally alongside the workdir.
         _vhome = tempfile.mkdtemp(prefix="fl4write-verify-home-")
         env = _sandbox_env_for(_vhome)
-        import time as _time
-        _t0 = _time.time()
+        _t0 = time.monotonic()
         if _expired():
             _v_unverified('cycle deadline reached before test run — UNVERIFIED')
             return None
@@ -961,7 +1116,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
                         # F12-B012: infra paths emit their terminal outcome too
                         _tel.emit("verify_tests", repo=pr.repo, head=pr.head_sha[:10],
                                   cmd=cmd, files=test_files, ok=False, unverified=True,
-                                  latency_s=round(_time.time() - _t0, 1))
+                                  latency_s=round(time.monotonic() - _t0, 1))
                         return None
                     if junit.exists():
                         try:
@@ -976,7 +1131,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
                                 _tel.emit("verify_tests", repo=pr.repo,
                                           head=pr.head_sha[:10], cmd=cmd,
                                           files=test_files, ok=False, unverified=True,
-                                          latency_s=round(_time.time() - _t0, 1))
+                                          latency_s=round(time.monotonic() - _t0, 1))
                                 return None
                         except Exception as exc:  # noqa: BLE001
                             log.warning("verify_diff_tests: junit unreadable (%s) — "
@@ -984,7 +1139,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
                             _tel.emit("verify_tests", repo=pr.repo,
                                       head=pr.head_sha[:10], cmd=cmd,
                                       files=test_files, ok=False, unverified=True,
-                                      latency_s=round(_time.time() - _t0, 1))
+                                      latency_s=round(time.monotonic() - _t0, 1))
                             return None
             finally:
                 shutil.rmtree(junit_dir, ignore_errors=True)
@@ -998,7 +1153,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
             if green and not f"{result.stdout}\n{result.stderr}".strip():
                 green = False
         _tel.emit("verify_tests", repo=pr.repo, head=pr.head_sha[:10], cmd=cmd,
-                  files=test_files, ok=green, latency_s=round(_time.time() - _t0, 1))
+                  files=test_files, ok=green, latency_s=round(time.monotonic() - _t0, 1))
         if green:
             return None
         if not green and "pytest" in cmd and not chain:
@@ -1037,10 +1192,14 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
                 + " | ".join(tail[-3:])[:240]
             ),
         )
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 — infrastructure trouble is never a finding
         log.warning("verify_diff_tests infra failure for %s#%s: %s", pr.repo, pr.number, exc)
         try:
             _v_unverified(f"infra: {type(exc).__name__}")
+        except TelemetryCustodyError:
+            raise
         except Exception:  # noqa: BLE001
             pass
         return None
@@ -1055,11 +1214,18 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
             pass
 
 
-def open_issue(repo: str, title: str, body: str) -> int:
+def open_issue(repo: str, title: str, body: str,
+               config: RepoConfig | None = None) -> int:
     """Open an issue as the bot (CI-watch escalation surface). The issues LANE
     stays comment-only; this is the one bounded exception, config-gated by
-    ci_watch.escalate_issues."""
-    return _gh_api("POST", f"/repos/{repo}/issues", {"title": title, "body": body})["number"]
+    ci_watch.escalate_issues. `config` routes a Forgejo primary through its
+    own binding; omitted = GitHub (legacy)."""
+    binding = _primary_forge_binding(config) if config is not None else None
+    resp = _call_api(binding, "POST", f"/repos/{repo}/issues", {"title": title, "body": body})
+    num = resp.get("number") if isinstance(resp, dict) else None
+    if isinstance(num, bool) or not isinstance(num, int) or num <= 0:
+        raise ForgeError(f"github open_issue {repo}: malformed response envelope")
+    return num
 
 
 def _commit_ci_green(config: RepoConfig, sha: str, number: int,
@@ -1071,6 +1237,9 @@ def _commit_ci_green(config: RepoConfig, sha: str, number: int,
     failures propagate to the row-level containment belt (skip)."""
     import time as _time
 
+    binding = _primary_forge_binding(config)
+    if not _binding_is_github(binding):
+        return _forgejo_ci_green(config, binding, sha, number, deadline)
     page = 1
     check_runs: list[dict] = []
     while True:
@@ -1087,14 +1256,18 @@ def _commit_ci_green(config: RepoConfig, sha: str, number: int,
             "GET",
             f"/repos/{config.repo}/commits/{sha}/check-runs"
             f"?per_page=100&page={page}")
-        batch = checks.get("check_runs") if isinstance(checks, dict) else []
-        batch = batch or []
-        # Round-3 hunt: a null row here raised AttributeError mid-scan
-        # (contained per-PR as a skip, but an unhandled shape). Coerce
-        # like the ciwatch lane: malformed rows are ignored, never fatal.
-        batch = [c for c in batch if isinstance(c, dict)]
+        if not isinstance(checks, dict) or not isinstance(checks.get("check_runs"), list):
+            log.warning("check-runs scan on %s#%s: malformed envelope — ci_green forced false",
+                        config.repo, number)
+            return False
+        raw_batch = checks["check_runs"]
+        if any(c is not None and not isinstance(c, dict) for c in raw_batch):
+            log.warning("check-runs scan on %s#%s: malformed check-run row — ci_green forced false",
+                        config.repo, number)
+            return False
+        batch = [c for c in raw_batch if isinstance(c, dict)]
         check_runs += batch
-        if len(batch) < 100:
+        if len(raw_batch) < 100:
             break
         page += 1
     runs = [c for c in check_runs if c.get("status") == "completed"]
@@ -1108,17 +1281,60 @@ def _commit_ci_green(config: RepoConfig, sha: str, number: int,
     return _combined_status(config, sha) == "success"
 
 
+def _forgejo_ci_green(config: RepoConfig, binding: ForgeBinding, sha: str,
+                      number: int, deadline: float | None = None) -> bool | None:
+    """Forgejo has no check-runs: green = commit STATUSES, latest per context,
+    non-empty, all `success`. Same fail-closed shape as the GitHub scan —
+    malformed/capped/pending/vacuous evidence is False, deadline expiry None."""
+    import time as _time
+
+    latest: dict[str, dict] = {}
+    page = 1
+    while True:
+        if deadline is not None and _time.monotonic() >= deadline:
+            log.warning("status scan on %s#%s: deadline reached — deferring",
+                        config.repo, number)
+            return None
+        if page > 20:
+            log.warning("status scan on %s#%s: >20 full pages — capped "
+                        "(ci_green forced false)", config.repo, number)
+            return False
+        rows = _forge_api(binding, "GET",
+                          f"/repos/{config.repo}/commits/{sha}/statuses?limit=50&page={page}")
+        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+            log.warning("status scan on %s#%s: malformed envelope — ci_green forced false",
+                        config.repo, number)
+            return False
+        for row in rows:
+            context, ident = row.get("context"), row.get("id")
+            if not isinstance(context, str) or not context \
+                    or isinstance(ident, bool) or not isinstance(ident, int):
+                log.warning("status scan on %s#%s: malformed status row — ci_green forced false",
+                            config.repo, number)
+                return False
+            if context not in latest or ident > latest[context]["id"]:
+                latest[context] = row
+        if len(rows) < 50:
+            break
+        page += 1
+    # Non-vacuous: no statuses at all is NOT green; pending is NOT green.
+    return bool(latest) and all(r.get("status") == "success" for r in latest.values())
+
+
 def _combined_status(config: RepoConfig, sha: str) -> str | None:
     """Combined commit-status state for one SHA, or None when unqueryable
     (probe failure reads as not-green at every call site)."""
     try:
         combined = _gh_api("GET", f"/repos/{config.repo}/commits/{sha}/status")
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception:  # noqa: BLE001 - status probe failure = not green
         return None
     return (combined or {}).get("state") if isinstance(combined, dict) else None
 
 
-def _pr_changed_files(repo: str, number: int) -> list[dict] | None:
+def _pr_changed_files(repo: str, number: int,
+                      binding: ForgeBinding | None = None) -> list[dict] | None:
     """The PR's changed-file list — the ONLY input to protected-path classification.
 
     Returns None when the list cannot be read COMPLETELY (transport error,
@@ -1128,14 +1344,17 @@ def _pr_changed_files(repo: str, number: int) -> list[dict] | None:
     """
     files: list[dict] = []
     page = 1
+    param, size = _list_page_params(binding)
     while True:
         if page > 20:  # same liveness bound as the check-run scan
             log.warning("changed-file scan on %s#%s: >20 full pages — capped "
                         "(merge forced closed)", repo, number)
             return None
         try:
-            batch = _gh_api("GET",
-                            f"/repos/{repo}/pulls/{number}/files?per_page=100&page={page}")
+            batch = _call_api(binding, "GET",
+                              f"/repos/{repo}/pulls/{number}/files?{param}={size}&page={page}")
+        except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:  # noqa: BLE001 — unreadable evidence = fail closed
             log.warning("changed-file scan failed for %s#%s: %s", repo, number, exc)
             return None
@@ -1144,9 +1363,29 @@ def _pr_changed_files(repo: str, number: int) -> list[dict] | None:
                         repo, number, type(batch).__name__)
             return None
         files += batch
-        if len(batch) < 100:
+        if len(batch) < size:
             return files
         page += 1
+
+
+def _forgejo_merge(binding: ForgeBinding, repo: str, number: int,
+                   head_sha: str) -> dict[str, Any]:
+    """Squash-merge on Forgejo with the head-sha precondition, then PROVE it.
+
+    Forgejo answers a successful merge with an EMPTY 200, so the response
+    proves nothing: read the PR back and require merged:true, the same head
+    sha, and a real merge-commit sha. Anything else returns {} (not proven)."""
+    _forge_api(binding, "POST", f"/repos/{repo}/pulls/{number}/merge",
+               {"Do": "squash", "head_commit_id": head_sha})
+    observed = _forge_api(binding, "GET", f"/repos/{repo}/pulls/{number}")
+    if (not isinstance(observed, dict) or observed.get("merged") is not True
+            or not isinstance(observed.get("head"), dict)
+            or observed["head"].get("sha") != head_sha):
+        return {}
+    merge_sha = observed.get("merge_commit_sha")
+    if not isinstance(merge_sha, str) or not merge_sha:
+        return {}
+    return {"merged": True, "sha": merge_sha}
 
 
 def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
@@ -1165,6 +1404,9 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
 
     merged: list[dict] = []
     owner = config.repo.split("/")[0]
+    binding = _primary_forge_binding(config)
+    is_github = _binding_is_github(binding)
+    page_param, page_size = _list_page_params(binding)
     prs: list = []
     try:
         page = 1
@@ -1180,8 +1422,8 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
                 log.warning("own-PR scan on %s: >20 full pages — capped "
                             "(rows past the cap invisible to this scan)", config.repo)
                 break
-            batch = _gh_api("GET",
-                            f"/repos/{config.repo}/pulls?state=open&per_page=100&page={page}")
+            batch = _call_api(binding, "GET",
+                              f"/repos/{config.repo}/pulls?state=open&{page_param}={page_size}&page={page}")
             if not isinstance(batch, list):
                 # Round-3 hunt: a shape-drifted envelope used to end the
                 # scan silently (zero merges, no signal). Name it loudly;
@@ -1191,9 +1433,11 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
                             config.repo, page, type(batch).__name__)
                 break
             prs += batch
-            if len(batch) < 100:
+            if len(batch) < page_size:
                 break
             page += 1
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:
 
         log.warning("own-PR scan failed for %s: %s", config.repo, exc)
@@ -1215,14 +1459,27 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
             if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
                 log.warning("own-PR scan: unusable row number %r skipped", number)
                 continue
-            head_ref = (pr_data.get("head") or {}).get("ref", "")
-            if not head_ref.startswith("fl4write/"):
+            head_obj = pr_data.get("head")
+            if not isinstance(head_obj, dict):
                 continue
+            head_ref = head_obj.get("ref")
+            if not isinstance(head_ref, str) or not head_ref.startswith("fl4write/"):
+                continue
+            head_sha = head_obj.get("sha")
+            if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
+                log.warning("own-PR scan: unusable head sha on #%s skipped", number)
+                continue
+            if "repo" in head_obj:
+                hr = head_obj.get("repo")
+                hr_name = hr.get("full_name") if isinstance(hr, dict) else None
+                if not isinstance(hr_name, str) or hr_name.casefold() != config.repo.casefold():
+                    log.warning("own-PR scan: refusing fork/deleted-fork PR #%s", number)
+                    continue
             author = (pr_data.get("user") or {}).get("login", "")
             # MECE round-1 (luna F1-05): check-runs must be PAGINATED — the
             # default page (~100) hid failing runs on CI-heavy repos, which
             # would let the merge gate bless a red PR as green.
-            ci_green = _commit_ci_green(config, pr_data["head"]["sha"], number,
+            ci_green = _commit_ci_green(config, head_sha, number,
                                         deadline=deadline)
             if ci_green is None:
                 return merged  # scan hit the deadline: defer the remainder
@@ -1235,7 +1492,7 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
                     log.warning("merge of %s#%s deferred: deadline reached "
                                 "before final re-probe", config.repo, number)
                     return merged
-                fresh = _commit_ci_green(config, pr_data["head"]["sha"], number,
+                fresh = _commit_ci_green(config, head_sha, number,
                                          deadline=deadline)
                 if not fresh:
                     log.warning("merge of %s#%s deferred: CI flipped since scan",
@@ -1251,14 +1508,19 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
             merge_precheck(author=author, bot_identity=bot_identity,
                            ci_green=ci_green, config=config)
             merge_decision = mergepolicy.decide(
-                repo=config.repo, pr=number, head=pr_data["head"]["sha"],
-                changed_files=_pr_changed_files(config.repo, number))
+                repo=config.repo, pr=number, head=head_sha,
+                changed_files=(_pr_changed_files(config.repo, number) if is_github
+                               else _pr_changed_files(config.repo, number, binding=binding)),
+                gate_policy=config.gate)
             merge_own_pr(author=author, bot_identity=bot_identity, ci_green=ci_green,
                          config=config, merge_decision=merge_decision)
-            _resp = _gh_api("PUT", f"/repos/{config.repo}/pulls/{number}/merge", {
-                "merge_method": "squash",
-                "sha": pr_data["head"]["sha"],  # F8-004: precondition
-            })
+            if is_github:
+                _resp = _gh_api("PUT", f"/repos/{config.repo}/pulls/{number}/merge", {
+                    "merge_method": "squash",
+                    "sha": pr_data["head"]["sha"],  # F8-004: precondition
+                })
+            else:
+                _resp = _forgejo_merge(binding, config.repo, number, head_sha)
             # F13-B007: a merge is real only when the API PROVES it — the
             # response used to be discarded and every non-exception outcome
             # reported as merged
@@ -1273,6 +1535,8 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
                 continue
             merged.append({"pr": number, "status": "merged"})
             log.info("merged own fix PR #%s on %s (owner=%s)", number, config.repo, owner)
+        except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except FixLaneBlocked as exc:
             log.info("PR #%s not mergeable yet: %s", number, exc)  # per-PR skip, scan continues
         except Exception as exc:
