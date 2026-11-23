@@ -1,0 +1,96 @@
+"""Shared, opt-in fixtures. Nothing here is autouse: a test that does not name
+a fixture is unaffected, so existing modules keep their local helpers."""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from fl4write import telemetry
+from fl4write.config import RepoConfig
+
+
+class JournaldCapture:
+    """Custody-capable telemetry sink whose payloads land in a plain file."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def text(self) -> str:
+        return self.path.read_text(encoding="utf-8") if self.path.exists() else ""
+
+    def events(self) -> list[dict]:
+        return [json.loads(line) for line in self.text().splitlines() if line.strip()]
+
+
+@pytest.fixture
+def journald_telemetry(tmp_path, monkeypatch):
+    """Make ``telemetry.emit`` see a journald-shaped sink (custody records are
+    refused on a file sink) while capturing every line in ``tmp_path``."""
+    capture = JournaldCapture(tmp_path / "telemetry.jsonl")
+
+    def _send(ident, line):
+        with capture.path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+    def _read(ident, max_lines=20000, timeout=30.0):
+        return capture.text()
+
+    monkeypatch.setenv("FL4WRITE_TELEMETRY", "journald:fl4write-test")
+    monkeypatch.setattr(telemetry, "_send_journald", _send)
+    monkeypatch.setattr(telemetry, "_journal_lines", _read)
+    monkeypatch.setattr(telemetry, "_STREAM", None)
+    return capture
+
+
+@pytest.fixture
+def sample_repo_config():
+    """Factory for a minimal valid ``RepoConfig``; keyword overrides are merged
+    over the defaults (top-level keys only)."""
+
+    def build(**overrides) -> RepoConfig:
+        data = {
+            "repo": "acme/widget",
+            "forges": {"origin": {"role": "primary", "api_base": "https://forge.example/api/v1",
+                                  "token_env": "TEST_FORGE_TOKEN"}},
+            "model": {"endpoint": "https://model.invalid/v1", "model": "test"},
+            "bot_login": "fl4write[bot]",
+        }
+        data.update(overrides)
+        return RepoConfig.model_validate(data)
+
+    return build
+
+
+@pytest.fixture
+def git_repo_factory(tmp_path):
+    """Factory for isolated git repositories with hooks and signing disabled.
+
+    ``make(files, name='repo')`` writes ``files`` ({relpath: text}), commits
+    them, and returns the repo path; ``make.git(repo, *args)`` runs git there.
+    """
+
+    def git(repo: Path, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, text=True, capture_output=True,
+                              check=True).stdout.strip()
+
+    def make(files: dict[str, str] | None = None, name: str = "repo") -> Path:
+        repo = tmp_path / name
+        repo.mkdir()
+        git(repo, "init", "-q")
+        git(repo, "config", "user.name", "Test")
+        git(repo, "config", "user.email", "test@example.invalid")
+        git(repo, "config", "commit.gpgsign", "false")
+        git(repo, "config", "core.hooksPath", "/dev/null")
+        for rel, text in (files or {"README.md": "fixture\n"}).items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "initial")
+        return repo
+
+    make.git = git
+    return make

@@ -23,6 +23,12 @@ jobs:
       - run: python3 -m ruff check .
       - run: python3 -m pytest tests/ -q
         timeout-minutes: 25
+      # Advisory type check: mypy is pinned in the dev extra and configured by
+      # [tool.mypy]. Never fails the job until full typing lands (then drop
+      # continue-on-error). Kept identical in .github/ and .forgejo/ workflows.
+      - name: mypy (advisory)
+        continue-on-error: true
+        run: python3 -m mypy
 
       # Layer 3 + Layer 5 + Layer 6: shared CI tooling checkout (kept in sync with .forgejo/workflows/ci.yml).
       - name: Check out the shared CI tooling
