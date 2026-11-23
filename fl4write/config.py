@@ -21,6 +21,18 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+# Credential-endpoint trust (Review P1) lives in config_trust.py; re-exported
+# so `from fl4write.config import credential_endpoint_trusted` keeps working.
+from .config_trust import (  # noqa: F401
+    TRUSTED_MODEL_ENDPOINTS_ENV,
+    _DEFAULT_PORTS,
+    _endpoint_destination,
+    _loopback_host,
+    _trust_entry,
+    assert_credential_endpoints_trusted,
+    credential_endpoint_trusted,
+)
+
 log = logging.getLogger("fl4write.config")
 
 _SEVERITY_ORDER = ["Critical", "Major", "Minor", "Nit"]
@@ -700,138 +712,6 @@ def check_model_keys(config: RepoConfig) -> None:
                         ("screen_model", config.screen_model)):
         if route is not None and route.key_env and not os.environ.get(route.key_env):
             log.warning("%s.key_env %s is not set in the environment (expect 401s)", name, route.key_env)
-
-
-# Review P1: a route names BOTH the credential (key_env, read from the host
-# environment) and the destination (endpoint). A config that came out of the
-# reviewed tree therefore chooses where the operator's secret is sent. Only
-# loopback is trusted implicitly (the documented BYO-LLM localhost-router
-# case); every other destination must be named by the operator out-of-band.
-TRUSTED_MODEL_ENDPOINTS_ENV = "FL4WRITE_TRUSTED_MODEL_ENDPOINTS"
-_DEFAULT_PORTS = {"http": 80, "https": 443}
-
-
-def _endpoint_destination(endpoint: str) -> tuple[str, str, int | None] | None:
-    from urllib.parse import urlsplit
-
-    if not isinstance(endpoint, str) or any(ord(c) < 0x20 for c in endpoint):
-        return None
-    try:
-        parts = urlsplit(endpoint)
-        scheme = (parts.scheme or "").lower()
-        host, port = parts.hostname, parts.port
-    except (TypeError, ValueError):
-        return None
-    if scheme not in _DEFAULT_PORTS or not host:
-        return None
-    return scheme, host.lower(), port if port is not None else _DEFAULT_PORTS[scheme]
-
-
-def _loopback_host(host: str) -> bool:
-    import ipaddress
-
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def _trust_entry(entry: str) -> tuple[str | None, str, int | None] | None:
-    """Parse one FL4WRITE_TRUSTED_MODEL_ENDPOINTS entry: `host`, `host:port`,
-    or `scheme://host[:port]/...`. Malformed entries return None (fail closed)."""
-    import ipaddress
-    from urllib.parse import urlsplit
-
-    entry = entry.strip().lower()
-    if not entry:
-        return None
-    if "://" in entry:
-        try:
-            parts = urlsplit(entry)
-            scheme = (parts.scheme or "").lower()
-            host = parts.hostname
-            port = parts.port
-        except ValueError:
-            return None
-        if scheme not in _DEFAULT_PORTS or not host:
-            return None
-        explicit_port = port if port is not None else _DEFAULT_PORTS[scheme]
-        return scheme, host, explicit_port
-    if entry.startswith("["):  # bracketed IPv6 literal
-        if "]" not in entry:
-            return None
-        host, _, rest = entry[1:].partition("]")
-        if not host:
-            return None
-        if rest:
-            if not rest.startswith(":") or not rest[1:].isdecimal():
-                return None
-            port = int(rest[1:])
-            if not (1 <= port <= 65535):
-                return None
-            return None, host, port
-        return None, host, None
-    try:
-        ipaddress.ip_address(entry)
-        return None, entry, None
-    except ValueError:
-        pass
-    host, sep, port_str = entry.partition(":")
-    if not host:
-        return None
-    if sep:
-        if not port_str.isdecimal():
-            return None
-        port = int(port_str)
-        if not (1 <= port <= 65535):
-            return None
-        return None, host, port
-    return None, host, None
-
-
-def credential_endpoint_trusted(endpoint: str, trusted: str | None = None) -> bool:
-    """May the host send an environment credential to `endpoint`?
-
-    Fail-closed and destination-keyed (the credential NAME cannot be
-    enumerated — any host secret is a valid `key_env`). Loopback is trusted
-    implicitly; anything else must appear in FL4WRITE_TRUSTED_MODEL_ENDPOINTS.
-    `trusted` overrides the environment list (test seam)."""
-    import os
-
-    destination = _endpoint_destination(endpoint)
-    if destination is None:
-        return False
-    scheme, host, port = destination
-    if _loopback_host(host):
-        return True
-    raw = os.environ.get(TRUSTED_MODEL_ENDPOINTS_ENV) if trusted is None else trusted
-    for entry in (raw or "").replace(",", " ").split():
-        parsed = _trust_entry(entry)
-        if parsed is None:
-            continue
-        entry_scheme, entry_host, entry_port = parsed
-        if entry_scheme is not None and entry_scheme != scheme:
-            continue
-        if entry_host == host and (entry_port is None or entry_port == port):
-            return True
-    return False
-
-
-def assert_credential_endpoints_trusted(config: RepoConfig, *, source: str) -> None:
-    """Refuse to admit a config whose credential-bearing route aims at an
-    endpoint the operator has not authorized. `source` names the config path
-    for the operator-facing error."""
-    for name, route in (("model", config.model), ("fallback_model", config.fallback_model),
-                        ("screen_model", config.screen_model)):
-        if route is None or not route.key_env:
-            continue
-        if not credential_endpoint_trusted(route.endpoint):
-            raise ValueError(
-                f"{name}.key_env {route.key_env!r} would send a host credential to "
-                f"untrusted endpoint {route.endpoint!r} (config: {source}); name that "
-                f"host in {TRUSTED_MODEL_ENDPOINTS_ENV} to authorize the destination")
 
 
 def _iter_model_fields(obj) -> Iterator[tuple[str, object]]:
