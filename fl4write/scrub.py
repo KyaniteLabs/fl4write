@@ -144,6 +144,12 @@ def _scrub_once(s: str) -> str:
     `![a]<!--[b]` assembles `![a][b]`), so rules ordered after comments
     must see the joined text in the same pass cycle (see scrub fixpoint).
     """
+    # Perf short-circuit: EVERY rule below needs at least one of '<' (comments,
+    # tags, srcset/src, event handlers, partial tags), '!' (the ![..] image
+    # forms) or ':' (data:/javascript: schemes, "[id]:" ref defs, display:/
+    # visibility: styles, "fl4write:vN:" markers). Text with none is a no-op.
+    if "<" not in s and "!" not in s and ":" not in s:
+        return s
     while True:
         stepped = _HTML_COMMENT_RE.sub("", s)
         if stepped == s:

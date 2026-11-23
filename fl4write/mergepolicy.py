@@ -199,6 +199,44 @@ def load_protected_paths() -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+_GLOB_CHARS = frozenset("*?[")
+
+
+def gate_protected_paths(gate_policy) -> tuple[str, ...]:
+    """Extra protected patterns contributed by a v3 ``GatePolicy``:
+    ``risk.paths.high`` and ``required_paths``. A bare directory-style entry
+    (no glob characters, e.g. ``src``) also protects everything under it.
+    Unsafe/blank entries are skipped (logged) — they can only ever ADD
+    protection, so skipping one never weakens anything. ``None`` -> ()."""
+    if gate_policy is None:
+        return ()
+    raw: list = []
+    try:
+        raw.extend(gate_policy.risk.paths.high)
+        raw.extend(gate_policy.required_paths)
+    except AttributeError:
+        log.warning("gate_policy lacks risk.paths.high/required_paths — ignored")
+        return ()
+    out: list[str] = []
+    for item in raw:
+        pattern = _norm_path(item.strip()) if isinstance(item, str) else None
+        if not pattern:
+            log.warning("gate policy path %r is unsafe/blank — skipped", item)
+            continue
+        out.append(pattern)
+        if not (_GLOB_CHARS & set(pattern)):
+            out.append(pattern + "/**")  # directory entry covers its subtree
+    return tuple(dict.fromkeys(out))
+
+
+def effective_protected_paths(gate_policy=None) -> tuple[str, ...]:
+    """Platform-owned list UNION the gate policy's paths. The platform file is
+    always loaded (and may raise PolicyUnavailable) — a gate policy can only
+    ADD patterns; it can never replace, shadow or weaken the platform list."""
+    platform = load_protected_paths()
+    return tuple(dict.fromkeys((*platform, *gate_protected_paths(gate_policy))))
+
+
 def _matches(path: str, pattern: str) -> bool:
     """Case-sensitive glob match on normalized POSIX paths.
 
@@ -262,17 +300,21 @@ def _changes_gate_config(record: dict) -> bool:
 
 
 def decide(*, repo: str, pr: int, head: str,
-           changed_files: list[dict] | None) -> MergeDecision:
+           changed_files: list[dict] | None, gate_policy=None) -> MergeDecision:
     """Classify one PR from its changed-file list.
 
     ``changed_files`` is the paginated ``GET /pulls/{n}/files`` payload, or
     ``None`` when the list could not be read completely. Both an unreadable
     list and an unreadable policy yield ``allowed=False`` (fail closed).
+
+    ``gate_policy`` (a v3 ``config.GatePolicy``, optional) is an ADDITIVE
+    union: its ``risk.paths.high`` and ``required_paths`` are protected ON TOP
+    of the platform-owned list, which must still load and be valid.
     """
     if not isinstance(changed_files, list) or not changed_files:
         return MergeDecision(False, REASON_FILES, repo, pr, head)
     try:
-        patterns = load_protected_paths()
+        patterns = effective_protected_paths(gate_policy)
     except PolicyUnavailable as exc:
         log.warning("protected-merge policy unavailable — ALL merges refused: %s", exc)
         return MergeDecision(False, REASON_POLICY, repo, pr, head)

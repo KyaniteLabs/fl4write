@@ -78,6 +78,48 @@ def _known_repo(repo: str) -> bool:
         return False
 
 
+_REPO_FIELD_RE = re.compile(r'"repo": ("(?:[^"\\\n]|\\.)*")')
+
+
+def _known_repos() -> frozenset[str]:
+    """Every repo named in the bounded tail of the telemetry stream, read ONCE
+    (same 16 MiB tail window and ``"repo": "<json>"`` convention as
+    ``_known_repo``). due() calls this once per planning pass instead of
+    re-reading the whole tail for every repo that lacks a state file."""
+    tel = STATE_DIR / "telemetry.jsonl"
+    try:
+        size = tel.stat().st_size
+        with tel.open("rb") as fh:
+            if size > _MAX_KNOWN_BYTES:
+                fh.seek(size - _MAX_KNOWN_BYTES)
+            chunk = fh.read(_MAX_KNOWN_BYTES).decode("utf-8", errors="ignore")
+    except OSError:
+        return frozenset()
+    found: set[str] = set()
+    for token in set(_REPO_FIELD_RE.findall(chunk)):
+        try:
+            value = json.loads(token)
+        except ValueError:
+            continue
+        if isinstance(value, str):
+            found.add(value)
+    return frozenset(found)
+
+
+class _LazyKnownRepos:
+    """Container that performs the single ``_known_repos()`` read on first
+    membership test — a plan whose repos all have state files never reads the
+    telemetry tail at all, and one that needs it reads it exactly once."""
+
+    def __init__(self) -> None:
+        self._repos: frozenset[str] | None = None
+
+    def __contains__(self, repo: object) -> bool:
+        if self._repos is None:
+            self._repos = _known_repos()
+        return repo in self._repos
+
+
 def _state_path(repo: str) -> Path:
     return STATE_DIR / f"{repo.replace('/', '__')}.state.json"
 
@@ -162,13 +204,18 @@ def _probe_pushed(owner_type: str, owner: str, token_env: str = "CODESITTER_GITH
 
 
 def classify(repo: str, forge_github: bool, pushed_epoch: float | None,
-             now: float) -> tuple[str, str]:
+             now: float, known_repos=None) -> tuple[str, str]:
     """-> (tier, reason). Hot = pushed in the last 25h OR bootstrap OR
     watermark/open-PR activity. Warm = pushed in 7d or unknown. Cold = quiet
-    beyond 7d with healthy state."""
+    beyond 7d with healthy state.
+
+    ``known_repos`` (optional set/container from ``_known_repos()``) replaces
+    the per-repo telemetry-tail scan; ``None`` keeps the original
+    ``_known_repo(repo)`` behavior for existing callers."""
     st = _read_state(repo)
     if st is None:
-        if not _state_path(repo).exists() and not _known_repo(repo):
+        if not _state_path(repo).exists() and not (
+                _known_repo(repo) if known_repos is None else repo in known_repos):
             return "hot", "bootstrap (no state file AND never cycled — new repo)"
         # deleted/missing state on an ESTABLISHED repo is UNKNOWN, never
         # bootstrap-hot and never cold (Sol#9: absence is unproven, not new)
@@ -233,10 +280,11 @@ def due(configs: list[tuple[str, str, bool]], now: float | None = None,
         by_repo[repo] = fname
     out = []
     counts = {"hot": 0, "warm": 0, "cold": 0}
+    known = _LazyKnownRepos()  # ONE telemetry-tail read per due() call
     for repo, fname in by_repo.items():
         forge_github = next(g for f, r, g in configs if r == repo)
         pushed = (pushed_map or {}).get(repo) if forge_github else None
-        tier, reason = classify(repo, forge_github, pushed, now)
+        tier, reason = classify(repo, forge_github, pushed, now, known_repos=known)
         counts[tier] = counts.get(tier, 0) + 1
         # stagger by a STABLE FULL-RANGE hash (Sol#5: additive ASCII sums
         # cluster real repo names into the same hourly slot)

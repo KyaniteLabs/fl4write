@@ -15,6 +15,8 @@ call sites, not only in config:
 
 from __future__ import annotations
 
+import re
+
 from . import mergepolicy, scrub
 from .config import RepoConfig
 from .forges import is_own_identity
@@ -48,6 +50,10 @@ def fix_allowed(pr: PullRequest, config: RepoConfig, depth_used: int) -> str | N
     return None
 
 
+_SKIP_ALWAYS_RE = re.compile(r"\b(?:lockfile|pin|pinned|pins|digest)\b|\block[ -]?file\s+maintenance\b")
+_PATCH_RE = re.compile(r"\bpatch\b")
+
+
 def dependency_depth(pr: PullRequest, title: str, config: RepoConfig) -> str:
     """Lane C policy: how deeply to review dependency PRs."""
     if not pr.is_bot_author:
@@ -55,9 +61,11 @@ def dependency_depth(pr: PullRequest, title: str, config: RepoConfig) -> str:
     title_l = title.lower()
     if config.fix.dependency_policy == "skip-all":
         return "skip"
-    if any(k in title_l for k in ("lockfile", "pin", "digest")):
+    # Whole-word matching (GitHub PR #30 mutation bug): substring tests fired
+    # on "typing-extensions" / "pinia" (pin) and "dispatcher" (patch).
+    if _SKIP_ALWAYS_RE.search(title_l):
         return "skip"
-    if config.fix.dependency_policy == "skip-patch" and "patch" in title_l:
+    if config.fix.dependency_policy == "skip-patch" and _PATCH_RE.search(title_l):
         return "skip"
     return "shallow"
 

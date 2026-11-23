@@ -130,6 +130,14 @@ def readiness_score(findings_by_severity: dict[str, int],
     if major > 0:
         score = min(score, CAP_P1)
 
+    return _apply_caps_and_coverage(score, crit, major, categories_checked)
+
+
+def _apply_caps_and_coverage(score: int, crit: int, major: int,
+                             categories_checked: set[str] | None) -> int:
+    """Shared tail of both scorers: missing-coverage deduction + the
+    missing-critical-evidence cap. (Severity caps are applied by callers
+    before this runs, exactly as readiness_score always did.)"""
     # RULED-PARTIAL (round 13, sol DOM-A A14, reopened F8-A02): category
     # weights participate ONLY in the missing-COVERAGE deduction below —
     # the scoring API receives severity totals, not per-category finding
@@ -160,6 +168,52 @@ def readiness_score(findings_by_severity: dict[str, int],
         score = min(score, CAP_MISSING_CRITICAL)
 
     return max(0, min(100, score))
+
+
+# Per-finding base deductions (same scale readiness_score uses per severity).
+_SEVERITY_DEDUCTION = {"Critical": 15.0, "Major": 8.0, "Minor": 2.0, "Nit": 1.0}
+_SEVERITY_BUCKET_CAP = {"Critical": 40, "Major": 25, "Minor": 15, "Nit": 5}
+_RULE_CATEGORY = {rid: cat for rid, cat, _, _ in CAPABILITIES}
+_MEAN_CATEGORY_WEIGHT = sum(CATEGORY_WEIGHTS.values()) / len(CATEGORY_WEIGHTS)
+
+
+def _finding_fields(finding) -> tuple[str, str]:
+    if isinstance(finding, dict):
+        return str(finding.get("severity", "")), str(finding.get("rule_id", ""))
+    return str(getattr(finding, "severity", "")), str(getattr(finding, "rule_id", ""))
+
+
+def weighted_readiness_score(findings, categories_checked: set[str] | None = None) -> int:
+    """0-100 readiness score with CATEGORY-WEIGHTED risk deductions.
+
+    ``readiness_score`` only sees severity totals, so a Minor in a 6-weight
+    category cost the same as one in a 36-weight category. Here every finding
+    (objects with ``.severity``/``.rule_id`` or dicts) is mapped to its
+    category through CAPABILITIES (unknown/``general`` rules -> "Overall") and
+    its severity deduction is scaled by CATEGORY_WEIGHTS[category] relative to
+    the mean category weight. Per-severity bucket caps, the P0/P1 caps and the
+    missing-coverage logic are shared with ``readiness_score``. P0-P3 labels
+    are accepted for severity. With no findings the result equals
+    ``readiness_score({}, categories_checked)``.
+    """
+    buckets = {k: 0.0 for k in _SEVERITY_DEDUCTION}
+    counts = {k: 0 for k in _SEVERITY_DEDUCTION}
+    for finding in findings or ():
+        sev, rule_id = _finding_fields(finding)
+        sev = RISK_SEVERITY_MAP.get(sev.strip().upper(), sev.strip())
+        if sev not in buckets:
+            continue
+        category = _RULE_CATEGORY.get(rule_id, "Overall")
+        weight = CATEGORY_WEIGHTS.get(category, CATEGORY_WEIGHTS["Overall"])
+        buckets[sev] += _SEVERITY_DEDUCTION[sev] * (weight / _MEAN_CATEGORY_WEIGHT)
+        counts[sev] += 1
+    deduction = sum(min(buckets[k], _SEVERITY_BUCKET_CAP[k]) for k in buckets)
+    score = 100 - round(deduction)
+    if counts["Critical"] > 0:
+        score = min(score, CAP_P0)
+    if counts["Major"] > 0:
+        score = min(score, CAP_P1)
+    return _apply_caps_and_coverage(score, counts["Critical"], counts["Major"], categories_checked)
 
 
 def score_label(score: int) -> str:
