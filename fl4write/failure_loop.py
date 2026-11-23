@@ -384,8 +384,13 @@ def open_fix_pr(event: FailureEvent, config: RepoConfig, *, base: str | None = N
         message=f"{event.kind}: the recorded failing test no longer reproduces",
         proposal="Make the recorded failing test pass without weakening it.",
     )
+    from .executor import _binding_is_github, _primary_forge_binding
+
+    # A Forgejo primary routes the fix lane through its own binding (git
+    # remote, PR API, token_env) — the synthetic PR must name that forge.
+    forge_name = "github" if _binding_is_github(_primary_forge_binding(config)) else "forgejo"
     pr = PullRequest(
-        forge="github",
+        forge=forge_name,
         number=0,
         repo=event.repo,
         title=f"failure: {event.cmd}"[:120],
@@ -398,12 +403,94 @@ def open_fix_pr(event: FailureEvent, config: RepoConfig, *, base: str | None = N
     return attempt_fix(pr, finding, config, base=base)
 
 
+TEST_IMAGE_ENV = "FL4WRITE_TEST_IMAGE"
+
+
+def _junit_output(path: Path, rc: int) -> str:
+    """Pytest-shaped text from an isolated run's junit report, so the registry
+    row and `FAILED <node>` extraction work exactly as for a host run. The
+    container returns only the report; classnames map back to paths by the
+    dotted-module / `TestClass` convention."""
+    import xml.etree.ElementTree as ET
+
+    lines: list[str] = []
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        return f"isolated run produced no readable junit report: {exc}"
+    failed = total = 0
+    for case in root.iter("testcase"):
+        total += 1
+        bad = case.find("failure")
+        if bad is None:
+            bad = case.find("error")
+        if bad is None:
+            continue
+        failed += 1
+        parts = [p for p in (case.get("classname") or "").split(".") if p]
+        mod: list[str] = []
+        while parts and not parts[0][:1].isupper():
+            mod.append(parts.pop(0))
+        node = "/".join(mod) + ".py" if mod else ""
+        node = "::".join([x for x in [node, *parts, case.get("name") or ""] if x])
+        msg = " ".join((bad.get("message") or "").split())[:200]
+        lines.append(f"FAILED {node} - {msg}" if msg else f"FAILED {node}")
+    lines.append(f"{failed} failed, {total - failed} passed (isolated run, rc={rc})")
+    return "\n".join(lines)
+
+
+def _run_command_isolated(workdir: Path, argv: list[str], timeout: int,
+                          image: str, cmd: str) -> tuple[int, str]:
+    """Docker-isolated failing-command run. FAIL CLOSED: an invalid or
+    unavailable image/runtime is a rc 125 result with the reason — the
+    command is never run on the host instead."""
+    from . import exhaustive_sandbox as sbx
+
+    is_pytest = Path(argv[0]).name == "pytest" or (
+        len(argv) >= 3 and argv[1] == "-m" and argv[2] == "pytest")
+    if not is_pytest:
+        return 125, f"isolation unavailable: {cmd!r} is not a pytest command (no host-verifiable report)"
+    cleaned: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] in ("--junitxml", "--junit-prefix"):
+            i += 2
+            continue
+        if argv[i].startswith(("--junitxml=", "--junit-prefix=")):
+            i += 1
+            continue
+        cleaned.append(argv[i])
+        i += 1
+    try:
+        sep = cleaned.index("--")
+    except ValueError:
+        sep = len(cleaned)
+    cleaned = cleaned[:sep] + ["--junitxml", "{junit}"] + cleaned[sep:]
+    evidence_dir = Path(tempfile.mkdtemp(prefix="fl4write-loop-junit-"))
+    evidence = evidence_dir / "results.xml"
+    try:
+        try:
+            done = sbx.run_isolated(cleaned, workdir, evidence, timeout, image)
+        except sbx.SandboxCleanupPending as exc:
+            done = exc.result  # verdict is decided; only cleanup is pending
+        except sbx.SandboxUnavailable as exc:
+            return 125, f"isolation unavailable: {exc}"
+        return done.returncode, _junit_output(evidence, done.returncode)
+    finally:
+        shutil.rmtree(evidence_dir, ignore_errors=True)
+
+
 def run_command(workdir: Path | str, cmd: str, pass_env: Iterable[str] = (),
-                timeout: int = 1800) -> tuple[int, str]:
+                timeout: int = 1800, test_image: str | None = None) -> tuple[int, str]:
     """Run the failing command with a minimal env + declared pass-through vars.
 
     HOME is a throwaway dir so a host username never rides into the scrubbed
     output that becomes a public registry row.
+
+    Opt-in Docker isolation: with `test_image` (or FL4WRITE_TEST_IMAGE set) a
+    pytest command runs through exhaustive_sandbox.run_isolated — no network,
+    no pass-through env, read-only tree — and fails CLOSED (rc 125) when the
+    image/runtime is invalid or unavailable. Unset keeps the process sandbox.
     """
     from .executor import _run
 
@@ -413,6 +500,9 @@ def run_command(workdir: Path | str, cmd: str, pass_env: Iterable[str] = (),
         return 2, f"unparseable command {cmd!r}: {exc}"
     if not argv:
         return 2, "empty command"
+    image = (test_image if test_image is not None else os.environ.get(TEST_IMAGE_ENV, "")).strip()
+    if image:
+        return _run_command_isolated(Path(workdir), argv, timeout, image, cmd)
     home = tempfile.mkdtemp(prefix="fl4write-loop-home-")
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -436,18 +526,26 @@ def run_command(workdir: Path | str, cmd: str, pass_env: Iterable[str] = (),
 
 
 def _commit_and_push(workdir: Path, paths: list[str], *, repo: str, branch: str,
-                     message: str) -> str:
-    """Commit evidence paths and push the branch with the bot token; return HEAD."""
-    from .executor import _drop_askpass, _git_hardened_env, _push_token_env, _run
+                     message: str, config: RepoConfig | None = None) -> str:
+    """Commit evidence paths and push the branch with the bot token; return HEAD.
+
+    With `config`, a Forgejo primary pushes to ITS git remote with ITS
+    token_env; without one (or with a GitHub primary) the legacy GitHub URL
+    and CODESITTER_GITHUB_TOKEN apply."""
+    from .executor import (_binding_is_github, _drop_askpass, _forge_token, _git_hardened_env,
+                           _primary_forge_binding, _push_token_env, _remote_url, _run)
 
     if not isinstance(branch, str) or not branch or branch.startswith("-") \
             or ".." in branch or any(ord(c) < 0x20 or c.isspace() for c in branch):
         raise ValueError(f"unsafe evidence branch name: {branch!r}")
-    push_url = f"https://github.com/{repo}.git"
+    binding = _primary_forge_binding(config) if config is not None else None
+    push_url = _remote_url(binding, repo)
     writeguard.check_git_push(push_url, repo, caller="failure_loop._commit_and_push")
-    token = os.environ.get("CODESITTER_GITHUB_TOKEN", "")
+    token = _forge_token(binding)
     if not token:
-        raise RuntimeError("CODESITTER_GITHUB_TOKEN is not set — cannot publish evidence branch")
+        token_name = ("CODESITTER_GITHUB_TOKEN" if _binding_is_github(binding)
+                      else binding.token_env)
+        raise RuntimeError(f"{token_name} is not set — cannot publish evidence branch")
     git_env = _git_hardened_env({"PATH": os.environ.get("PATH", "")})
     for path in paths:
         add = _run(["git", "add", "--", path], cwd=workdir, env=git_env)
@@ -547,6 +645,7 @@ def run_loop(
         workdir, paths, repo=repo, branch=evidence_branch,
         message=(f"failure({event.kind}): record {event.event_id}\n\n"
                  f"head: {head_sha}\ncmd: {cmd}\n"),
+        config=config,
     )
     step("evidence_pushed", branch=evidence_branch, head=evidence_head)
     fix = open_fix_pr(event, config, base=base or branch or None, head=evidence_head)
@@ -590,10 +689,12 @@ def _cli(argv: list[str] | None = None) -> int:
         temp_workdir = Path(tempfile.mkdtemp(prefix="fl4write-loop-"))
         workdir = temp_workdir
     try:
-        token = os.environ.get("CODESITTER_GITHUB_TOKEN", "")
         if temp_workdir is not None:
-            from .executor import _drop_askpass, _git_hardened_env, _push_token_env, _run
-            fetch_url = f"https://github.com/{args.repo}.git"
+            from .executor import (_drop_askpass, _forge_token, _git_hardened_env,
+                                   _primary_forge_binding, _push_token_env, _remote_url, _run)
+            binding = _primary_forge_binding(config)
+            token = _forge_token(binding)
+            fetch_url = _remote_url(binding, args.repo)
             git_env = _git_hardened_env({"PATH": os.environ.get("PATH", "")})
             _run(["git", "init", "-q"], cwd=workdir, env=git_env)
             env = _git_hardened_env(_push_token_env(workdir, token))

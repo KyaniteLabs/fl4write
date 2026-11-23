@@ -38,7 +38,6 @@ import re
 import os
 import shutil
 import shlex
-import signal
 import stat
 import subprocess
 import sys
@@ -50,9 +49,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import mergepolicy, scrub, writeguard
+from . import forge_urls, git_client, http_client, mergepolicy, scrub, writeguard
 from .analyzer import _call_model
-from .config import RepoConfig
+from .config import ForgeBinding, RepoConfig
 from .fixlane import FixLaneBlocked, dependency_depth, escalate, fix_allowed, merge_own_pr, merge_precheck
 from .forges import ForgeError
 from .models import Finding, PullRequest
@@ -60,20 +59,13 @@ from .telemetry import TelemetryCustodyError
 
 log = logging.getLogger("fl4write.executor")
 _ORIG_URLOPEN = urllib.request.urlopen
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+_NoRedirect = http_client.NoRedirectHandler  # back-compat alias
+_NO_REDIRECT_OPENER = http_client._NO_REDIRECT_OPENER
 
 
 def _urlopen(req: urllib.request.Request, timeout: float = 30):
-    if urllib.request.urlopen is _ORIG_URLOPEN:
-        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
+    return http_client.urlopen(req, timeout=timeout, module_urlopen=_ORIG_URLOPEN)
+
 
 PATCH_SYSTEM = (
     "You are a code-fixer. You receive a finding, the file's current content, "
@@ -103,98 +95,20 @@ def _run(cmd: list[str], cwd: Path | None = None, timeout: int = 120,
     daemon (setsid writer outliving the suite) can no longer rewrite
     evidence or the workdir after the verdict was read. Timeout keeps the
     subprocess.TimeoutExpired contract. Git plumbing callers keep False.
+    The outbound push guard runs here; the process mechanics are shared
+    with exhaustive_fix via git_client.run_subprocess.
     """
     _guard_git_push(cmd, cwd, env)
-    if not new_session:
-        return subprocess.run(  # fixed argv, no shell
-
-            cmd,
-            cwd=str(cwd) if cwd else None,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-        )
-    proc = subprocess.Popen(
-        cmd, cwd=str(cwd) if cwd else None,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, env=env, start_new_session=True)
-    try:
-        pgid = os.getpgid(proc.pid)
-    except (ProcessLookupError, PermissionError, OSError):
-        pgid = None
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        # Cycle-5 review: the second communicate() must also be bounded —
-        # a pipe-holding survivor past SIGKILL would wedge the cycle here.
-        _kill_group(pgid)
-        try:
-            out, err = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                out, err = proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                for pipe in (proc.stdout, proc.stderr):
-                    if pipe is not None:
-                        try:
-                            pipe.close()
-                        except OSError:
-                            pass
-                out, err = "", ""
-        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
-    _kill_group(pgid)
-    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    return git_client.run_subprocess(cmd, cwd=cwd, timeout=timeout, env=env,
+                                     new_session=new_session)
 
 
 def _guard_git_push(cmd: list[str], cwd: Path | None, env: dict[str, str] | None) -> None:
     """Enforce outbound writeguard before any real `git push` subprocess launches."""
-    if not cmd or Path(cmd[0]).name != "git":
-        return
-    i = 1
-    while i < len(cmd):
-        tok = cmd[i]
-        if tok in ("-c", "-C", "--git-dir", "--work-tree"):
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        break
-    if i >= len(cmd) or cmd[i] != "push":
-        return
-    rest = [a for a in cmd[i + 1:] if not a.startswith("-")]
-    remote = rest[0] if rest else "origin"
-    if "://" in remote or remote.startswith("git@"):
-        remote_url = remote
-    else:
-        probe = subprocess.run(
-            ["git", "-c", "core.hooksPath=/dev/null", "remote", "get-url", remote],
-            cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True, timeout=15,
-        )
-        remote_url = probe.stdout.strip() if probe.returncode == 0 else remote
-    parsed = urllib.parse.urlsplit(remote_url)
-    path = parsed.path.strip("/")
-    if path.endswith(".git"):
-        path = path[:-4]
-    parts = [p for p in path.split("/") if p]
-    repo = f"{parts[-2]}/{parts[-1]}" if len(parts) >= 2 else ""
-    writeguard.check_git_push(remote_url, repo, caller="executor._run")
+    git_client.guard_git_push(cmd, cwd, env, caller="executor._run")
 
 
-def _kill_group(pgid: int | None) -> None:
-    """Best-effort SIGKILL of the whole process group (straggler daemons).
-
-    The pgid is captured before communicate() — looking it up after the
-    leader is reaped misses the surviving group (observed live).
-    """
-    if pgid is None:
-        return
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+_kill_group = git_client.kill_group
 
 
 def _sandbox_home() -> str:
@@ -250,16 +164,9 @@ def _git_hardened_env(base: dict[str, str]) -> dict[str, str]:
     (commit/push) must be blind to anything executed test code could write —
     a test that polluted its HOME with ~/.gitconfig (core.hooksPath, url
     rewrites) used to steer the post-test commit/push in the REAL worktree.
-    Global/system config and hooks are disabled explicitly."""
-    out = dict(base)
-    out.update({
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_SYSTEM": os.devnull,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_TERMINAL_PROMPT": "0",
-        "HOME": base.get("HOME", _sandbox_home()),
-    })
-    return out
+    Global/system config (GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM) and hooks are
+    disabled explicitly by the shared git_client.hardened_git_env."""
+    return git_client.hardened_git_env(base=base, home=_sandbox_home())
 
 
 def _gh_api(method: str, path: str, data: dict | None = None) -> Any:
@@ -286,21 +193,109 @@ def _gh_api(method: str, path: str, data: dict | None = None) -> Any:
         from .forges import MAX_BODY as _MAX_BODY
 
         try:
-            raw = resp.read(_MAX_BODY + 1)
-        except TypeError:
-            raw = resp.read()
-        if len(raw) > _MAX_BODY:
-            raise ForgeError(f"github api {method} {path}: response exceeds {_MAX_BODY} bytes")
+            raw = http_client.bounded_read(resp, _MAX_BODY)
+        except http_client.ResponseTooLarge:
+            raise ForgeError(f"github api {method} {path}: response exceeds {_MAX_BODY} bytes") from None
         return json.loads(raw.decode())
 
 
-def _get_file_content(repo: str, path: str, ref: str) -> str | None:
+# --- Forgejo primary parity ---------------------------------------------
+# The fix lane was GitHub-only: every API call went through _gh_api against
+# api.github.com with CODESITTER_GITHUB_TOKEN. A Forgejo-primary repo now
+# routes the SAME lane through its configured binding (Forgejo v1 API paths,
+# the binding's own token_env, the binding host's git remote). GitHub
+# primaries keep calling _gh_api with the exact same arguments, so every
+# existing monkeypatch seam on _gh_api is untouched.
+
+def _primary_forge_binding(config: Any) -> ForgeBinding | None:
+    """The config's primary ForgeBinding, or None when none can be read
+    (callers treat None as the legacy GitHub default)."""
+    forges = getattr(config, "forges", None)
+    if not isinstance(forges, dict):
+        return None
+    for binding in forges.values():
+        if getattr(binding, "role", None) == "primary":
+            return binding
+    return None
+
+
+def _binding_is_github(binding: ForgeBinding | None) -> bool:
+    """None (no readable binding) keeps the legacy GitHub behavior."""
+    return binding is None or forge_urls.is_github_base(binding.api_base)
+
+
+def _forge_api(binding: ForgeBinding, method: str, path: str,
+               data: dict | None = None) -> Any:
+    """One Forgejo/Gitea v1 API call with the binding's own token.
+
+    Mutations pass the outbound write guard BEFORE the request exists."""
+    base = binding.api_base.rstrip("/")
+    writeguard.check_forge_write(base, method, path, caller="executor._forge_api")
+    token = os.environ.get(binding.token_env, "")
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"token {token}"
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=json.dumps(data).encode() if data is not None else None,
+        method=method, headers=headers,
+    )
+    with _urlopen(req, timeout=30) as resp:
+        from .forges import MAX_BODY as _MAX_BODY
+
+        try:
+            raw = http_client.bounded_read(resp, _MAX_BODY)
+        except http_client.ResponseTooLarge:
+            raise ForgeError(f"forgejo api {method} {path}: response exceeds {_MAX_BODY} bytes") from None
+    if not raw:
+        return {}  # Forgejo's merge endpoint answers 200 with an empty body
+    try:
+        return json.loads(raw.decode())
+    except ValueError as exc:
+        raise ForgeError(f"forgejo api {method} {path}: non-JSON response") from exc
+
+
+def _call_api(binding: ForgeBinding | None, method: str, path: str,
+              data: dict | None = None) -> Any:
+    """Route one call to the binding's forge. GitHub keeps the legacy
+    `_gh_api(method, path[, data])` arity (monkeypatch seam)."""
+    if _binding_is_github(binding):
+        return _gh_api(method, path) if data is None else _gh_api(method, path, data)
+    return _forge_api(binding, method, path, data)
+
+
+def _remote_url(binding: ForgeBinding | None, repo: str) -> str:
+    """Git clone/fetch/push URL for the primary forge."""
+    if _binding_is_github(binding):
+        return f"https://github.com/{repo}.git"
+    parsed = urllib.parse.urlsplit(binding.api_base)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/api/v1"):
+        path = path[:-7]
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, f"{path}/{repo}.git", "", ""))
+
+
+def _forge_token(binding: ForgeBinding | None) -> str:
+    """Credential for git over the primary forge (never logged, never argv)."""
+    if _binding_is_github(binding):
+        return os.environ.get("CODESITTER_GITHUB_TOKEN", "")
+    return os.environ.get(binding.token_env, "")
+
+
+def _list_page_params(binding: ForgeBinding | None) -> tuple[str, int]:
+    """(page-size query param, page size) — Forgejo clamps `limit` at 50."""
+    return ("per_page", 100) if _binding_is_github(binding) else ("limit", 50)
+
+
+def _get_file_content(repo: str, path: str, ref: str,
+                      binding: ForgeBinding | None = None) -> str | None:
     """Fetch a file at an exact ref. Files >1MB come back with empty content
-    and encoding 'none' — the model must never 'fix' an empty premise."""
+    and encoding 'none' — the model must never 'fix' an empty premise.
+    `binding` selects a Forgejo primary (None = GitHub, the legacy path)."""
     qpath = urllib.parse.quote(path, safe="")
     qref = urllib.parse.quote(ref, safe="")
     try:
-        data = _gh_api("GET", f"/repos/{repo}/contents/{qpath}?ref={qref}")
+        data = _call_api(binding, "GET", f"/repos/{repo}/contents/{qpath}?ref={qref}")
         if not isinstance(data, dict):
             log.warning("contents API returned non-dict for %s@%s (dir match?)", path, ref[:8])
             return None
@@ -336,9 +331,9 @@ def _get_file_content(repo: str, path: str, ref: str) -> str | None:
         return None
 
 
-def _default_branch(repo: str) -> str:
-    """Fetch the default branch name for a repo via GitHub API."""
-    return _gh_api("GET", f"/repos/{repo}").get("default_branch", "main")
+def _default_branch(repo: str, binding: ForgeBinding | None = None) -> str:
+    """Fetch the default branch name for a repo via the primary forge API."""
+    return _call_api(binding, "GET", f"/repos/{repo}").get("default_branch", "main")
 
 
 def _write_contained(workdir: Path, rel_path: str, content: str) -> str | None:
@@ -394,8 +389,42 @@ def _drop_askpass(env: dict[str, str]) -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+TEST_IMAGE_ENV = "FL4WRITE_TEST_IMAGE"
+
+
+def _test_image(explicit: str | None = None) -> str | None:
+    """Opt-in Docker isolation image: an explicit argument wins, else the
+    FL4WRITE_TEST_IMAGE env var. Unset/blank = the process sandbox (legacy)."""
+    if explicit is not None:
+        return explicit.strip() or None
+    return os.environ.get(TEST_IMAGE_ENV, "").strip() or None
+
+
+def _isolated_result(argv: list[str], cwd: Path, junit_path: Path, timeout: int,
+                     image: str) -> subprocess.CompletedProcess[str]:
+    """Run argv (carrying one `{junit}` token) in the Docker sandbox.
+
+    FAIL CLOSED: an invalid/unavailable image or runtime returns a non-zero
+    result — never falls back to running untrusted code on the host."""
+    from . import exhaustive_sandbox as _sbx
+
+    try:
+        done = _sbx.run_isolated(argv, cwd, junit_path, timeout, image)
+    except _sbx.SandboxCleanupPending as exc:
+        # the report was written and the verdict is decided; only the
+        # container cleanup is unresolved (retained record, next run consumes)
+        log.warning("isolated test cleanup pending (verdict kept): %s", exc)
+        done = exc.result
+    except _sbx.SandboxUnavailable as exc:
+        log.warning("fix-gate fail-closed: Docker test isolation unavailable (%s)", exc)
+        return subprocess.CompletedProcess(argv, 125, "", f"isolation unavailable: {exc}")
+    return subprocess.CompletedProcess(argv, done.returncode, done.stdout or "",
+                                       done.stderr or "")
+
+
 def _pytest_evidence(argv: list[str], cwd: Path, timeout: int,
-                     env: dict[str, str], junit_path: Path) -> tuple[bool, subprocess.CompletedProcess[str]]:
+                     env: dict[str, str], junit_path: Path,
+                     test_image: str | None = None) -> tuple[bool, subprocess.CompletedProcess[str]]:
     """Run a pytest-style suite and require COMPLETION evidence: a --junitxml
     file, which pytest writes only when the session genuinely finishes — this
     defeats the accidental-kill and flush-then-exit classes (a killed process
@@ -430,9 +459,15 @@ def _pytest_evidence(argv: list[str], cwd: Path, timeout: int,
         sep = xml_argv.index("--")
     except ValueError:
         sep = len(xml_argv)
-    xml_argv = xml_argv[:sep] + ["--junitxml", str(junit_path)] + xml_argv[sep:]
-    result = _run(xml_argv, cwd=cwd, timeout=timeout, env=env,
-                   new_session=True)
+    if test_image:
+        # Docker isolation: the container writes its report to /evidence and
+        # run_isolated copies it to junit_path ({junit} is substituted there)
+        xml_argv = xml_argv[:sep] + ["--junitxml", "{junit}"] + xml_argv[sep:]
+        result = _isolated_result(xml_argv, cwd, junit_path, timeout, test_image)
+    else:
+        xml_argv = xml_argv[:sep] + ["--junitxml", str(junit_path)] + xml_argv[sep:]
+        result = _run(xml_argv, cwd=cwd, timeout=timeout, env=env,
+                       new_session=True)
     if result.returncode != 0:
         return False, result
     try:
@@ -464,7 +499,7 @@ def _pytest_evidence(argv: list[str], cwd: Path, timeout: int,
         return False, result
 
 
-def _run_tests(cwd: Path, config: RepoConfig) -> bool:
+def _run_tests(cwd: Path, config: RepoConfig, test_image: str | None = None) -> bool:
     """Run the repo's test suite in the sandbox env; True only on a genuine
     green with host-controlled evidence.
 
@@ -475,6 +510,11 @@ def _run_tests(cwd: Path, config: RepoConfig) -> bool:
     the fix gate FAILS CLOSED for them with a clear reason until a per-runner
     evidence mapping lands (the fix lane is GitHub-only v1 and 0 fixes have
     landed — blocking is free).
+
+    Opt-in Docker isolation: with `test_image` (or FL4WRITE_TEST_IMAGE set) the
+    pytest run goes through exhaustive_sandbox.run_isolated (no network, no
+    credentials, read-only tree) and fails CLOSED when the image/runtime is
+    invalid or unavailable. Unset keeps the process sandbox.
     """
     default = os.environ.get("CODESITTER_TEST_CMD", "python3 -m pytest tests/ -x -q --tb=line")
     if config.test_cmd and any(m in config.test_cmd for m in ("&&", ";", "|")):
@@ -499,9 +539,13 @@ def _run_tests(cwd: Path, config: RepoConfig) -> bool:
         # sandbox home was reusable and writable by executed code, which
         # could plant ~/.gitconfig for the post-test privileged git calls
         home = tempfile.mkdtemp(prefix="fl4write-test-home-")
+        image = _test_image(test_image)
+        # the kwarg rides ONLY when isolation is on — the unset path keeps the
+        # exact legacy call shape (monkeypatch seam on _pytest_evidence)
+        iso = {"test_image": image} if image else {}
         try:
             green, _ = _pytest_evidence(argv, cwd, config.test_timeout,
-                                        _sandbox_env_for(home), junit)
+                                        _sandbox_env_for(home), junit, **iso)
             return green
         finally:
             shutil.rmtree(home, ignore_errors=True)
@@ -556,8 +600,11 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
     if dependency_depth(pr, pr.title, config) == "skip":
         return _finish("skipped", "dependency PR")
 
+    binding = _primary_forge_binding(config)
     try:
-        content = _get_file_content(pr.repo, finding.path, pr.head_sha)
+        content = (_get_file_content(pr.repo, finding.path, pr.head_sha)
+                   if _binding_is_github(binding)
+                   else _get_file_content(pr.repo, finding.path, pr.head_sha, binding=binding))
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
     except Exception as exc:  # noqa: BLE001 - F11-B001: containment belt
@@ -638,13 +685,13 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         # identical to the original is a nofix, caught BEFORE any writes.
         return _finish("nofix", "model patch identical to original (no-op)")
 
-    token = os.environ.get("CODESITTER_GITHUB_TOKEN", "")
+    token = _forge_token(binding)
     workdir = Path(tempfile.mkdtemp(prefix="fl4write-fix-"))
     askpass_envs: list[dict[str, str]] = []
     try:
         # Fetch the EXACT PR head into a fresh workdir (clone -b HEAD was an
         # invalid ref; cloning the default branch reverted main-side changes).
-        fetch_url = f"https://github.com/{pr.repo}.git"
+        fetch_url = _remote_url(binding, pr.repo)
         if _run(["git", "init", "-q"], cwd=workdir).returncode != 0:
             return _finish("error", "git init failed")
         pull_env = _git_hardened_env(_push_token_env(workdir, token))
@@ -770,7 +817,8 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
             if push2.returncode != 0:
                 return _finish("error", f"push failed: {push2.stderr[-100:]}")
 
-        base = base or _default_branch(pr.repo)
+        base = base or (_default_branch(pr.repo) if _binding_is_github(binding)
+                        else _default_branch(pr.repo, binding=binding))
         from .renderer import _md_escape_block, path_plain  # heading-safe
         # model prose; display-form paths (MECE round-5, terra F5-002)
 
@@ -781,7 +829,7 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
             f"Proposal: {safe_proposal}\n\nTests pass. Review and merge."
         )
         scrub.assert_clean(pr_body)
-        new_pr = _gh_api("POST", f"/repos/{pr.repo}/pulls", {
+        new_pr = _call_api(binding, "POST", f"/repos/{pr.repo}/pulls", {
             "title": f"fix({scrub.inline(finding.rule_id, 60)}): {scrub.inline(finding.message, 60)}",
             "head": branch,
             "base": base,
@@ -905,7 +953,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
     fetch (180s) plus suite (test_timeout) never observed expiry mid-run."""
     from .models import Finding as _Finding
 
-    token = os.environ.get("CODESITTER_GITHUB_TOKEN", "")
+    token = _forge_token(_primary_forge_binding(config))
     workdir = Path(tempfile.mkdtemp(prefix="fl4write-verify-"))
     import time as _clock
 
@@ -927,7 +975,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
         if _expired():
             _v_unverified('cycle deadline already reached — UNVERIFIED')
             return None
-        fetch_url = f"https://github.com/{pr.repo}.git"
+        fetch_url = _remote_url(_primary_forge_binding(config), pr.repo)
         git_env = _git_hardened_env(_sandbox_env())
         if _run(["git", "init", "-q"], cwd=workdir, env=git_env).returncode != 0:
             _v_unverified("git init failed")
@@ -1164,11 +1212,14 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
             pass
 
 
-def open_issue(repo: str, title: str, body: str) -> int:
+def open_issue(repo: str, title: str, body: str,
+               config: RepoConfig | None = None) -> int:
     """Open an issue as the bot (CI-watch escalation surface). The issues LANE
     stays comment-only; this is the one bounded exception, config-gated by
-    ci_watch.escalate_issues."""
-    resp = _gh_api("POST", f"/repos/{repo}/issues", {"title": title, "body": body})
+    ci_watch.escalate_issues. `config` routes a Forgejo primary through its
+    own binding; omitted = GitHub (legacy)."""
+    binding = _primary_forge_binding(config) if config is not None else None
+    resp = _call_api(binding, "POST", f"/repos/{repo}/issues", {"title": title, "body": body})
     num = resp.get("number") if isinstance(resp, dict) else None
     if isinstance(num, bool) or not isinstance(num, int) or num <= 0:
         raise ForgeError(f"github open_issue {repo}: malformed response envelope")
@@ -1184,6 +1235,9 @@ def _commit_ci_green(config: RepoConfig, sha: str, number: int,
     failures propagate to the row-level containment belt (skip)."""
     import time as _time
 
+    binding = _primary_forge_binding(config)
+    if not _binding_is_github(binding):
+        return _forgejo_ci_green(config, binding, sha, number, deadline)
     page = 1
     check_runs: list[dict] = []
     while True:
@@ -1225,6 +1279,46 @@ def _commit_ci_green(config: RepoConfig, sha: str, number: int,
     return _combined_status(config, sha) == "success"
 
 
+def _forgejo_ci_green(config: RepoConfig, binding: ForgeBinding, sha: str,
+                      number: int, deadline: float | None = None) -> bool | None:
+    """Forgejo has no check-runs: green = commit STATUSES, latest per context,
+    non-empty, all `success`. Same fail-closed shape as the GitHub scan —
+    malformed/capped/pending/vacuous evidence is False, deadline expiry None."""
+    import time as _time
+
+    latest: dict[str, dict] = {}
+    page = 1
+    while True:
+        if deadline is not None and _time.monotonic() >= deadline:
+            log.warning("status scan on %s#%s: deadline reached — deferring",
+                        config.repo, number)
+            return None
+        if page > 20:
+            log.warning("status scan on %s#%s: >20 full pages — capped "
+                        "(ci_green forced false)", config.repo, number)
+            return False
+        rows = _forge_api(binding, "GET",
+                          f"/repos/{config.repo}/commits/{sha}/statuses?limit=50&page={page}")
+        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+            log.warning("status scan on %s#%s: malformed envelope — ci_green forced false",
+                        config.repo, number)
+            return False
+        for row in rows:
+            context, ident = row.get("context"), row.get("id")
+            if not isinstance(context, str) or not context \
+                    or isinstance(ident, bool) or not isinstance(ident, int):
+                log.warning("status scan on %s#%s: malformed status row — ci_green forced false",
+                            config.repo, number)
+                return False
+            if context not in latest or ident > latest[context]["id"]:
+                latest[context] = row
+        if len(rows) < 50:
+            break
+        page += 1
+    # Non-vacuous: no statuses at all is NOT green; pending is NOT green.
+    return bool(latest) and all(r.get("status") == "success" for r in latest.values())
+
+
 def _combined_status(config: RepoConfig, sha: str) -> str | None:
     """Combined commit-status state for one SHA, or None when unqueryable
     (probe failure reads as not-green at every call site)."""
@@ -1237,7 +1331,8 @@ def _combined_status(config: RepoConfig, sha: str) -> str | None:
     return (combined or {}).get("state") if isinstance(combined, dict) else None
 
 
-def _pr_changed_files(repo: str, number: int) -> list[dict] | None:
+def _pr_changed_files(repo: str, number: int,
+                      binding: ForgeBinding | None = None) -> list[dict] | None:
     """The PR's changed-file list — the ONLY input to protected-path classification.
 
     Returns None when the list cannot be read COMPLETELY (transport error,
@@ -1247,14 +1342,15 @@ def _pr_changed_files(repo: str, number: int) -> list[dict] | None:
     """
     files: list[dict] = []
     page = 1
+    param, size = _list_page_params(binding)
     while True:
         if page > 20:  # same liveness bound as the check-run scan
             log.warning("changed-file scan on %s#%s: >20 full pages — capped "
                         "(merge forced closed)", repo, number)
             return None
         try:
-            batch = _gh_api("GET",
-                            f"/repos/{repo}/pulls/{number}/files?per_page=100&page={page}")
+            batch = _call_api(binding, "GET",
+                              f"/repos/{repo}/pulls/{number}/files?{param}={size}&page={page}")
         except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
             raise
         except Exception as exc:  # noqa: BLE001 — unreadable evidence = fail closed
@@ -1265,9 +1361,29 @@ def _pr_changed_files(repo: str, number: int) -> list[dict] | None:
                         repo, number, type(batch).__name__)
             return None
         files += batch
-        if len(batch) < 100:
+        if len(batch) < size:
             return files
         page += 1
+
+
+def _forgejo_merge(binding: ForgeBinding, repo: str, number: int,
+                   head_sha: str) -> dict[str, Any]:
+    """Squash-merge on Forgejo with the head-sha precondition, then PROVE it.
+
+    Forgejo answers a successful merge with an EMPTY 200, so the response
+    proves nothing: read the PR back and require merged:true, the same head
+    sha, and a real merge-commit sha. Anything else returns {} (not proven)."""
+    _forge_api(binding, "POST", f"/repos/{repo}/pulls/{number}/merge",
+               {"Do": "squash", "head_commit_id": head_sha})
+    observed = _forge_api(binding, "GET", f"/repos/{repo}/pulls/{number}")
+    if (not isinstance(observed, dict) or observed.get("merged") is not True
+            or not isinstance(observed.get("head"), dict)
+            or observed["head"].get("sha") != head_sha):
+        return {}
+    merge_sha = observed.get("merge_commit_sha")
+    if not isinstance(merge_sha, str) or not merge_sha:
+        return {}
+    return {"merged": True, "sha": merge_sha}
 
 
 def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
@@ -1286,6 +1402,9 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
 
     merged: list[dict] = []
     owner = config.repo.split("/")[0]
+    binding = _primary_forge_binding(config)
+    is_github = _binding_is_github(binding)
+    page_param, page_size = _list_page_params(binding)
     prs: list = []
     try:
         page = 1
@@ -1301,8 +1420,8 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
                 log.warning("own-PR scan on %s: >20 full pages — capped "
                             "(rows past the cap invisible to this scan)", config.repo)
                 break
-            batch = _gh_api("GET",
-                            f"/repos/{config.repo}/pulls?state=open&per_page=100&page={page}")
+            batch = _call_api(binding, "GET",
+                              f"/repos/{config.repo}/pulls?state=open&{page_param}={page_size}&page={page}")
             if not isinstance(batch, list):
                 # Round-3 hunt: a shape-drifted envelope used to end the
                 # scan silently (zero merges, no signal). Name it loudly;
@@ -1312,7 +1431,7 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
                             config.repo, page, type(batch).__name__)
                 break
             prs += batch
-            if len(batch) < 100:
+            if len(batch) < page_size:
                 break
             page += 1
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
@@ -1388,13 +1507,17 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
                            ci_green=ci_green, config=config)
             merge_decision = mergepolicy.decide(
                 repo=config.repo, pr=number, head=head_sha,
-                changed_files=_pr_changed_files(config.repo, number))
+                changed_files=(_pr_changed_files(config.repo, number) if is_github
+                               else _pr_changed_files(config.repo, number, binding=binding)))
             merge_own_pr(author=author, bot_identity=bot_identity, ci_green=ci_green,
                          config=config, merge_decision=merge_decision)
-            _resp = _gh_api("PUT", f"/repos/{config.repo}/pulls/{number}/merge", {
-                "merge_method": "squash",
-                "sha": pr_data["head"]["sha"],  # F8-004: precondition
-            })
+            if is_github:
+                _resp = _gh_api("PUT", f"/repos/{config.repo}/pulls/{number}/merge", {
+                    "merge_method": "squash",
+                    "sha": pr_data["head"]["sha"],  # F8-004: precondition
+                })
+            else:
+                _resp = _forgejo_merge(binding, config.repo, number, head_sha)
             # F13-B007: a merge is real only when the API PROVES it — the
             # response used to be discarded and every non-exception outcome
             # reported as merged

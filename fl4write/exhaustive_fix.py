@@ -26,39 +26,33 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .config import ForgeBinding, RepoConfig
-from . import forge_urls, mergepolicy, writeguard
+from . import forge_urls, git_client, http_client, mergepolicy, writeguard
 from .fixlane import FixLaneBlocked, merge_own_pr
 from .telemetry import TelemetryCustodyError
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(
-            req.full_url, code, f"redirect refused ({code})", headers, fp,
-        )
-
-
+_NoRedirect = http_client.NoRedirectHandler  # back-compat alias
 _STDLIB_URLOPEN = urllib.request.urlopen
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+_NO_REDIRECT_OPENER = http_client._NO_REDIRECT_OPENER
 _MAX_FORGE_BODY = 16 * 1024 * 1024
 
 
 def _urlopen(req, *, timeout: int):
-    if urllib.request.urlopen is not _STDLIB_URLOPEN:
-        return urllib.request.urlopen(req, timeout=timeout)
-    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+    return http_client.urlopen(req, timeout=timeout, module_urlopen=_STDLIB_URLOPEN)
 
 
 def _bounded_read(response, limit: int = _MAX_FORGE_BODY) -> bytes:
     try:
-        data = response.read(limit + 1)
-    except TypeError:
-        data = response.read()
-    if isinstance(data, str):
-        data = data.encode("utf-8")
-    if len(data) > limit:
-        raise FixError("forge response exceeded size limit")
-    return data
+        return http_client.bounded_read(response, limit)
+    except http_client.ResponseTooLarge:
+        raise FixError("forge response exceeded size limit") from None
+
+
+def _same_name(a: Any, b: Any) -> bool:
+    """Forge logins and owner/name are case-insensitive: fold both sides
+    (matches exhaustive_publication / forges.is_own_identity). Non-strings
+    never match — an unresolved identity fails closed."""
+    return isinstance(a, str) and isinstance(b, str) and a.casefold() == b.casefold()
 
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -90,63 +84,19 @@ def _result(status: str, reason: str, reviewed_head: str, **extra: Any) -> dict:
     return out
 
 
-def _push_remote_target(args: list[str], cwd: Path | None, clean: dict[str, str]) -> tuple[str, str] | None:
-    """Return (remote_url, owner/repo) when `args` invokes git push, else None."""
-    i = 0
-    while i < len(args):
-        tok = args[i]
-        if tok == "-c":
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        break
-    if i >= len(args) or args[i] != "push":
-        return None
-    rest = [a for a in args[i + 1:] if not a.startswith("-")]
-    remote = rest[0] if rest else "origin"
-    if "://" in remote or remote.startswith("git@"):
-        remote_url = remote
-    else:
-        probe = subprocess.run(
-            ["git", "-c", "core.hooksPath=/dev/null", "remote", "get-url", remote],
-            cwd=cwd, env=clean, capture_output=True, text=True, timeout=15,
-        )
-        remote_url = probe.stdout.strip() if probe.returncode == 0 else remote
-    parsed = urllib.parse.urlsplit(remote_url)
-    path = parsed.path.strip("/")
-    if path.endswith(".git"):
-        path = path[:-4]
-    parts = [p for p in path.split("/") if p]
-    repo = f"{parts[-2]}/{parts[-1]}" if len(parts) >= 2 else ""
-    return remote_url, repo
-
-
 def _git(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None,
          timeout: int = 120) -> str:
-    clean = {
-        "PATH": os.environ.get("PATH", ""),
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
-        "HOME": tempfile.gettempdir(),
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_SYSTEM": os.devnull,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_TERMINAL_PROMPT": "0",
-    }
-    if env:
-        clean.update(env)
-    push_target = _push_remote_target(args, cwd, clean)
-    if push_target is not None:
-        writeguard.check_git_push(push_target[0], push_target[1], caller="exhaustive_fix._git")
-    p = subprocess.run([
+    clean = git_client.hardened_git_env(env)
+    # E1: pushes cross the outbound write guard BEFORE any subprocess exists
+    git_client.guard_git_push(["git", *args], cwd, clean, caller="exhaustive_fix._git")
+    p = git_client.run_subprocess([
         "git",
         "-c", "core.hooksPath=/dev/null",
         "-c", "credential.helper=",
         "-c", "http.extraHeader=",
         "-c", "http.followRedirects=false",
         *args,
-    ], cwd=cwd, env=clean, capture_output=True, text="-z" not in args, timeout=timeout)
+    ], cwd=cwd, env=clean, timeout=timeout, new_session=True, text="-z" not in args)
     if p.returncode:
         raise FixError(f"git {args[0]} failed: {os.fsdecode(p.stderr or p.stdout)[:240]}")
     output = os.fsdecode(p.stdout)
@@ -769,16 +719,16 @@ def _recover_merge(forge, config, reviewed_head, commit_sha, author, default, ev
     if saved.get("phase") not in {"merging", "merged"}:
         return None
     if (saved.get("reviewed_head") != reviewed_head or saved.get("commit_sha") != commit_sha
-            or saved.get("author") != author
+            or not _same_name(saved.get("author"), author)
             or saved.get("base_branch", saved.get("default_branch")) != default
             or type(saved.get("pr_number")) is not int or saved["pr_number"] <= 0):
         raise FixError("merge recovery receipt does not match the proved transaction")
     pr = forge.call("GET", f"/repos/{config.repo}/pulls/{saved['pr_number']}")
-    if (not isinstance(pr, dict) or ((pr.get("user") or {}).get("login") != author)
+    if (not isinstance(pr, dict) or not _same_name((pr.get("user") or {}).get("login"), author)
             or ((pr.get("head") or {}).get("sha") != commit_sha)
             or ((pr.get("base") or {}).get("ref") != default)
-            or (((pr.get("base") or {}).get("repo") or {}).get("full_name") != config.repo)
-            or (((pr.get("head") or {}).get("repo") or {}).get("full_name") != config.repo)):
+            or not _same_name(((pr.get("base") or {}).get("repo") or {}).get("full_name"), config.repo)
+            or not _same_name(((pr.get("head") or {}).get("repo") or {}).get("full_name"), config.repo)):
         raise FixError("merge recovery PR identity changed")
     if pr.get("merged") is not True:
         if pr.get("state") == "open":
@@ -836,9 +786,9 @@ def _recover_prior_merge(config, binding, reviewed_head, evidence_dir, base_bran
         default = info.get("default_branch") if isinstance(info, dict) else None
         fork = info.get("fork") if isinstance(info, dict) else None
         author = forge.user()
-        if (full_name != config.repo or fork is not False
+        if (not _same_name(full_name, config.repo) or fork is not False
                 or not isinstance(default, str) or not default
-                or author != config.bot_login):
+                or not _same_name(author, config.bot_login)):
             return None  # identity rail unresolved: the ordinary path reports it
         return _recover_merge(forge, config, reviewed_head, attempt["commit_sha"],
                               author, base_branch or default, evidence_dir)
@@ -924,12 +874,12 @@ def attempt_fix_with_regression_pin(
             full_name = info.get("full_name")
             default = info.get("default_branch")
             fork = info.get("fork")
-            if full_name != config.repo or fork is not False or not isinstance(default, str) or not default:
+            if not _same_name(full_name, config.repo) or fork is not False or not isinstance(default, str) or not default:
                 return _result("blocked", "canonical repository identity or non-fork rail failed", reviewed_head,
                                fork=fork)
             default = base_branch or default
             author = forge.user()
-            if author != config.bot_login:
+            if not _same_name(author, config.bot_login):
                 return _result("blocked", "authenticated identity is not the configured bot", reviewed_head,
                                author=author, fork=False)
             recovered = _recover_merge(forge, config, reviewed_head, commit_sha, author, default, evidence_dir)
@@ -965,10 +915,10 @@ def attempt_fix_with_regression_pin(
                          if isinstance(pr, dict) and isinstance(pr.get("head"), dict)
                          and isinstance((pr.get("head") or {}).get("repo"), dict) else None)
             if isinstance(number, bool) or not isinstance(number, int) or number <= 0 \
-                    or pr_author != author or pr_head != commit_sha or pr_base != base_sha \
-                    or head_repo != config.repo \
+                    or not _same_name(pr_author, author) or pr_head != commit_sha or pr_base != base_sha \
+                    or not _same_name(head_repo, config.repo) \
                     or ((pr.get("base") or {}).get("ref") != default) \
-                    or (((pr.get("base") or {}).get("repo") or {}).get("full_name") != config.repo):
+                    or not _same_name(((pr.get("base") or {}).get("repo") or {}).get("full_name"), config.repo):
                 return _result("blocked", "PR ownership, head, or base rail failed", reviewed_head,
                                pr_number=number, pr_url=pr_url, author=pr_author, fork=False,
                                base_sha=base_sha, changed_paths=sorted(changed),
@@ -1003,12 +953,12 @@ def attempt_fix_with_regression_pin(
                 _receipt(evidence_dir, result)
                 return result
             current = forge.find_pr(config.repo, branch)
-            if not current or ((current.get("user") or {}).get("login") != author) \
+            if not current or not _same_name((current.get("user") or {}).get("login"), author) \
                     or ((current.get("head") or {}).get("sha") != commit_sha) \
                     or ((current.get("base") or {}).get("sha") != base_sha) \
                     or ((current.get("base") or {}).get("ref") != default) \
-                    or (((current.get("base") or {}).get("repo") or {}).get("full_name") != config.repo) \
-                    or (((current.get("head") or {}).get("repo") or {}).get("full_name") != config.repo):
+                    or not _same_name(((current.get("base") or {}).get("repo") or {}).get("full_name"), config.repo) \
+                    or not _same_name(((current.get("head") or {}).get("repo") or {}).get("full_name"), config.repo):
                 return _result("blocked", "PR changed before merge", reviewed_head, **proof)
             # SEC-E2-1 (E2): the exhaustive lane is a live merge client too.
             # Classify the PR's changed-file list with the SAME classifier the

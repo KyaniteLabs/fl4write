@@ -24,6 +24,7 @@ from typing import Any
 
 from .config import ForgeBinding
 from .forge_urls import is_github_base as _is_github_base  # Cycle-2 leaf re-export
+from . import http_client
 from . import renderer
 from . import writeguard
 from .models import PullRequest
@@ -81,19 +82,13 @@ _RETRYABLE_HTTP = (403, 429, 500, 502, 503, 504)
 _ORIG_URLOPEN = urllib.request.urlopen
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+_NoRedirect = http_client.NoRedirectHandler  # back-compat alias
+_NO_REDIRECT_OPENER = http_client._NO_REDIRECT_OPENER
 
 
 def _urlopen(req: urllib.request.Request, timeout: float = 30):
     """Block HTTP redirects on real network calls while staying monkeypatch-compatible."""
-    if urllib.request.urlopen is _ORIG_URLOPEN:
-        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
+    return http_client.urlopen(req, timeout=timeout, module_urlopen=_ORIG_URLOPEN)
 
 
 def _throttle_wait(exc: urllib.error.HTTPError) -> float:
@@ -123,12 +118,9 @@ MAX_BODY = 8 * 1024 * 1024
 
 def _bounded_read(resp: Any, forge: str, method: str, path: str) -> bytes:
     try:
-        body = resp.read(MAX_BODY + 1)
-    except TypeError:
-        body = resp.read()
-    if len(body) > MAX_BODY:
-        raise ForgeError(f"{forge} {method} {path}: response exceeds {MAX_BODY} bytes")
-    return body
+        return http_client.bounded_read(resp, MAX_BODY)
+    except http_client.ResponseTooLarge:
+        raise ForgeError(f"{forge} {method} {path}: response exceeds {MAX_BODY} bytes") from None
 
 
 class ForgeAdapter:

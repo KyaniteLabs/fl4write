@@ -28,7 +28,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import writeguard
+from . import http_client, writeguard
 
 APP_ID = 3592379
 DEFAULT_INSTALLATION_ID = 129423294  # KyaniteLabs org — used when no repo given
@@ -41,25 +41,20 @@ _MAX_API_BODY = 1024 * 1024
 _ORIG_URLOPEN = urllib.request.urlopen
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+_NoRedirect = http_client.NoRedirectHandler  # back-compat alias
+_NO_REDIRECT_OPENER = http_client._NO_REDIRECT_OPENER
 
 
 def _urlopen(req: urllib.request.Request, timeout: float = 15):
     """Block HTTP redirects on real network calls while staying monkeypatch-compatible."""
-    if urllib.request.urlopen is _ORIG_URLOPEN:
-        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
+    return http_client.urlopen(req, timeout=timeout, module_urlopen=_ORIG_URLOPEN)
 
 
 def _bounded_json_body(resp: Any, what: str) -> Any:
-    raw = resp.read(_MAX_API_BODY + 1)
-    if len(raw) > _MAX_API_BODY:
-        raise RuntimeError(f"github app {what}: response exceeds {_MAX_API_BODY} bytes")
+    try:
+        raw = http_client.bounded_read(resp, _MAX_API_BODY)
+    except http_client.ResponseTooLarge:
+        raise RuntimeError(f"github app {what}: response exceeds {_MAX_API_BODY} bytes") from None
     return json.loads(raw.decode())
 
 
