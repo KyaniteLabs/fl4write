@@ -3536,7 +3536,13 @@ class TestMECERound9Pins:
         # force the paid-model tests to run without creds, turning the
         # nested run red for reasons unrelated to doc truth.
         env.pop("FL4WRITE_EVAL", None)
-        out = _sp.run([_sys.executable, "-m", "pytest", "tests/", "-q"],
+        cmd = [_sys.executable, "-m", "pytest", "tests/", "-q"]
+        try:
+            import xdist as _xdist  # noqa: F401
+            cmd = [_sys.executable, "-m", "pytest", "tests/", "-n", "auto", "--dist", "worksteal", "-q"]
+        except ImportError:
+            pass
+        out = _sp.run(cmd,
                       capture_output=True, text=True, cwd=str(REPO_ROOT),
                       env=env, timeout=900)
         # F14-E001: a RED nested run must never satisfy the claim — the

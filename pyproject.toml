@@ -16,7 +16,7 @@ dependencies = ["pydantic>=2.5", "pyyaml>=6", "pyjwt[crypto]>=2.8"]  # RSA signi
 # tree is verified green under this version; CI installs the same bits.
 # mypy is advisory in CI (continue-on-error) until full typing lands; pinned
 # exact like ruff so the advisory signal does not drift with the release.
-dev = ["pytest>=8", "ruff==0.16.5", "mypy==1.18.2", "types-PyYAML"]
+dev = ["pytest>=8", "pytest-xdist==3.8.0", "ruff==0.16.5", "mypy==1.18.2", "types-PyYAML"]
 
 [tool.ruff]
 line-length = 120

@@ -116,6 +116,13 @@ class TestDeterministicLayer:
                 run_env = {k: v for k, v in os.environ.items()
                            if k not in ("PYTHONPATH", "VIRTUAL_ENV")}
                 run_env["PYTHONDONTWRITEBYTECODE"] = "1"
+                # Honor the PATH the executor's sandbox built (it prepends the
+                # running interpreter's bin dir). The raw host PATH made this
+                # test pass or fail on whether the venv was ACTIVATED: under
+                # `.venv/bin/python -m pytest` bare python3 hit a system
+                # interpreter without pytest -> infra UNVERIFIED -> no finding.
+                if env and env.get("PATH"):
+                    run_env["PATH"] = env["PATH"]
                 return real_run(cmd, cwd=str(tmp_path), timeout=timeout,
                                 env=run_env, capture_output=True, text=True)
             if cmd[0] == "git":
