@@ -383,6 +383,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--provider"]:
     try:
         result = {"ok": True, "data": json.loads(_provider(json.load(sys.stdin)))}
     except urllib.error.HTTPError as exc:
+        exc.close()  # release the failed provider response's connection
         retry_raw = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
         retry = (int(retry_raw)
                  if retry_raw.isascii() and retry_raw.isdecimal() and len(retry_raw) <= 5

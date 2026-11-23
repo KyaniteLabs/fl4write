@@ -146,6 +146,7 @@ def resolve_installation_id(repo: str) -> int:
     try:
         data = _api(f"https://api.github.com/repos/{repo}/installation")
     except urllib.error.HTTPError as exc:
+        exc.close()  # release the failed response's connection (chained cause keeps exc alive)
         if exc.code == 404:
             raise RuntimeError(
                 f"GitHub App is not installed on any account covering {repo} "

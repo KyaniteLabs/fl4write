@@ -165,6 +165,7 @@ class ForgeAdapter:
                     # not leak JSONDecodeError past the boundaries
                     raise ForgeError(f"{self.name} {method} {path}: non-JSON response") from exc
         except urllib.error.HTTPError as exc:
+            exc.close()  # release the failed response's connection (chained cause keeps exc alive)
             if method == "GET" and _retry and exc.code in _RETRYABLE_HTTP:
                 time.sleep(_throttle_wait(exc))
                 return self._call(method, path, payload, _retry=False)
@@ -197,6 +198,7 @@ class ForgeAdapter:
             with _urlopen(req, timeout=30) as resp:
                 return _bounded_read(resp, self.name, method, path).decode()
         except urllib.error.HTTPError as exc:
+            exc.close()  # release the failed response's connection (chained cause keeps exc alive)
             if method == "GET" and _retry and exc.code in _RETRYABLE_HTTP:
                 time.sleep(_throttle_wait(exc))
                 return self._call_text(method, path, _retry=False)

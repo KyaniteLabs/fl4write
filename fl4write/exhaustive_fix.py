@@ -174,6 +174,7 @@ class _Forge:
         except FixError:
             raise
         except urllib.error.HTTPError as exc:
+            exc.close()  # release the failed response's connection (chained cause keeps exc alive)
             raise FixError(f"forge {method} {path}: HTTP {exc.code}") from exc
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             raise FixError(f"forge {method} {path}: unavailable") from exc

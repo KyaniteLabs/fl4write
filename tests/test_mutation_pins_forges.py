@@ -791,3 +791,27 @@ def test_forgejo_walk_finished_subtree_is_not_a_cycle_later(monkeypatch):
              "A": {"tree": [_t("s", "S")]}, "S": {"tree": [_b("f")]}}
     (files, truncated), _ = _walk(monkeypatch, trees)
     assert sorted(files) == [("a/s/f", 1), ("b/f", 1)] and truncated is False
+
+
+class _TrackedBody(io.BytesIO):
+    """Stands in for the live response a real HTTPError wraps."""
+
+    closed_by_handler = False
+
+    def close(self):
+        type(self).closed_by_handler = True
+        super().close()
+
+
+@pytest.mark.parametrize("call", ["_call", "_call_text"])
+def test_failed_responses_are_closed_on_retry_and_raise(monkeypatch, call):
+    # A real urllib HTTPError wraps the open response; the handlers retry and
+    # raise `from exc`, so an unclosed error kept its connection alive for the
+    # life of the chained ForgeError (2026-11-23 ResourceWarning sweep).
+    monkeypatch.setenv("GHT", "tok")
+    bodies = [_TrackedBody(b"busy"), _TrackedBody(b"still busy")]
+    errors = [urllib.error.HTTPError("u", 503, "m", {}, b) for b in bodies]
+    Net(monkeypatch, errors)
+    with pytest.raises(ForgeError, match="HTTP 503"):
+        getattr(_gh(), call)("GET", "/x")
+    assert all(b.closed for b in bodies), "a failed HTTP response was left open"

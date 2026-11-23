@@ -1,6 +1,6 @@
 {
-  "_comment": "Ceiling for Layer 6 structure debt; enforced by tools/structure-ratchet.py. Only ever lower these.",
-  "python_complex_functions": 31,
-  "large_files": 13,
-  "duplicated_lines_pct": 3.65
+  "_comment": "Ceiling for Layer 6 structure debt; enforced by tools/structure-ratchet.py. Only ever lower these. Zero complex functions (cc > 25) and zero large files (> 800 significant lines) since the 2026-11-23 structure pass.",
+  "python_complex_functions": 0,
+  "large_files": 0,
+  "duplicated_lines_pct": 3.01
 }
