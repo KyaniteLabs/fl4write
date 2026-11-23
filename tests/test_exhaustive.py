@@ -535,7 +535,7 @@ def test_fix_requires_explicit_config_capability(tmp_path: Path):
     repo = _repo(tmp_path)
     state_dir = tmp_path / "state"
     values = [{"findings": []}, {"findings": []}, {"findings": [
-        {"path": "value.py", "line": 1, "evidence": "VALUE = 1", "severity": "Major", "message": "bad"}
+        {"path": "value.py", "line": 1, "evidence": "VALUE = 1", "severity": "Critical", "message": "bad"}
     ]}]
     args = _args(repo, state_dir, _responses(tmp_path, values))
     args.enable_fixes = True
@@ -570,7 +570,7 @@ def test_red_post_merge_suite_is_contained_and_retains_merge_receipt(tmp_path, m
     merged = _git(repo, "rev-parse", "HEAD")
     _git(repo, "checkout", "--detach", base)
     values = [{"findings": []}, {"findings": []}, {"findings": [
-        {"path": "value.py", "line": 1, "evidence": "VALUE = 1", "severity": "Major", "message": "bad"}
+        {"path": "value.py", "line": 1, "evidence": "VALUE = 1", "severity": "Critical", "message": "bad"}
     ]}]
     state_dir = tmp_path / "state"
     args = _args(repo, state_dir, _responses(tmp_path, values))
@@ -702,3 +702,103 @@ def test_baseline_regressions_are_head_scoped(tmp_path: Path):
     assert ex._disappeared_regressions(measured, "h2" * 20, ["beta"]) == []
     # no baseline yet (fresh state): nothing to compare
     assert ex._disappeared_regressions({"green_baseline": [], "green_baseline_head": None}, "h2" * 20, []) == []
+
+
+def _policy_config(tmp_path: Path, **policy) -> Path:
+    """Per-repo loop policy outside the reviewed tree (central config shape)."""
+    path = tmp_path / "policy.yaml"
+    body = """repo: fixture/repo
+forges:
+  local:
+    role: primary
+    api_base: http://127.0.0.1:9/api
+    token_env: UNUSED_FORGE_TOKEN
+model:
+  endpoint: http://127.0.0.1:9/v1
+  model: fake
+  max_tokens: 10
+review: {}
+exhaustive:
+"""
+    for key, value in policy.items():
+        body += f"  {key}: {json.dumps(value)}\n"
+    path.write_text(body)
+    return path
+
+
+def _finding(severity: str) -> dict:
+    return {"findings": [{"path": "value.py", "line": 1, "evidence": "VALUE = 1",
+                          "severity": severity, "message": "bad value"}]}
+
+
+def test_exhaustive_config_defaults_are_the_product_ruling():
+    from fl4write.config import ExhaustiveConfig
+
+    policy = ExhaustiveConfig()
+    assert policy.round_cap == 12
+    assert policy.max_model_calls == 64
+    assert policy.max_output_tokens == 100_000
+    assert policy.severity_floor == "Critical"
+    assert policy.audit_issue is None
+
+
+def test_severity_floor_keeps_unclassified_findings_repairable():
+    """The floor may only defer findings it can classify: an omitted or
+    renamed severity must stay repairable instead of being silently dropped."""
+    from fl4write.exhaustive_core import _severity_split
+
+    vocab = ["Critical", "Major", "Minor", "Nit"]
+    rows = [{"severity": "Critical"}, {"severity": "major"}, {"severity": "Minor"},
+            {"severity": "Nit"}, {}, {"severity": "odd"}]
+    repairable, below = _severity_split(rows, vocab, "Critical")
+    assert repairable == [rows[0], rows[4], rows[5]]
+    assert below == [rows[1], rows[2], rows[3]]
+    repairable, below = _severity_split(rows, vocab, "Major")
+    assert below == [rows[2], rows[3]]
+    assert len(repairable) == 4
+
+
+def test_round_bounds_resolve_from_per_repo_exhaustive_config(tmp_path: Path):
+    """Product decision 3: the central per-repo config carries the durable
+    bounds; an unset CLI flag must not silently replace them with a default."""
+    repo = _repo(tmp_path)
+    policy = _policy_config(tmp_path, round_cap=5, max_model_calls=7, max_output_tokens=70)
+    args = _args(repo, tmp_path / "state", _responses(tmp_path))
+    args.config = policy
+    args.round_cap = None
+    args.max_model_calls = None
+    args.max_output_tokens = None
+    assert exhaustive.run(args) == 2  # one green round recorded, invocation limit reached
+    assert _state(tmp_path / "state")["consecutive_green"] == 1
+    assert (args.round_cap, args.max_model_calls, args.max_output_tokens) == (5, 7, 70)
+
+
+def test_major_finding_below_critical_floor_escalates_without_repair(tmp_path: Path):
+    """Product decision 3: the fix floor defaults to Critical. A Major finding
+    is recorded and escalated to a human, never auto-repaired, and the round
+    cannot be green."""
+    repo = _repo(tmp_path)
+    state_dir = tmp_path / "state"
+    values = [{"findings": []}, {"findings": []}, _finding("Major")]
+    args = _args(repo, state_dir, _responses(tmp_path, values))
+    args.enable_fixes = True
+    assert exhaustive.run(args) == 2
+    row = _state(state_dir)["ledger"][-1]
+    assert row["green"] is False
+    assert row["finding_count"] == 1 and row["below_floor_finding_count"] == 1
+    assert row["repairable_finding_count"] == 0
+    assert "below the Critical fix floor" in row["reason"]
+
+
+def test_at_floor_finding_reaches_the_repair_capability_gate(tmp_path: Path):
+    """A Critical finding is repairable: with fixes requested it proceeds to
+    the authenticated fix lane instead of being deferred by the floor."""
+    repo = _repo(tmp_path)
+    state_dir = tmp_path / "state"
+    values = [{"findings": []}, {"findings": []}, _finding("Critical")]
+    args = _args(repo, state_dir, _responses(tmp_path, values))
+    args.enable_fixes = True
+    assert exhaustive.run(args) == 2
+    escalation = json.loads(next(state_dir.glob("*/escalation.json")).read_text())
+    assert "exhaustive fixes require" in escalation["reason"]
+    assert "fix floor" not in escalation["reason"]

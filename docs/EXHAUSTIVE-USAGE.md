@@ -1,11 +1,15 @@
-# Exhaustive loop review candidate
+# Exhaustive loop — operator usage
 
-**Unmerged; final review and three clean product rounds remain open.** One real
-automatic repair→PR→CI→merge→refresh lifecycle passed on the integration branch;
-see [round26 evidence](pm-recovery/ROUND26-REPAIR-CHECKPOINT.md). The candidate
-is excluded from main and the fleet runner. Historical draft findings and their
-repairs are retained under `docs/pm-recovery`; those old reports do not describe
-the current runtime's capabilities.
+**Status: merged on `main`; real whole-project dogfood remains open.** One real
+automatic repair→PR→CI→merge→refresh lifecycle passed on the integration branch
+(see [round26 evidence](pm-recovery/ROUND26-REPAIR-CHECKPOINT.md)). The loop is
+invoked only by an explicit operator command; no scheduler imports it, so it is
+off unless requested. Product decisions for the trigger, caps, fix floor,
+certification surface and tier scheduling are recorded in
+[EXHAUSTIVE-DECISIONS.md](EXHAUSTIVE-DECISIONS.md).
+Historical draft findings and their repairs are retained under
+`docs/pm-recovery`; those old reports do not describe the current runtime's
+capabilities.
 
 The loop reviews archived tracked text in a fresh subprocess, validates grounded
 findings, tests an immutable Docker snapshot, and seals evidence. Three consecutive
@@ -13,6 +17,37 @@ zero-finding rounds with a completely green configured suite are required.
 Skipped, missing or failing tests cannot count toward certification. An existing
 bot-owned ledger issue is required for public certification; issue creation is
 not implemented. Publication validates ownership and records a replayable transaction.
+
+## Trigger and per-repo policy (Product ruling, 2026-11-10)
+
+`python3 -m fl4write.exhaustive …` is the request. Nothing auto-triggers the loop:
+no engine, tier-scheduler or forge-watcher code path imports it.
+
+The per-repo `.fl4write.yaml` may carry the durable policy:
+
+```yaml
+exhaustive:
+  round_cap: 12              # hard cap; a reached cap escalates, never certifies
+  max_model_calls: 64        # per-round bound (fake/offline fixtures are exempt)
+  max_output_tokens: 100000  # per-round reserved output tokens
+  severity_floor: Critical   # Critical (default) or Major
+  audit_issue: null          # owned per-repo ledger/certification issue number
+```
+
+Explicit CLI flags override a config value for one invocation. Unset flags take
+the config value, not an argparse default. Findings below the fix floor are
+recorded and escalated for human disposition; they are never auto-repaired and
+never silently dropped, and the round cannot be green. The per-repo kernel lock
+(`CycleLock`) makes a second concurrent loop exit as locked instead of queuing,
+so one repository runs at most one loop.
+
+## Whole-tree coverage
+
+Recon chunking is per file. Full-tree runs on large repositories exceed the
+64-call default round bound; the loop defers when a round budget is exhausted
+and refuses to certify partial coverage. A whole-tree run therefore selects an
+explicit larger `--max-model-calls`; the 12-round cap and the default bounds
+stay unchanged.
 
 Example invocation after installing the [test runtime](../tools/exhaustive-runtime/README.md):
 
