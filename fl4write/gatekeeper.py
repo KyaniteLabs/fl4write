@@ -29,6 +29,8 @@ import logging
 from .analyzer import _call_model
 from .config import RepoConfig
 from .models import Finding
+from .telemetry import TelemetryCustodyError
+from .writeguard import OutOfBoundsWrite
 
 log = logging.getLogger("fl4write.gatekeeper")
 
@@ -66,7 +68,7 @@ def _keep_sets(parsed: object) -> tuple[set[tuple[str, int]], dict[tuple[str, in
         # F12-A2: booleans are not line numbers — int(True)==1 used to let a
         # malformed keep row filter/drop the WRONG (line-1) finding
         _ln = k.get("line")
-        if isinstance(_ln, bool) or not isinstance(_ln, int):
+        if isinstance(_ln, bool) or not isinstance(_ln, int) or _ln <= 0:
             continue
         try:
             pl = (str(k.get("path", "")).strip(), _ln)
@@ -100,7 +102,7 @@ def _demotions(parsed: dict, severity_vocab: list[str]) -> dict[tuple[str, int, 
         if not isinstance(d, dict):
             continue
         _ln = d.get("line")
-        if isinstance(_ln, bool) or not isinstance(_ln, int):
+        if isinstance(_ln, bool) or not isinstance(_ln, int) or _ln <= 0:
             continue  # F12-A2: bool anchors never demote line 1
         try:
             key = (str(d.get("path", "")).strip(), _ln, str(d.get("rule_id", "")))
@@ -202,11 +204,14 @@ def filter_findings(findings: list[Finding], config: RepoConfig) -> tuple[list[F
         # L2: demotions apply ONLY to kept findings and only DOWNWARD
         demote = _demotions(parsed, config.severity_vocab)
         demoted_ids = []
+        pending_demotions: list[tuple[Finding, str]] = []
         # MECE round-1 (terra F1-021): the applied set is keyed by
         # (path, line, rule_id) — two findings on one line under different
         # rules must each get their own requested demotion
         applied: set = set()
         for f in kept:
+            if f.severity not in config.severity_vocab:
+                continue
             prompt_path = prompt_paths[f.path]
             key3 = (prompt_path, f.line, f.rule_id)
             target = demote.get(key3)
@@ -226,11 +231,15 @@ def filter_findings(findings: list[Finding], config: RepoConfig) -> tuple[list[F
                 demoted_ids.append(f"{_scrub.inline(f.path, 200)}:{f.line} "
                                   f"({_scrub.inline(f.rule_id, 60)}) "
                                   f"{f.severity}->{target}")
-                f.severity = target
+                pending_demotions.append((f, target))
                 applied.add(key3)
         from . import telemetry as _tel
         _tel.emit("gatekeeper", repo=config.repo, kept=len(kept),
                   dropped=len(findings) - len(kept), demoted=demoted_ids)
+        # Commit demotions atomically after every fallible step so fail-open
+        # never returns half-mutated findings.
+        for f, target in pending_demotions:
+            f.severity = target
         kept_ids = {id(f) for f in kept}
         for f in findings:
             if id(f) not in kept_ids:
@@ -240,6 +249,8 @@ def filter_findings(findings: list[Finding], config: RepoConfig) -> tuple[list[F
         if dropped:
             log.info("gatekeeper dropped %d/%d findings (nit filter)", dropped, len(findings))
         return kept, dropped, False
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # fail-open is the contract, for ALL failure classes
 
         log.warning("gatekeeper unavailable (fail-open, posting all): %s", exc)

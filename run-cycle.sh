@@ -116,7 +116,7 @@ _env_file_export() {  # $1 = VAR name; prints the unquoted value or nothing
               -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
               -e 's/^\"\([^\"]*\)\".*$/\1/' -e "s/^'\([^']*\)'.*$/\1/"
 }
-for _cred in CODESITTER_DEEPSEEK_KEY CODESITTER_FORGEJO_TOKEN; do
+for _cred in CODESITTER_DEEPSEEK_KEY CODESITTER_FORGEJO_TOKEN FL4WRITE_FORGEJO_API_BASE; do
     if [ -z "${!_cred:-}" ] && [ "$_ENV_FILE_USABLE" = yes ]; then
         _val=$(_env_file_export "$_cred")
         if [ -n "$_val" ]; then
@@ -229,7 +229,7 @@ mapfile -d '' -t DUE_FILES < <( printf '%s' "$PLAN" | python3 -c "import json,sy
 
 # stale result files cleared BEFORE dispatch (the Critic's amendment)
 for f in "${DUE_FILES[@]}"; do
-    rm -f "logs/$(echo "$f" | tr '/' '_').result"
+    rm -f "logs/$(printf '%s' "$f" | tr '/' '_').result"
 done
 
 # pool: nproc once; the env override is CAPPED, never bypassed (Sol#11)
@@ -243,26 +243,27 @@ POOL=$(( POOL_REQ < NPROC ? (POOL_REQ < 4 ? POOL_REQ : 4) : (NPROC < 4 ? NPROC :
 [ "$POOL" -lt 1 ] && POOL=1
 
 run_one() {
+    set -uo pipefail
     f="$1"
     exec 9>&-  # NEVER inherit the flock fd — orphaned workers must not
                # silently block the next cycle (the Architect's trap)
-    slug=$(echo "$f" | tr '/' '_')
+    slug=$(printf '%s' "$f" | tr '/' '_')
     OUT=$(timeout 900 python3 -m fl4write.cli "$f" --fixes --issues 2>&1)
     rc=$?
     # full detail to the per-repo log; runner.log keeps the aggregate surface
-    echo "$OUT" >> "logs/$slug.log" 2>/dev/null || true
+    printf '%s\n' "$OUT" >> "logs/$slug.log" 2>/dev/null || true
     tail -c 100k "logs/$slug.log" > "logs/$slug.log.tmp" 2>/dev/null && mv "logs/$slug.log.tmp" "logs/$slug.log" || rm -f "logs/$slug.log.tmp"
     # the grep contract survives: ALERTs + cycle lines + ERR tails -> runner.log
-    echo "$OUT" | grep "ALERT" | while read -r line; do
+    printf '%s\n' "$OUT" | grep "ALERT" | while read -r line; do
         echo "$(date -Iseconds) $line" >> "$LOG"
     done
-    echo "$OUT" | grep "^fl4write cycle:" | while read -r line; do
+    printf '%s\n' "$OUT" | grep "^fl4write cycle:" | while read -r line; do
         echo "$(date -Iseconds) $line" >> "$LOG"
     done
-    if [ $rc -eq 0 ] && echo "$OUT" | grep -q "cycle:"; then
+    if [ $rc -eq 0 ] && printf '%s\n' "$OUT" | grep -q "^fl4write cycle:"; then
         echo 0 > "logs/$slug.result"
     else
-        echo "$(date -Iseconds) ERR: $f — $(echo "$OUT" | tail -5)" >> "$LOG"
+        echo "$(date -Iseconds) ERR: $f — $(printf '%s\n' "$OUT" | tail -5)" >> "$LOG"
         echo 1 > "logs/$slug.result"
     fi
 }
@@ -278,7 +279,7 @@ fi
 # aggregate: MISSING result file = ERR, never silence (the Critic's law)
 OK=0; ERR=0
 for f in "${DUE_FILES[@]}"; do
-    slug=$(echo "$f" | tr '/' '_')
+    slug=$(printf '%s' "$f" | tr '/' '_')
     if [ -f "logs/$slug.result" ] && [ "$(cat "logs/$slug.result")" = "0" ]; then
         OK=$((OK+1))
     else

@@ -2579,6 +2579,7 @@ class TestMECERound6LunaMaxPins:
         _r4_seed(sp)
         forge = _RawAnn()
         monkeypatch.setattr("fl4write.engine.adapter_for", lambda b: forge)
+        monkeypatch.setattr("fl4write.executor.open_issue", lambda *a, **k: {"number": 1})
         c = _sol_config(ci_watch={"enabled": True, "escalate_issues": True},
                         omnisweep={"enabled": False})
         r = run_cycle(c, sp, get_diff=lambda pr: ({"x.py"}, "diff"), run_fixes=False)

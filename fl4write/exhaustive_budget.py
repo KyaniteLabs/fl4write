@@ -8,6 +8,10 @@ from .model_proxy import ModelProxy, ProxyError
 
 class RoundBudget:
     def __init__(self, path, request_sha, max_calls, max_tokens):
+        if (not isinstance(request_sha, str) or not request_sha
+                or type(max_calls) is not int or max_calls <= 0
+                or type(max_tokens) is not int or max_tokens <= 0):
+            raise ProxyError("round budget parameters are invalid")
         self.path = path
         self.identity = {"version": 1, "request_sha256": request_sha,
                          "max_calls": max_calls, "max_output_tokens": max_tokens}
@@ -27,6 +31,8 @@ class RoundBudget:
 
     def reserve(self, tokens):
         # Called under the proxy lock; the enclosing loop owns the repository lock.
+        if type(tokens) is not int or tokens < 0:
+            raise ProxyError("reserved output tokens must be a nonnegative integer")
         from .exhaustive_core import _atomic_json
         usage = {"calls": self.usage["calls"] + 1,
                  "reserved_output_tokens": self.usage["reserved_output_tokens"] + tokens}

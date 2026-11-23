@@ -23,33 +23,33 @@ _CONTROL_CATEGORIES = {"Cc", "Cf"}
 # Keep \n and \t — they're structural, not hostile.
 _WHITELIST_CODEPOINTS = {0x09, 0x0A}
 
-_DATA_URL_RE = re.compile(r"data:[^\s\"')]+", re.IGNORECASE)
+_DATA_URL_RE = re.compile(r"(?<![A-Za-z0-9_-])d[\t\n]*a[\t\n]*t[\t\n]*a\s*:[^\s\"')]+", re.IGNORECASE)
 _BASE64_IMG_RE = re.compile(r"!\[[^\]]*\]\([^)]*base64[^)]*\)", re.IGNORECASE)
-_REMOTE_SRC_RE = re.compile(r"<\s*(img|source|script|iframe|video|audio|track|embed)[^>]*src\s*=", re.IGNORECASE)
-_REMOTE_IMG_RE = re.compile(r"!\[[^\]]*\]\(\s*https?://[^)]*\)", re.IGNORECASE)  # exfil beacon
+_REMOTE_SRC_RE = re.compile(r"<\s*(img|source|script|iframe|video|audio|track|embed|input)[^>]*src\s*=", re.IGNORECASE)
+_REMOTE_IMG_RE = re.compile(r"!\[(?:[^\[\]\\]|\\.)*\]\(\s*https?://[^)]*\)", re.IGNORECASE)  # exfil beacon
 # F13-A7 (reopened F11-A6/F12-A4): alt text may contain ESCAPED brackets
-# ('![a\\]](https://…)') — the plain class above cannot match them
+# or one level of nested brackets — disjoint atoms keep matching O(N) with zero ReDoS.
 _ESC_ALT_IMG_RE = re.compile(
-    r"!\[(?:[^\[\]]|\\.)*\]\(\s*(?:https?:)?//[^)]*\)", re.IGNORECASE)
+    r"!\[(?:[^\[\]\\]|\\.|\[(?:[^\[\]\\]|\\.)*\])*\]\(\s*(?:https?:)?//[^)]*\)", re.IGNORECASE)
 # F11-A6 (round 11, luna-max DOM-A): remote images also ride in as REFERENCE
 # links ("![x][id]" + "[id]: https://evil/...") and protocol-relative URLs
 # ("![x](//host/pixel)") — both are attacker-controlled loads in the posted
 # comment, none of which may survive scrub
 _REMOTE_IMG_REF_DEF_RE = re.compile(
-    r"^ {0,3}\[[^\]\n]+\]:\s*(?:[a-zA-Z][a-zA-Z0-9+.\-]*:)?(?://)?\S+.*$",
+    r"^ {0,3}\[(?:[^\]\\\n]|\\.)+\]:\s*(?:[a-zA-Z][a-zA-Z0-9+.\-]*:)?(?://)?\S+.*$",
     re.IGNORECASE | re.MULTILINE)
 _PROTOCOL_RELATIVE_IMG_RE = re.compile(
-    r"!\[[^\]]*\]\(\s*//[^)]*\)", re.IGNORECASE)
-_IMG_REF_USAGE_RE = re.compile(r"!\[[^\]]*\]\[[^\]]*\]", re.IGNORECASE)
-# F12-A4 (reopened F11-A6): angle-bracket image destinations ('![x](<https://…>)')
-# and <img srcset="…"> survive the inline-URL scrub
+    r"!\[(?:[^\[\]\\]|\\.)*\]\(\s*//[^)]*\)", re.IGNORECASE)
+_IMG_REF_USAGE_RE = re.compile(r"!\[(?:[^\[\]\\]|\\.)*\]\[(?:[^\[\]\\]|\\.)*\]", re.IGNORECASE)
+# F12-A4 (reopened F11-A6): angle-bracket image destinations ('![x](<https://…> "title")')
+# and <img srcset="…"> (even unclosed) survive the inline-URL scrub
 _ANGLE_IMG_RE = re.compile(
-    r"!\[[^\]]*\]\(\s*<[^>]*(?:https?:)?//[^>]*>\s*\)", re.IGNORECASE)  # F14-A03: incl protocol-relative
+    r"!\[(?:[^\[\]\\]|\\.)*\]\(\s*<[^>]*(?:https?:)?//[^>]*>(?:\s+[^)]*)?\s*\)", re.IGNORECASE)
 _SRCSET_RE = re.compile(
-    r"<\s*(img|source)[^>]*\bsrcset\s*=[^>]*>", re.IGNORECASE)
+    r"<\s*(img|source)[^>]*\bsrcset\s*=[^>]*>?", re.IGNORECASE)
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _HIDDEN_TAG_RE = re.compile(
-    r"</?\s*(details|summary|script|style|iframe|h[1-6]|table|thead|tbody|tr|th|td|"
+    r"</?\s*(details|summary|script|style|template|iframe|h[1-6]|table|thead|tbody|tr|th|td|"
     r"div|section|article|blockquote|pre|hr|svg|math|object|embed|form|"
     r"video|audio|track|source)\b[^>]*>",
     re.IGNORECASE)
@@ -59,31 +59,27 @@ _HIDDEN_TAG_RE = re.compile(
 _HIDDEN_STYLE_RE = re.compile(
     r"(?:display|visibility)\s*:\s*(?:none|hidden)", re.IGNORECASE)
 # Cycle-3: inline event handlers (onclick= etc.) on ALLOWED tags survive
-# tag-stripping and assert_clean — neutralize the attribute name so no
-# posted tag carries live script; values are preserved (prose mentioning
-# "onclick" without a tag context is untouched).
+# tag-stripping and assert_clean — neutralize the attribute name (both space-
+# and slash-separated forms, and alphanumeric names like on1= to match assert_clean).
 _EVENT_HANDLER_RE = re.compile(
-    r"(<[^>]*?)\s+on([a-zA-Z][a-zA-Z0-9]*)\s*=", re.IGNORECASE)
+    r"(<[^>]*?)(?:[\s/]+)on([a-zA-Z0-9]+)\s*=", re.IGNORECASE)
 # Cycle-3: javascript: link destinations are never legitimate (refdef
 # precedent strips them); inline [x](javascript:…) and href= forms are
-# neutralized at the scheme. Plain http(s) links stay (tested prose rule).
-_JS_SCHEME_MD_RE = re.compile(r"(\]\(\s*<?\s*)javascript:", re.IGNORECASE)
+# neutralized at the scheme (including tab/newline-split java\tscript:).
+_JS_SCHEME_MD_RE = re.compile(
+    r"(\]\(\s*<?\s*)j[\t\n]*a[\t\n]*v[\t\n]*a[\t\n]*s[\t\n]*c[\t\n]*r[\t\n]*i[\t\n]*p[\t\n]*t\s*:", re.IGNORECASE)
 _JS_SCHEME_HREF_RE = re.compile(
-    r"(href\s*=\s*[\"']?\s*<?\s*)javascript:", re.IGNORECASE)
+    r"(href\s*=\s*[\"']?\s*<?\s*)j[\t\n]*a[\t\n]*v[\t\n]*a[\t\n]*s[\t\n]*c[\t\n]*r[\t\n]*i[\t\n]*p[\t\n]*t\s*:", re.IGNORECASE)
 # Cycle-6: unterminated dangerous-tag opens (tag soup with no closing
 # ">") survived stripping AND tripped assert_clean, so one hostile
 # finding killed the whole review post (availability, fail-closed).
-# Neutralize the "<" — complete tags are already stripped above, so
-# anything still matching is partial by construction. Prose that would
-# otherwise crash the post renders with a visible "&lt;" instead.
 _PARTIAL_TAG_RE = re.compile(
-    r"<(?=\s*/?\s*(script|style|template|iframe|svg|math|object|embed|form|details|summary|div|section|article|blockquote|pre|hr|table|thead|tbody|tr|th|td)\b)",
+    r"<(?=\s*/?\s*(script|style|template|iframe|h[1-6]|svg|math|object|embed|form|details|summary|div|section|article|blockquote|pre|hr|table|thead|tbody|tr|th|td|video|audio|track|source)(?![a-zA-Z0-9_-]))",
     re.IGNORECASE)
-# Same for tag-shaped spans carrying a hidden marker: "<b hidden agenda"
-# prose trips the assert today and crashes the post; neutralize the open.
+# Same for tag-shaped spans carrying a hidden marker: linear scan avoids O(N^2).
 _PARTIAL_HIDDEN_RE = re.compile(
-    r"<(?=\s*[a-zA-Z]+[^<>]*\bhidden\b)", re.IGNORECASE)
-_MARKER_RE = re.compile(r"(?:fl4write|codesitter):v\d+:[0-9a-fA-F]+")
+    r"<(?=\s*[a-zA-Z][^<>]*\bhidden\b)", re.IGNORECASE)
+_MARKER_RE = re.compile(r"(?:fl4write|codesitter):v\d+:[0-9a-fA-F]+", re.IGNORECASE)
 
 
 def controls(text: str) -> str:
@@ -105,17 +101,58 @@ def controls(text: str) -> str:
     return "".join(out)
 
 
+def _neutralize_partial_hidden(s: str) -> str:
+    """Linear-time neutralization of '<... hidden' spans without O(N^2) backtracking.
+    Any '<' followed (before the next '>') by tag-like text containing word 'hidden'
+    is replaced with '&lt;' in one right-to-left scan over '>' delimited segments."""
+    if "<" not in s or "hidden" not in s.lower():
+        return s
+    parts = s.split(">")
+    out_parts = []
+    for seg in parts:
+        if "<" in seg and re.search(r"\bhidden\b", seg, re.IGNORECASE):
+            # Inside this '>' segment, any '<' followed by whitespace+letter before \bhidden\b
+            # merges once inner '<'s are replaced; check rightmost \bhidden\b.
+            matches = list(re.finditer(r"\bhidden\b", seg, re.IGNORECASE))
+            if matches:
+                last_h = matches[-1].start()
+                head = seg[:last_h]
+                tail = seg[last_h:]
+                # Replace any '<' in head that starts a tag-like span (letter after optional ws)
+                # or precedes another '<' that was neutralized into '&lt;'.
+                if re.search(r"<\s*[a-zA-Z]", head):
+                    # Walk right-to-left replacing '<' whenever the remaining suffix before last_h
+                    # starts with optional whitespace + alpha (including '&lt;' won't start with alpha).
+                    chars = list(head)
+                    i = len(chars) - 1
+                    while i >= 0:
+                        if chars[i] == "<":
+                            j = i + 1
+                            while j < len(chars) and chars[j].isspace():
+                                j += 1
+                            if j < len(chars) and chars[j].isalpha():
+                                chars[i] = "&lt;"
+                        i -= 1
+                    seg = "".join(chars) + tail
+        out_parts.append(seg)
+    return ">".join(out_parts)
+
+
 def _scrub_once(s: str) -> str:
     """One full rule pass. Comment stripping runs FIRST: removing comments
     concatenates the halves into fresh image/data matches (verified live:
     `![a]<!--[b]` assembles `![a][b]`), so rules ordered after comments
     must see the joined text in the same pass cycle (see scrub fixpoint).
     """
-    s = _HTML_COMMENT_RE.sub("", s)
+    while True:
+        stepped = _HTML_COMMENT_RE.sub("", s)
+        if stepped == s:
+            break
+        s = stepped
     if "<!--" in s:
         # MECE round-1 (terra F1-07): an UNCLOSED comment opener can swallow
         # the remainder of the rendered comment — remove any leftover opener
-        s = s.split("<!--", 1)[0] + s.split("<!--", 1)[1].replace("<!--", "")
+        s = s.replace("<!--", "")
     s = _DATA_URL_RE.sub("[scrubbed-data-url]", s)
     s = _BASE64_IMG_RE.sub("[scrubbed-image]", s)
     s = _REMOTE_IMG_RE.sub("[image removed]", s)
@@ -130,18 +167,15 @@ def _scrub_once(s: str) -> str:
     s = _REMOTE_SRC_RE.sub("&lt;remote-src ", s)
     s = _HIDDEN_TAG_RE.sub("", s)
     s = _HIDDEN_STYLE_RE.sub("hidden-style", s)
-    # Cycle-6 fuzzback: neutralizing an inner "<" can MERGE surrounding
-    # text into a fresh partial-tag shape (barrier removal), so one pass
-    # is not a fixpoint and idempotence breaks. Both patterns only ever
-    # remove "<" characters — monotonically terminating — so iterate to
-    # stability. Later rules never introduce "<", preserving the fixpoint.
-    while True:
-        stepped = _PARTIAL_HIDDEN_RE.sub(
-            "&lt;", _PARTIAL_TAG_RE.sub("&lt;", s))
-        if stepped == s:
-            break
-        s = stepped
-    s = _EVENT_HANDLER_RE.sub(r"\1 data-fl4write-on-\2-removed=", s)
+    s = _PARTIAL_TAG_RE.sub("&lt;", s)
+    s = _neutralize_partial_hidden(s)
+    # Neutralize ALL event handlers on a tag in one pass (avoid 10-pass cap on 11+ handlers)
+    if "<" in s and re.search(r"[\s/]on[a-zA-Z0-9]+\s*=", s, re.IGNORECASE):
+        while True:
+            stepped = _EVENT_HANDLER_RE.sub(r"\1 data-fl4write-on-\2-removed=", s)
+            if stepped == s:
+                break
+            s = stepped
     s = _JS_SCHEME_MD_RE.sub(r"\1[scrubbed-scheme]", s)
     s = _JS_SCHEME_HREF_RE.sub(r"\1[scrubbed-scheme]", s)
     s = _MARKER_RE.sub("[scrubbed-marker]", s)
@@ -152,12 +186,10 @@ def scrub(text: str) -> str:
     """Category-strip untrusted text. Idempotent. Never raises."""
     if not isinstance(text, str):
         return ""
-    # Review round 2 (PR45): the whole body iterates to a fixpoint (cap
-    # 10) because comment removal assembles fresh image/data matches from
-    # the joined halves — a single pass left scrub output tripping
-    # assert_clean and broke idempotence on those shapes.
+    # Review round 2 (PR45): the whole body iterates to a fixpoint because
+    # comment removal assembles fresh image/data matches from the joined halves.
     s = controls(text)
-    for _ in range(10):
+    for _ in range(32):
         stepped = _scrub_once(s)
         if stepped == s:
             return s
@@ -169,8 +201,13 @@ def scrub(text: str) -> str:
 # terra F1-013): redacted at RENDER/posting time so a model-quoted literal is
 # never duplicated onto a more public surface. Kept out of analyzer grounding
 # (L1-B3 needs the literal before posting decisions).
-_SECRET_PREFIX = ("ghp_", "gho_", "github_pat_", "sk-", "sk_", "AKIA",
-                  "xoxb-", "xoxp-", "glpat-", "AIza")
+_SECRET_PREFIX = ("ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_",
+                  "sk-", "sk_", "AKIA", "ASIA",
+                  "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+                  "glpat-", "AIza", "npm_", "pypi-")
+_SECRET_PREFIX_RE = re.compile(
+    r"(?:" + "|".join(re.escape(p) for p in _SECRET_PREFIX) + r")[A-Za-z0-9_\-]{4,}"
+)
 _REDACT_RUN_RE = re.compile(r"[A-Za-z0-9_\-+=]{16,}")
 # Long camelCase identifiers that look high-entropy but are code, not secrets.
 # FL4WRITE_TRUSTED_MODEL_ENDPOINTS is a public operator setting
@@ -178,14 +215,23 @@ _REDACT_RUN_RE = re.compile(r"[A-Za-z0-9_\-+=]{16,}")
 # unauthorized credential destination must be able to name it.
 _KNOWN_IDENTIFIERS = {"documentQuerySelector", "getElementById", "getElementByClassName",
                       "FL4WRITE_TRUSTED_MODEL_ENDPOINTS"}
-
-
-def _entropy(s: str) -> float:
-    import math
-    if not s:
-        return 0.0
-    freq = {c: s.count(c) for c in set(s)}
-    return -sum((n / len(s)) * math.log2(n / len(s)) for n in freq.values())
+# Case-insensitive credential keys (quoted values may contain special chars like !@#$%).
+# Keep uppercase "Authorization: Bearer abc" untouched (pinned non-assignment Bearer test).
+_ASSIGN_KEY_QUOTED_RE = re.compile(
+    r"(?:(?:(?i:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
+    r"client[_-]?secret|private[_-]?key)|auth(?:orization)?)s?)[ \t]*[:=][ \t]*"
+    r"(['\"])([^\r\n'\"`]{1,})\1"
+)
+_ASSIGN_KEY_BARE_RE = re.compile(
+    r"(?:(?:(?i:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
+    r"client[_-]?secret|private[_-]?key)|auth(?:orization)?)s?)[ \t]*[:=][ \t]*"
+    r"([A-Za-z0-9_\-./+][A-Za-z0-9_\-./+ ]*)"
+)
+_URL_USERINFO_RE = re.compile(r"(://[^/\s:@]+:)[^/\s@]+@")
+# Atomic segment groups + lookbehind prevent O(N^2) backtracking on long alphanumeric runs.
+_SPLIT_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-+=])(?>[A-Za-z0-9_\-+=]+)(?:[./](?>[A-Za-z0-9_\-+=]+))+"
+)
 
 
 def redact_credentials(text: str) -> str:
@@ -195,64 +241,40 @@ def redact_credentials(text: str) -> str:
     if not isinstance(text, str) or not text:
         return text
     out = text
-    import re as _re
-    # D4: ANY 16+ char alphanumeric run is redacted unless it is a known
-    # code identifier. The old entropy gate let low-entropy credentials
-    # (e.g. 'aaaaaaaaaaaaaaaa') leak when not in an assignment context.
-    # F13-A1 (CRITICAL, reopened F1-013): credential ASSIGNMENT values are
-    # redacted regardless of entropy — 'password=aaaaaaaaaaaaaaaa' is a real
-    # hard-coded credential even though its Shannon entropy is ~0
-    # Round-4 reversal note: splitting the value class to preserve trailing
-    # prose was REVERTED — multi-word secrets (passphrases) would leak, and
-    # D7-033 deliberately redacts multi-word values. Fail-closed wins over
-    # prose preservation in a redaction function.
-    _ASSIGN_KEY = (
-        r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
-        r"client[_-]?secret|auth(?:orization)?|private[_-]?key)s?\s*[:=]\s*"
-        r"['\"]?([A-Za-z0-9_\-./+ ]{1,})['\"]?")
-    def _assign_sub(m: re.Match) -> str:
-        # Preserve a trailing quote char if the match consumed one, so
-        # 'password = "abcdef"' -> 'password = "[redacted]"' not '...[redacted]'
-        tail = m.group(0)[-1] if m.group(0) else ""
-        closing = tail if tail in ("'", '"') else ""
-        return out[m.start():m.start(1)] + "[redacted]" + closing
-    out = _re.sub(_ASSIGN_KEY, _assign_sub, out)
+
+    def _assign_quoted_sub(m: re.Match) -> str:
+        quote = m.group(1)
+        return out[m.start():m.start(2)] + "[redacted]" + quote
+
+    out = _ASSIGN_KEY_QUOTED_RE.sub(_assign_quoted_sub, out)
+
+    def _assign_bare_sub(m: re.Match) -> str:
+        return out[m.start():m.start(1)] + "[redacted]"
+
+    out = _ASSIGN_KEY_BARE_RE.sub(_assign_bare_sub, out)
 
     # Cycle-3: URL userinfo passwords (https://user:PASS@host/) carry no
     # assignment key and short passwords dodge the run rules — redact the
     # password segment, keeping the (low-sensitivity) username for context.
-    out = _re.sub(r"(://[^/\s:@]+:)[^/\s@]+@", r"\1[redacted]@", out)
+    out = _URL_USERINFO_RE.sub(r"\1[redacted]@", out)
 
-    # D4: secrets split by '.' (JWT) or '/' (AWS secret key) defeat the 16+
-    # contiguous-run rule and leak partial credential material. A JWT is
-    # exactly 3 base64url segments joined by '.'; an AWS secret key is base64
-    # with '/' separators. Redact the WHOLE dotted/slash-delimited token as
-    # one unit when it is long enough to be a real secret (>=24 chars total,
-    # >=2 segments) — this catches the short middle fragments the 16+ rule
-    # leaves behind. Legitimate dotted identifiers (com.example.Foo) are
-    # short per-segment and stay under the 24-char floor.
-    _SPLIT_TOKEN_RE = _re.compile(r"[A-Za-z0-9_\-]+(?:[./][A-Za-z0-9_\-]+)+")
-    def _split_sub(m) -> str:
+    # D4 / D7-035: split tokens — pure slash >= 16 chars (AWS keys), dotted >= 24 chars (JWTs)
+    def _split_sub(m: re.Match) -> str:
         tok = m.group(0)
-        # D7-035: PURE-slash tokens (AWS secret keys: base64, never a dot)
-        # are real secrets from 16 chars up. Any token containing a dot —
-        # file paths (UNQUERYABLE/new.py), dotted identifiers, JWTs — keeps
-        # the 24-char floor: redacting a path at 16+ breaks every downstream
-        # path query (ci_watch path_is_file) and leaks nothing (paths are
-        # public repo structure, not credential material).
         if "/" in tok and "." not in tok and len(tok) >= 16:
             return "[redacted]"
         if "." in tok and len(tok) >= 24:
             return "[redacted]"
         return tok
+
     out = _SPLIT_TOKEN_RE.sub(_split_sub, out)
-    for m in _REDACT_RUN_RE.finditer(out):
-        tok = m.group(0)
-        if tok not in _KNOWN_IDENTIFIERS:
-            out = out.replace(tok, "[redacted]", 1)
-    # prefix-marked tokens not caught by the 16+ run rule (shorter prefixes)
-    for p in _SECRET_PREFIX:
-        out = _re.sub(re.escape(p) + r"[A-Za-z0-9_\-]{4,}", "[redacted]", out)
+    # Single-pass substitution avoids O(N^2) and avoids corrupting an earlier
+    # _KNOWN_IDENTIFIERS match when a secret is a substring of it.
+    out = _REDACT_RUN_RE.sub(
+        lambda m: m.group(0) if m.group(0) in _KNOWN_IDENTIFIERS else "[redacted]",
+        out,
+    )
+    out = _SECRET_PREFIX_RE.sub("[redacted]", out)
     return out
 
 
@@ -263,7 +285,7 @@ def inline(text: str, limit: int | None = None) -> str:
     scrub keeps \n structural, which is right for prose but wrong here)."""
     s = redact_credentials(scrub(text))
     s = " ".join(s.split()) if s else ""
-    return s[:limit] if limit else s
+    return s[:limit] if limit is not None else s
 
 
 def assert_clean(text: str) -> None:
@@ -277,22 +299,15 @@ def assert_clean(text: str) -> None:
     for pattern in (_DATA_URL_RE, _BASE64_IMG_RE, _REMOTE_IMG_RE, _ESC_ALT_IMG_RE,
                     _PROTOCOL_RELATIVE_IMG_RE, _IMG_REF_USAGE_RE,
                     _REMOTE_IMG_REF_DEF_RE, _ANGLE_IMG_RE, _SRCSET_RE,
-                    _REMOTE_SRC_RE, _MARKER_RE):
+                    _REMOTE_SRC_RE, _MARKER_RE, _JS_SCHEME_MD_RE, _JS_SCHEME_HREF_RE):
         if pattern.search(text):
             raise ValueError(f"unscrubbed pattern {pattern.pattern[:30]} in output")
     # F9-A10: HTML comments and hidden-content tags can restructure a posted
     # review even when every regex pattern above is clean (markers are
     # STRUCTURAL: bare words like 'hidden' or diff arrows must not trip)
     low = text.lower()
-    # Cycle-6 fuzzback: the tag alternative matched bare PREFIXES
-    # ("<scriptstyle" — an inert unknown element), while scrub correctly
-    # requires a word boundary. Glued names can never execute; demand the
-    # boundary here too so agreed-inert soup does not crash the post.
-    # Underscore/hyphen glued (`<script_`, `<script-x`) are valid custom
-    # element spellings — still inert — so they join the exclusion.
     if "<!--" in low or re.search(r"<\s*/?\s*(style|script|template|iframe|svg|math|object|embed)(?![a-zA-Z0-9_-])", low) \
             or re.search(r"(?:display|visibility)\s*:\s*(?:none|hidden)", low) \
-            or re.search(r"<\s*[a-z]+[^<>]*\bhidden\b", low) \
-            or re.search(r"<[^>]*\son[a-z0-9]+\s*=", low) \
-            or re.search(r"\]\(\s*<?\s*javascript:|href\s*=\s*[\"']?\s*<?\s*javascript:", low):
+            or re.search(r"<\s*[a-z][^<>]*\bhidden\b", low) \
+            or re.search(r"<[^>]*[\s/]on[a-z0-9]+\s*=", low):
         raise ValueError("unscrubbed html comment/hidden structure in output")

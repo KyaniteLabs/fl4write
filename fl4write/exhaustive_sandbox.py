@@ -33,16 +33,18 @@ MAX_REPORT = 16 * 1024 * 1024
 
 def container_command(command: list[str], tree: Path, image: str, name: str, timeout: int,
                       *, model_proxy=None) -> list[str]:
+    if type(timeout) is not int or timeout <= 0:
+        raise SandboxUnavailable("test timeout must be a positive integer")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image or ""):
         raise SandboxUnavailable("test image must be an immutable local image SHA-256")
-    if not tree.is_dir() or "," in str(tree.resolve()):
-        raise SandboxUnavailable("test tree is unavailable or has an unsupported mount path")
     if tree.is_symlink():
         # Cycle-6: a symlinked tree bind-mounts its TARGET (verified live:
         # symlink to / mounts host root readonly). The in-repo caller
         # always builds via fresh mkdir, but direct callers must not inherit
         # the hole — same is_symlink discipline as the evidence path.
         raise SandboxUnavailable("test tree must not be a symlink")
+    if not tree.is_dir() or "," in str(tree.resolve()):
+        raise SandboxUnavailable("test tree is unavailable or has an unsupported mount path")
     if not command or any(not isinstance(arg, str) or "\x00" in arg for arg in command):
         raise SandboxUnavailable("test command must be fixed argv")
     if sum(arg.count("{junit}") for arg in command) != 1:
@@ -140,7 +142,11 @@ def run_isolated(command: list[str], tree: Path, evidence: Path, timeout: int, i
     argv = container_command(command, tree, image, name, timeout, model_proxy=model_proxy)
     validate_runtime(image, require_model_proxy=model_proxy is not None)
     evidence.parent.mkdir(parents=True, exist_ok=True)
+    if evidence.is_symlink():
+        raise SandboxUnavailable("evidence path must not be a symlink")
     recovery = evidence.with_name(evidence.name + ".container.json")
+    if recovery.is_symlink():
+        raise SandboxUnavailable("container recovery record must not be a symlink")
     _consume_prior_recovery(recovery)
     try:
         with recovery.open("x", encoding="utf-8") as stream:

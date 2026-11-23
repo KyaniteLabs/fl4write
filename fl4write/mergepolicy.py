@@ -94,9 +94,36 @@ _GATE_KEYS = (
     "token_env",         # credential-name binding, any depth
     "key_env",
     "api_base",          # forge endpoint routing, any depth
+    "endpoint",          # model endpoint routing
+    "test_cmd",          # executed test command
+    "shadow",            # arms/disarms live posting
+    "verify_tests",
+    "gatekeeper",
+    "known_env_failures",
+    "bot_login",
+    "role",
+    "gate",              # v3 gate policy block and its fields
+    "merger",
+    "approver",
+    "repo_scope",
+    "gates",
+    "ci_contexts",
+    "ci_producers",
+    "required_paths",
+    "old_required_paths",
+    "visual_states",
+    "freshness_seconds",
+    "producers",
+    "risk",
+    "identities",
+    "trusted_authors",
 )
 _GATE_KEY_RE = re.compile(
     r"^\s*[\"']?(?:" + "|".join(k.replace("_", "[-_]") for k in _GATE_KEYS) + r")[\"']?\s*:")
+_YAML_COMPLEX_RE = re.compile(
+    r"(?:^\s*\?(?:\s|$)|^\s*<<\s*:|[{}]|\\[xXuU][0-9a-fA-F]{2,}|(?:^|[\s:])[&*][A-Za-z0-9_.-]+)"
+)
+_MAX_POLICY_BYTES = 1024 * 1024
 
 # Reasons carried by a refusal. ``protected_path`` is the card's required
 # reason for a protected changed file; the others are fail-closed conditions.
@@ -127,18 +154,33 @@ class MergeDecision:
         return f"{self.reason}: {paths}"
 
 
+def _norm_path(raw: str) -> str | None:
+    """Normalize a POSIX repo-relative path or glob; return None on unsafe traversal."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw or "\\" in raw:
+        return None
+    parts = [p for p in raw.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
+
+
 def load_protected_paths() -> tuple[str, ...]:
     """Read the platform-owned policy. READ-ONLY: this function never writes,
     creates or chmods the file — FL4WRITE must not be able to widen its own
     list. Every failure raises ``PolicyUnavailable`` so the caller fails
     closed rather than guessing."""
+    import stat
+
     raw = os.environ.get(POLICY_ENV, "").strip()
     if not raw:
         raise PolicyUnavailable(f"{POLICY_ENV} is not set")
     try:
         path = Path(raw)
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_POLICY_BYTES:
+            raise PolicyUnavailable(f"policy {raw!r} is not a bounded regular file")
         with path.open("r", encoding="utf-8") as fh:  # read-only by construction
-            doc = json.load(fh)
+            doc = json.loads(fh.read(_MAX_POLICY_BYTES + 1))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PolicyUnavailable(f"cannot read policy {raw!r}: {exc}") from exc
     if not isinstance(doc, dict):
@@ -150,47 +192,71 @@ def load_protected_paths() -> tuple[str, ...]:
     for item in patterns:
         if not isinstance(item, str):
             raise PolicyUnavailable(f"policy {raw!r} has a non-string protected path: {item!r}")
-        pattern = item.strip()
-        if not pattern or "\x00" in pattern:
+        pattern = _norm_path(item.strip())
+        if not pattern:
             raise PolicyUnavailable(f"policy {raw!r} has an empty/unsafe protected path")
-        if pattern.startswith("./"):
-            pattern = pattern[2:]
         cleaned.append(pattern)
     return tuple(cleaned)
 
 
 def _matches(path: str, pattern: str) -> bool:
-    """Case-sensitive glob match: GitHub paths are case-sensitive and ``*``
-    in fnmatch also spans ``/``, so ``.github/workflows/**`` covers nested
-    workflow files."""
-    return fnmatch.fnmatchcase(path, pattern)
+    """Case-sensitive glob match on normalized POSIX paths.
+
+    ``*`` in fnmatch spans ``/``, so ``.github/workflows/**`` covers nested
+    workflow files, and we also match the directory path itself so replacing
+    ``.github/workflows`` with a symlink cannot slip past.
+    """
+    norm = _norm_path(path)
+    if norm is None:
+        return True  # unsafe/traversal filename fails closed as protected
+    if fnmatch.fnmatchcase(norm, pattern):
+        return True
+    if pattern.endswith("/**") and norm == pattern[:-3]:
+        return True
+    return False
 
 
 def _is_repo_config(path: str) -> bool:
-    return path.rsplit("/", 1)[-1].endswith(REPO_CONFIG_SUFFIX)
+    norm = _norm_path(path)
+    if norm is None:
+        return True
+    return norm.rsplit("/", 1)[-1].endswith(REPO_CONFIG_SUFFIX)
 
 
 def _changes_gate_config(record: dict) -> bool:
     """True when this ``*.fl4write.yaml`` change edits a gate-key binding.
 
-    Adding / deleting / renaming the file can add or remove a config without a
-    visible binding hunk, so it is refused conservatively. For a content edit
-    the PR's own diff hunks decide: a GATE-KEY line added or removed (``repo``
-    binding, forge/fix/merge lane keys, credential or endpoint routing at any
-    depth) is a gate change. A missing patch (binary / truncated / too large)
-    cannot be judged and therefore fails closed.
+    Only plain ``modified`` diffs with a non-empty unified patch can be judged
+    safe; adding, deleting, renaming, copying, or missing patches fail closed.
+    Flow mappings, anchors/merge keys, explicit keys, escaped keys, and
+    multiline continuations under gate keys also fail closed.
     """
-    if record.get("status") in {"added", "removed", "renamed"}:
+    if record.get("status") != "modified":
         return True
     patch = record.get("patch")
     if not isinstance(patch, str) or not patch:
         return True
+    in_gate_block: int | None = None
     for line in patch.splitlines():
-        if line.startswith(("+++", "---")):
+        if line.startswith(("+++", "---", "@@")):
+            in_gate_block = None
             continue
-        if not line or line[0] not in "+-":
+        if not line:
             continue
-        if _GATE_KEY_RE.match(line[1:]):
+        prefix, body = line[0], line[1:]
+        indent = len(body) - len(body.lstrip(" "))
+        stripped = body.strip()
+        if prefix == " ":
+            if _GATE_KEY_RE.match(body):
+                in_gate_block = indent
+            elif stripped and not stripped.startswith("#") and in_gate_block is not None and indent <= in_gate_block:
+                in_gate_block = None
+            continue
+        if prefix not in "+-":
+            continue
+        if _GATE_KEY_RE.match(body) or _YAML_COMPLEX_RE.search(body):
+            return True
+        if in_gate_block is not None and stripped and not stripped.startswith("#") and indent > in_gate_block:
             return True
     return False
 
@@ -219,10 +285,12 @@ def decide(*, repo: str, pr: int, head: str,
             # Without every file name the list is not evidence — fail closed.
             return MergeDecision(False, REASON_FILES, repo, pr, head)
         previous = record.get("previous_filename")
+        if previous is not None and not isinstance(previous, str):
+            return MergeDecision(False, REASON_FILES, repo, pr, head)
         # A rename can move a protected module OUT of its protected path; the
         # old name is evidence too, so both ends of the rename are matched.
         names = [name]
-        if isinstance(previous, str) and previous:
+        if previous:
             names.append(previous)
         hits = [candidate for candidate in names
                 if any(_matches(candidate, pattern) for pattern in patterns)]

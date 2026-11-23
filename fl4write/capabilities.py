@@ -113,10 +113,10 @@ def readiness_score(findings_by_severity: dict[str, int],
     missing-evidence cap).
     """
     score = 100
-    crit = findings_by_severity.get("Critical", 0)
-    major = findings_by_severity.get("Major", 0)
-    minor = findings_by_severity.get("Minor", 0)
-    nit = findings_by_severity.get("Nit", 0)
+    crit = max(0, int(findings_by_severity.get("Critical", 0)))
+    major = max(0, int(findings_by_severity.get("Major", 0)))
+    minor = max(0, int(findings_by_severity.get("Minor", 0)))
+    nit = max(0, int(findings_by_severity.get("Nit", 0)))
 
     # deduct per finding (diminishing — the first few findings matter most)
     score -= min(crit * 15, 40)

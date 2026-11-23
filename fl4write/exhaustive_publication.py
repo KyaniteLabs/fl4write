@@ -7,6 +7,8 @@ import re
 from typing import Any
 
 from .forges import ForgeAdapter
+from .telemetry import TelemetryCustodyError
+from .writeguard import OutOfBoundsWrite
 
 
 class PublicationError(RuntimeError):
@@ -22,6 +24,9 @@ _GREEN_REQUIRED = 3
 
 def _canonical_repo(repo: str) -> str:
     if not isinstance(repo, str) or not _REPO.fullmatch(repo):
+        raise PublicationError("invalid canonical repository")
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", "..") or owner.startswith("-") or name.startswith("-"):
         raise PublicationError("invalid canonical repository")
     return repo
 
@@ -169,6 +174,8 @@ def inspect_owned(adapter: ForgeAdapter, repo: str, issue: int, bot_login: str) 
         identity = adapter._call("GET", "/user")
         repository = adapter._call("GET", f"/repos/{canonical}")
         current = adapter._call("GET", f"/repos/{canonical}/issues/{issue}")
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception:
         raise PublicationError("forge ownership preflight failed") from None
 
@@ -197,6 +204,8 @@ def publish_owned(adapter: ForgeAdapter, repo: str, issue: int, bot_login: str, 
     try:
         adapter._call("PATCH", f"/repos/{canonical}/issues/{issue}", {"body": body})
         observed = adapter._call("GET", f"/repos/{canonical}/issues/{issue}")
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception:
         raise PublicationError("forge write outcome is uncertain; retry the identical body") from None
     if not isinstance(observed, dict) or observed.get("number") != issue or observed.get("body") != body:

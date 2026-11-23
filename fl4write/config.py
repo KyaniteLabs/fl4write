@@ -25,6 +25,11 @@ log = logging.getLogger("fl4write.config")
 
 _SEVERITY_ORDER = ["Critical", "Major", "Minor", "Nit"]
 _TONE_PATTERN = "^(quiet|balanced|assertive|roast)$"
+_FORK_TONE_PATTERN = "^(quiet|balanced|assertive)$"
+
+
+class UntrustedConfigError(ValueError):
+    """Raised when an untrusted repository config references host env vars or forbidden features."""
 
 
 class _StrictModel(BaseModel):
@@ -65,8 +70,14 @@ class _StrictModel(BaseModel):
         return raw
 
 
+_INT_FIELDS_CACHE: set[str] | None = None
+
+
 def _int_field_names() -> set[str]:
     """Lazy: model classes below this point register at import time."""
+    global _INT_FIELDS_CACHE
+    if _INT_FIELDS_CACHE is not None:
+        return _INT_FIELDS_CACHE
     import fl4write.config as _self
 
     names: set[str] = set()
@@ -75,23 +86,45 @@ def _int_field_names() -> set[str]:
             for _n, _f in getattr(_v, "model_fields", {}).items():
                 if _f.annotation in (int, float):
                     names.add(_n)
+    _INT_FIELDS_CACHE = names
     return names
 
 
-def _reject_bool_ints(raw) -> object:
+def _reject_bool_ints(raw, _int_names: set[str] | None = None, _seen: set[int] | None = None) -> object:
     """F12-D006: pydantic coerces YAML booleans to integers ('true' -> 1) —
     a typo'd boolean must fail load-loud, never silently change a limit.
     Deep-walks the raw config and refuses bools for any field declared int."""
+    if _int_names is None:
+        _int_names = _int_field_names()
+    if _seen is None:
+        _seen = set()
+    if isinstance(raw, (dict, list)):
+        obj_id = id(raw)
+        if obj_id in _seen:
+            return raw
+        _seen.add(obj_id)
     if isinstance(raw, dict):
         for k, v in raw.items():
-            if k in _int_field_names() and isinstance(v, bool):
+            if k in _int_names and isinstance(v, bool):
                 raise ValueError(f"config field {k!r} must be an integer, got boolean {v!r}")
             if isinstance(v, (dict, list)):
-                _reject_bool_ints(v)
+                _reject_bool_ints(v, _int_names, _seen)
     elif isinstance(raw, list):
         for v in raw:
-            _reject_bool_ints(v)
+            _reject_bool_ints(v, _int_names, _seen)
     return raw
+
+
+def _validate_http_url(v: str, *, field_name: str) -> str:
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in v):
+        raise ValueError(f"{field_name} must not contain control characters, got {v!r}")
+    parsed = __import__("urllib.parse").parse.urlsplit(v)
+    if not parsed.hostname:
+        raise ValueError(f"{field_name} must include a host, got {v!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{field_name} must not embed credentials in URL, got {v!r}")
+    _ = parsed.port
+    return v
 
 
 class ForgeBinding(_StrictModel):
@@ -107,13 +140,16 @@ class ForgeBinding(_StrictModel):
     def _api_base_queryable(cls, v: str) -> str:
         # F12-D008: 'https://' (no netloc) passed the prefix pattern and
         # leaked raw transport ValueError through the adapters at runtime
-        parsed = __import__("urllib.parse").parse.urlsplit(v)
-        if not parsed.hostname:
-            raise ValueError(f"api_base must include a host, got {v!r}")
-        # Accessing port validates both its numeric form and valid range.
-        _ = parsed.port
-        return v
+        return _validate_http_url(v, field_name="api_base")
+
     token_env: str = Field(min_length=1)
+
+    @field_validator("token_env")
+    @classmethod
+    def _token_env_nonblank(cls, v: str) -> str:
+        if not v.strip() or any(c.isspace() or ord(c) < 0x20 for c in v):
+            raise ValueError(f"token_env must be a non-blank env var name, got {v!r}")
+        return v
     # REQUIRED + NON-EMPTY: no default — a default or empty value silently
     # omits auth instead of failing (MECE round-1, sol F1-005); "" would make
     # unauthenticated calls look configured
@@ -125,12 +161,17 @@ class ModelRoute(_StrictModel):
     @field_validator("endpoint")
     @classmethod
     def _endpoint_queryable(cls, v: str) -> str:
-        parsed = __import__("urllib.parse").parse.urlsplit(v)
-        if not parsed.hostname:
-            raise ValueError(f"endpoint must include a host, got {v!r}")
-        _ = parsed.port
+        return _validate_http_url(v, field_name="endpoint")
+
+    model: str = Field(min_length=1)
+
+    @field_validator("model")
+    @classmethod
+    def _model_nonblank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("model must be a non-blank model identifier")
         return v
-    model: str
+
     key_env: str = ""  # empty = no auth header
     # MECE round-5 (luna F5-003): NaN/Infinity temperature serializes as
     # invalid JSON and <=0 max_tokens is an unusable request — bound both
@@ -144,7 +185,7 @@ class ModelRoute(_StrictModel):
 class FixLaneConfig(_StrictModel):
     enabled: bool = False
     merge_own_prs: bool = True  # asserted in code at the merge call site too
-    max_fix_depth: int = 2  # re-review x fix loop cap; escalate on exceed
+    max_fix_depth: int = Field(default=2, ge=0, le=20)  # re-review x fix loop cap; escalate on exceed
     fork_policy: str = Field(default="comment-only", pattern="^comment-only$")
     dependency_policy: str = Field(
         default="skip-patch",
@@ -231,6 +272,13 @@ _GATE_REPO = re.compile(r"[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _GateIdentity = typing.Literal["human", "agent"]
 
 
+def _valid_repo_segments(value: str, *, parts_expected: int) -> bool:
+    parts = value.split("/")
+    if len(parts) != parts_expected:
+        return False
+    return all(p not in ("", ".", "..") for p in parts)
+
+
 def _gate_strings(v: list[str], *, what: str) -> list[str]:
     """fleet gate_schema.strings(): non-blank, deduped string lists."""
     if any(not isinstance(s, str) or not s.strip() for s in v):
@@ -258,9 +306,9 @@ class GateRepoScope(_StrictModel):
     def _org_hosts_and_owners(cls, v: dict[str, str]) -> dict[str, str]:
         import re as _re
         for host, owner in v.items():
-            if not _re.fullmatch(r"[A-Za-z0-9.-]+", host):
+            if not _re.fullmatch(r"[A-Za-z0-9.-]+", host) or host in (".", ".."):
                 raise ValueError(f"gate repo_scope host {host!r} is not a bare host")
-            if not _re.fullmatch(r"[A-Za-z0-9_.-]+", owner):
+            if not _re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or owner in (".", ".."):
                 raise ValueError(f"gate repo_scope owner {owner!r} is not a bare owner")
         return v
 
@@ -269,7 +317,7 @@ class GateRepoScope(_StrictModel):
     def _additional_are_full_repos(cls, v: list[str]) -> list[str]:
         _gate_strings(v, what="repo_scope.additional_repositories")
         for repo in v:
-            if not _GATE_REPO.fullmatch(repo):
+            if not _GATE_REPO.fullmatch(repo) or not _valid_repo_segments(repo, parts_expected=3):
                 raise ValueError(f"gate repo_scope additional repository {repo!r} is not host/owner/name")
         return v
 
@@ -305,7 +353,11 @@ class GateRisk(_StrictModel):
     @field_validator("documentation_paths", "rendered_paths")
     @classmethod
     def _doc_and_rendered(cls, v: list[str]) -> list[str]:
-        return _gate_strings(v, what="risk paths")
+        _gate_strings(v, what="risk paths")
+        for pattern in v:
+            if not _gate_path_ok(pattern):
+                raise ValueError(f"gate risk path pattern {pattern!r} is traversal-shaped")
+        return v
 
     @model_validator(mode="after")
     def _budget_ordering(self) -> "GateRisk":
@@ -351,27 +403,34 @@ class GatePolicy(_StrictModel):
     @field_validator("repo")
     @classmethod
     def _repo_is_fully_qualified(cls, v: str) -> str:
-        if not _GATE_REPO.fullmatch(v):
+        if not _GATE_REPO.fullmatch(v) or not _valid_repo_segments(v, parts_expected=3):
             raise ValueError(f"gate repo {v!r} must be host/owner/name (the census keys on all three)")
         return v
 
     @field_validator("merger", "approver")
     @classmethod
     def _principals_nonblank(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("gate principals must be non-blank login names")
+        if not v or not v.strip() or v != v.strip():
+            raise ValueError("gate principals must be non-blank login names without surrounding whitespace")
         return v
 
     @field_validator("gates", "ci_contexts", "required_paths", "visual_states",
                      "old_required_paths", "trusted_authors")
     @classmethod
     def _string_lists(cls, v: list[str], info) -> list[str]:
-        return _gate_strings(v, what=info.field_name)
+        _gate_strings(v, what=info.field_name)
+        if info.field_name in ("required_paths", "old_required_paths"):
+            for pattern in v:
+                if not _gate_path_ok(pattern):
+                    raise ValueError(f"gate {info.field_name} pattern {pattern!r} is traversal-shaped")
+        return v
 
     @field_validator("ci_producers", "producers")
     @classmethod
     def _producer_maps(cls, v: dict[str, str], info) -> dict[str, str]:
         for gate, producer in v.items():
+            if not isinstance(gate, str) or not gate.strip():
+                raise ValueError(f"gate {info.field_name}: key must be a non-blank name")
             if not isinstance(producer, str) or not producer.strip():
                 raise ValueError(f"gate {info.field_name}[{gate!r}]: producer must be a non-blank name")
         return v
@@ -396,8 +455,8 @@ class GatePolicy(_StrictModel):
     def _two_principals(self) -> "GatePolicy":
         # fleet D2: the single `actor` principal was split into merger (doer)
         # and approver (second key, approves only). Identical principals are
-        # the self-approval shape v3 exists to forbid.
-        if self.merger == self.approver:
+        # the self-approval shape v3 exists to forbid (case-insensitive logins).
+        if self.merger.strip().casefold() == self.approver.strip().casefold():
             raise ValueError(
                 f"gate merger and approver are both {self.merger!r} — the "
                 "second key must be a different principal (fleet decision D2)")
@@ -420,7 +479,7 @@ class RepoConfig(_StrictModel):
     # custom vocab that renders wrong is worse than refusing it.
     severity_vocab: list[str] = Field(default_factory=lambda: list(_SEVERITY_ORDER))
     tone: str = Field(default="balanced", pattern=_TONE_PATTERN)
-    tone_fork_override: str = Field(default="balanced", pattern=_TONE_PATTERN)
+    tone_fork_override: str = Field(default="balanced", pattern=_FORK_TONE_PATTERN)
     path_filters: dict[str, list[str]] = Field(default_factory=dict)  # minimatch-lite
     fix: FixLaneConfig = Field(default_factory=FixLaneConfig)
     post_merge: PostMergeConfig = Field(default_factory=PostMergeConfig)
@@ -455,9 +514,23 @@ class RepoConfig(_StrictModel):
     shadow: bool = False  # True = log findings, post nothing
     gatekeeper: bool = True  # nit-filter second pass (fail-open)
     issues_enabled: bool = False  # issues-lane triage (comment-only)
-    bot_login: str = "fl4write[bot]"  # the account comments post AS; the
+    bot_login: str = Field(default="fl4write[bot]", min_length=1)  # the account comments post AS; the
     # hijack-defense author check must match this or we reject our own
     # persistent comment and double-post (inaugural finding)
+
+    @field_validator("repo")
+    @classmethod
+    def _repo_no_dot_segments(cls, v: str) -> str:
+        if not _valid_repo_segments(v, parts_expected=2):
+            raise ValueError(f"repo must be owner/name without dot segments, got {v!r}")
+        return v
+
+    @field_validator("bot_login")
+    @classmethod
+    def _bot_login_nonblank(cls, v: str) -> str:
+        if not v.strip() or any(ord(c) < 0x20 for c in v):
+            raise ValueError(f"bot_login must be a non-blank login name, got {v!r}")
+        return v
 
     @field_validator("forges")
     @classmethod
@@ -474,6 +547,8 @@ class RepoConfig(_StrictModel):
         # model route's key_env — the app-installation token was mirrored into
         # the binding's env name, and a collision sent the FORGE credential as
         # the model endpoint's Bearer token
+        from .forge_urls import is_github_base as _is_github_base
+
         _reject_bool_ints(raw)
         if not isinstance(raw, dict):
             return raw
@@ -501,8 +576,13 @@ class RepoConfig(_StrictModel):
                     _b = _b.model_dump()
                 if isinstance(_b, dict):
                     _te = _b.get("token_env")
+                    _ab = _b.get("api_base")
                     if not isinstance(_te, str):
                         continue  # normal field validation reports malformed values
+                    if (isinstance(_ab, str) and not _is_github_base(_ab)
+                            and _te in ("GH_TOKEN", "CODESITTER_GITHUB_TOKEN")):
+                        raise ValueError(
+                            f"non-GitHub forge {_name!r} token_env {_te!r} is reserved for GitHub App auth")
                     if isinstance(_te, str) and _te in _key_envs:
                         raise ValueError(
                             f"forge {_name!r} token_env {_te!r} collides with a model "
@@ -526,9 +606,10 @@ class RepoConfig(_StrictModel):
         for rule_id in v:
             if not rule_id or rule_id.strip() != rule_id:
                 raise ValueError(f"invalid rule id: {rule_id!r}")
-            if any(ord(c) < 0x20 or c.isspace() for c in rule_id):
-                # F14-A08: control-bearing rule ids crashed the render assert
-                raise ValueError(f"rule id contains control/whitespace: {rule_id!r}")
+            if len(rule_id) > 80 or any(ord(c) < 0x20 or c.isspace() or c == "\x00" for c in rule_id):
+                # F14-A08: control/whitespace/oversize rule ids fail on model validate too;
+                # load_config additionally rejects backticks for YAML files.
+                raise ValueError(f"review rule id {rule_id!r} contains unsafe characters")
         return v
 
     @field_validator("severity_vocab")
@@ -565,14 +646,24 @@ class RepoConfig(_StrictModel):
 
 class _UniqueKeyLoader(yaml.SafeLoader):
     """PyYAML silently keeps the LAST duplicate mapping key; a merge-conflicted
-    or regenerated config must abort instead (corruption class, LEARNINGS #16)."""
+    or regenerated config must abort instead (corruption class, LEARNINGS #16).
+    YAML aliases are also refused to prevent billion-laughs OOM expansion."""
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            raise ValueError("YAML aliases are forbidden in config")
+        return super().compose_node(parent, index)
 
 
 def _no_dupes(loader, node, deep: bool = False) -> dict[str, object]:
     mapping = {}
     for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
+        key = loader.construct_object(key_node, deep=True)
+        try:
+            present = key in mapping
+        except TypeError as exc:
+            raise ValueError(f"unhashable YAML key: {key!r}") from exc
+        if present:
             raise ValueError(f"duplicate YAML key: {key!r}")
         mapping[key] = loader.construct_object(value_node, deep=deep)
     return mapping
@@ -600,19 +691,23 @@ def check_model_keys(config: RepoConfig) -> None:
 # loopback is trusted implicitly (the documented BYO-LLM localhost-router
 # case); every other destination must be named by the operator out-of-band.
 TRUSTED_MODEL_ENDPOINTS_ENV = "FL4WRITE_TRUSTED_MODEL_ENDPOINTS"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
-def _endpoint_destination(endpoint: str) -> tuple[str, int | None] | None:
+def _endpoint_destination(endpoint: str) -> tuple[str, str, int | None] | None:
     from urllib.parse import urlsplit
 
+    if not isinstance(endpoint, str) or any(ord(c) < 0x20 for c in endpoint):
+        return None
     try:
         parts = urlsplit(endpoint)
+        scheme = (parts.scheme or "").lower()
         host, port = parts.hostname, parts.port
     except (TypeError, ValueError):
         return None
-    if not host:
+    if scheme not in _DEFAULT_PORTS or not host:
         return None
-    return host.lower(), port
+    return scheme, host.lower(), port if port is not None else _DEFAULT_PORTS[scheme]
 
 
 def _loopback_host(host: str) -> bool:
@@ -626,20 +721,57 @@ def _loopback_host(host: str) -> bool:
         return False
 
 
-def _trust_entry(entry: str) -> tuple[str, str | None]:
-    """Parse one FL4WRITE_TRUSTED_MODEL_ENDPOINTS entry: `host` or `host:port`
-    (an optional scheme prefix is accepted and ignored)."""
+def _trust_entry(entry: str) -> tuple[str | None, str, int | None] | None:
+    """Parse one FL4WRITE_TRUSTED_MODEL_ENDPOINTS entry: `host`, `host:port`,
+    or `scheme://host[:port]/...`. Malformed entries return None (fail closed)."""
+    import ipaddress
     from urllib.parse import urlsplit
 
     entry = entry.strip().lower()
+    if not entry:
+        return None
     if "://" in entry:
-        parts = urlsplit(entry)
-        return parts.hostname or "", (str(parts.port) if parts.port else None)
+        try:
+            parts = urlsplit(entry)
+            scheme = (parts.scheme or "").lower()
+            host = parts.hostname
+            port = parts.port
+        except ValueError:
+            return None
+        if scheme not in _DEFAULT_PORTS or not host:
+            return None
+        explicit_port = port if port is not None else _DEFAULT_PORTS[scheme]
+        return scheme, host, explicit_port
     if entry.startswith("["):  # bracketed IPv6 literal
+        if "]" not in entry:
+            return None
         host, _, rest = entry[1:].partition("]")
-        return host, (rest[1:] or None) if rest.startswith(":") else None
-    host, _, port = entry.partition(":")
-    return host, (port or None)
+        if not host:
+            return None
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdecimal():
+                return None
+            port = int(rest[1:])
+            if not (1 <= port <= 65535):
+                return None
+            return None, host, port
+        return None, host, None
+    try:
+        ipaddress.ip_address(entry)
+        return None, entry, None
+    except ValueError:
+        pass
+    host, sep, port_str = entry.partition(":")
+    if not host:
+        return None
+    if sep:
+        if not port_str.isdecimal():
+            return None
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+        return None, host, port
+    return None, host, None
 
 
 def credential_endpoint_trusted(endpoint: str, trusted: str | None = None) -> bool:
@@ -654,13 +786,18 @@ def credential_endpoint_trusted(endpoint: str, trusted: str | None = None) -> bo
     destination = _endpoint_destination(endpoint)
     if destination is None:
         return False
-    host, port = destination
+    scheme, host, port = destination
     if _loopback_host(host):
         return True
     raw = os.environ.get(TRUSTED_MODEL_ENDPOINTS_ENV) if trusted is None else trusted
     for entry in (raw or "").replace(",", " ").split():
-        entry_host, entry_port = _trust_entry(entry)
-        if entry_host == host and (entry_port is None or str(entry_port) == str(port)):
+        parsed = _trust_entry(entry)
+        if parsed is None:
+            continue
+        entry_scheme, entry_host, entry_port = parsed
+        if entry_scheme is not None and entry_scheme != scheme:
+            continue
+        if entry_host == host and (entry_port is None or entry_port == port):
             return True
     return False
 
@@ -705,6 +842,8 @@ def _assert_strict_bools(raw: dict, model_cls) -> None:
     False) before validation ever sees them — 'strict' models only forbid
     extra keys. Pre-check the RAW mapping so a templating/quoting mistake
     refuses at load instead of silently enabling posting or fixes."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"config must be a YAML mapping, got {type(raw).__name__}")
     for name, field in model_cls.model_fields.items():
         ann = field.annotation
         origin = typing.get_origin(ann)
@@ -741,26 +880,30 @@ def _warn_missing_forge_credentials(config) -> None:
 _ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
-def _expand_env(value, source: str):
+def _expand_env(value, source: str, *, allow_expand: bool = True):
     """Minimal ${VAR} expansion over the raw config tree (Lever 3b, 2026-09-27):
     a tracked config can carry a placeholder for host-specific values — the
     LAN model endpoint — and take the real value from the launcher environment,
     the same pattern as FL4WRITE_TRUSTED_MODEL_ENDPOINTS. Only the explicit
     ${VAR} form expands (never a bare $VAR); an unset variable aborts the load
-    naming the variable and the config. Expansion runs BEFORE strict-boolean
-    and model validation, so an expanded value faces every fail-loud check a
-    literal would."""
+    naming the variable and the config. When allow_expand=False (configs read
+    from an untrusted reviewed tree), ANY ${VAR} reference raises
+    UntrustedConfigError so a repo cannot exfiltrate host environment secrets."""
     import os
 
     if isinstance(value, dict):
-        return {key: _expand_env(item, source) for key, item in value.items()}
+        return {key: _expand_env(item, source, allow_expand=allow_expand) for key, item in value.items()}
     if isinstance(value, list):
-        return [_expand_env(item, source) for item in value]
+        return [_expand_env(item, source, allow_expand=allow_expand) for item in value]
     if not isinstance(value, str) or "${" not in value:
         return value
 
     def substitute(match):
         name = match.group(1)
+        if not allow_expand:
+            raise UntrustedConfigError(
+                f"untrusted config references host environment variable {name!r} ({source})"
+            )
         if name not in os.environ:
             raise ValueError(
                 f"config references unset environment variable {name!r} ({source}) — "
@@ -771,10 +914,12 @@ def _expand_env(value, source: str):
     return _ENV_REFERENCE.sub(substitute, value)
 
 
-def load_config(path: str | Path) -> RepoConfig:
+def load_config(path: str | Path, *, expand_env: bool = True) -> RepoConfig:
     """Fail-loud loader: config errors abort the cycle, never silently skip."""
     raw = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
-    raw = _expand_env(raw, source=str(path))
+    if not isinstance(raw, dict):
+        raise ValueError(f"config {path!s} must be a YAML mapping, got {type(raw).__name__}")
+    raw = _expand_env(raw, source=str(path), allow_expand=expand_env)
     _assert_strict_bools(raw, RepoConfig)  # F7-D009: pre-validation
     config = RepoConfig.model_validate(raw)
     for rid in config.review:

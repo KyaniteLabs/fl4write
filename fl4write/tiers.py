@@ -28,14 +28,34 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.request
 from pathlib import Path
 
-from . import writeguard
+from . import forge_urls, scrub, writeguard
+from .timestamps import parse_iso
 
 TIER_CADENCE_S = {"hot": 3600, "warm": 4 * 3600, "cold": 24 * 3600}
 STATE_DIR = Path.home() / ".fl4write"
+_MAX_PROBE_BYTES = 4 * 1024 * 1024
+_MAX_KNOWN_BYTES = 16 * 1024 * 1024
+_OWNER_SEG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def _urlopen(req: urllib.request.Request, timeout: float = 20):
+    if urllib.request.urlopen is _ORIG_URLOPEN:
+        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 try:
     from .state import STATE_VERSION  # one source of truth (state.py)
 except ImportError:  # pragma: no cover - standalone invocation
@@ -46,9 +66,14 @@ def _known_repo(repo: str) -> bool:
     """Has this repo EVER cycled? The telemetry stream is the durable record
     (a result-file or telemetry line naming the repo = established)."""
     tel = STATE_DIR / "telemetry.jsonl"
+    needle = f'"repo": {json.dumps(repo)}'
     try:
-        with tel.open(encoding="utf-8", errors="ignore") as fh:
-            return any(f'"repo": "{repo}"' in line for line in fh)
+        size = tel.stat().st_size
+        with tel.open("rb") as fh:
+            if size > _MAX_KNOWN_BYTES:
+                fh.seek(size - _MAX_KNOWN_BYTES)
+            chunk = fh.read(_MAX_KNOWN_BYTES).decode("utf-8", errors="ignore")
+        return any(needle in line for line in chunk.splitlines())
     except OSError:
         return False
 
@@ -100,6 +125,8 @@ def _read_state(repo: str) -> dict | None:
 def _probe_pushed(owner_type: str, owner: str, token_env: str = "CODESITTER_GITHUB_TOKEN") -> dict[str, float]:
     """One probe per owner: {repo_name: pushed_at_epoch}. User accounts need
     /users/ (the /orgs/ endpoint 404s on them — the Critic's amendment 4)."""
+    if not isinstance(owner, str) or not _OWNER_SEG_RE.fullmatch(owner):
+        return {}
     endpoint = (
         f"https://api.github.com/orgs/{owner}/repos?sort=pushed&per_page=100"
         if owner_type == "org"
@@ -112,17 +139,23 @@ def _probe_pushed(owner_type: str, owner: str, token_env: str = "CODESITTER_GITH
                  **({"Authorization": f"token {token}"} if token else {})},
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            rows = json.loads(resp.read().decode())
-        import calendar
-
+        with _urlopen(req, timeout=20) as resp:
+            try:
+                raw = resp.read(_MAX_PROBE_BYTES + 1)
+            except TypeError:
+                raw = resp.read()
+            if len(raw) > _MAX_PROBE_BYTES:
+                return {}
+            rows = json.loads(raw.decode("utf-8", errors="replace"))
         out = {}
         for r in rows if isinstance(rows, list) else []:
-            pushed = r.get("pushed_at") or ""
-            try:
-                out[r.get("name", "")] = calendar.timegm(time.strptime(pushed, "%Y-%m-%dT%H:%M:%SZ"))
-            except ValueError:
+            if not isinstance(r, dict):
                 continue
+            pushed = r.get("pushed_at") or ""
+            dt = parse_iso(pushed)
+            name = r.get("name")
+            if dt is not None and isinstance(name, str) and name:
+                out[name] = dt.timestamp()
         return out
     except Exception:  # noqa: BLE001 — probe failure never blocks scheduling
         return {}
@@ -148,7 +181,7 @@ def classify(repo: str, forge_github: bool, pushed_epoch: float | None,
         base = "hot"
     elif pushed_epoch is not None and (now - pushed_epoch) < 7 * 86400:
         base = "warm"
-    elif pushed_epoch:
+    elif pushed_epoch is not None:
         base = "cold"
     else:
         base = "warm"  # probe failed for this repo — never fail toward cold
@@ -242,7 +275,7 @@ def main() -> int:
         try:
             c = load_config(f)
             primary = next(b for b in c.forges.values() if b.role == "primary")
-            github = "api.github.com" in primary.api_base
+            github = forge_urls.is_github_base(primary.api_base)
             if not writeguard.write_allowed(primary.api_base, c.repo):
                 # The outbound write guard refuses every mutating call to this
                 # target (card t_c7791d3f). Scheduling it would only produce
@@ -252,7 +285,9 @@ def main() -> int:
                 continue
             parsed.append((f, c.repo, github))
         except Exception as exc:  # noqa: BLE001 — a bad config cycles anyway
-            alerts.append(f"config {f} unparseable ({str(exc)[:60]}) — scheduled hot as fallback")
+            alerts.append(
+                f"config {f} unparseable ({scrub.redact_credentials(str(exc))[:60]}) — scheduled hot as fallback"
+            )
             parsed.append((f, f"__unparsed__{f}", True))
     org_map = _probe_pushed("org", "KyaniteLabs")
     user_map = _probe_pushed("user", "simongonzalezdc")

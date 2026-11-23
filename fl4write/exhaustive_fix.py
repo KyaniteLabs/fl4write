@@ -26,8 +26,39 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .config import ForgeBinding, RepoConfig
-from . import mergepolicy, writeguard
+from . import forge_urls, mergepolicy, writeguard
 from .fixlane import FixLaneBlocked, merge_own_pr
+from .telemetry import TelemetryCustodyError
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"redirect refused ({code})", headers, fp,
+        )
+
+
+_STDLIB_URLOPEN = urllib.request.urlopen
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+_MAX_FORGE_BODY = 16 * 1024 * 1024
+
+
+def _urlopen(req, *, timeout: int):
+    if urllib.request.urlopen is not _STDLIB_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
+def _bounded_read(response, limit: int = _MAX_FORGE_BODY) -> bytes:
+    try:
+        data = response.read(limit + 1)
+    except TypeError:
+        data = response.read()
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    if len(data) > limit:
+        raise FixError("forge response exceeded size limit")
+    return data
 
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -59,6 +90,39 @@ def _result(status: str, reason: str, reviewed_head: str, **extra: Any) -> dict:
     return out
 
 
+def _push_remote_target(args: list[str], cwd: Path | None, clean: dict[str, str]) -> tuple[str, str] | None:
+    """Return (remote_url, owner/repo) when `args` invokes git push, else None."""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "-c":
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    if i >= len(args) or args[i] != "push":
+        return None
+    rest = [a for a in args[i + 1:] if not a.startswith("-")]
+    remote = rest[0] if rest else "origin"
+    if "://" in remote or remote.startswith("git@"):
+        remote_url = remote
+    else:
+        probe = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "remote", "get-url", remote],
+            cwd=cwd, env=clean, capture_output=True, text=True, timeout=15,
+        )
+        remote_url = probe.stdout.strip() if probe.returncode == 0 else remote
+    parsed = urllib.parse.urlsplit(remote_url)
+    path = parsed.path.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    parts = [p for p in path.split("/") if p]
+    repo = f"{parts[-2]}/{parts[-1]}" if len(parts) >= 2 else ""
+    return remote_url, repo
+
+
 def _git(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None,
          timeout: int = 120) -> str:
     clean = {
@@ -72,9 +136,17 @@ def _git(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = 
     }
     if env:
         clean.update(env)
-    p = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args],
-                       cwd=cwd, env=clean, capture_output=True, text="-z" not in args,
-                       timeout=timeout)
+    push_target = _push_remote_target(args, cwd, clean)
+    if push_target is not None:
+        writeguard.check_git_push(push_target[0], push_target[1], caller="exhaustive_fix._git")
+    p = subprocess.run([
+        "git",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "credential.helper=",
+        "-c", "http.extraHeader=",
+        "-c", "http.followRedirects=false",
+        *args,
+    ], cwd=cwd, env=clean, capture_output=True, text="-z" not in args, timeout=timeout)
     if p.returncode:
         raise FixError(f"git {args[0]} failed: {os.fsdecode(p.stderr or p.stdout)[:240]}")
     output = os.fsdecode(p.stdout)
@@ -101,13 +173,30 @@ def _safe_path(raw: object) -> str:
     return raw
 
 
+def _checked_tree_path(tree: Path, rel: str, *, require_safe_path: bool = True) -> Path:
+    """Resolve `rel` inside `tree`, rejecting any symlink component or `.git` target."""
+    if require_safe_path:
+        _safe_path(rel)
+    elif not isinstance(rel, str) or not rel or rel.startswith(("/", "\\")) or ".." in Path(rel).parts:
+        raise FixError(f"unsafe tree path: {rel!r}")
+    root = tree.resolve()
+    cur = tree
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise FixError(f"refusing symlink path component in {rel!r}")
+    resolved = cur.resolve()
+    try:
+        rel_resolved = resolved.relative_to(root)
+    except ValueError as exc:
+        raise FixError(f"patch path escapes tree: {rel!r}") from exc
+    if any(part.casefold().rstrip(" .") == ".git" for part in rel_resolved.parts):
+        raise FixError(f"repository metadata cannot be accessed: {rel!r}")
+    return resolved
+
+
 def _write_file(tree: Path, rel: str, content: str) -> None:
-    target = tree / rel
-    if target.is_symlink():
-        raise FixError(f"refusing symlink patch path {rel!r}")
-    resolved = target.resolve()
-    if not str(resolved).startswith(str(tree.resolve()) + os.sep):
-        raise FixError(f"patch path escapes tree: {rel!r}")
+    resolved = _checked_tree_path(tree, rel)
     resolved.parent.mkdir(parents=True, exist_ok=True)
     resolved.write_text(content, encoding="utf-8")
 
@@ -215,12 +304,9 @@ def _model_patch(config: RepoConfig, reviewed_head: str,
     if dirty.strip():
         raise FixError("finding sources have uncommitted changes at the reviewed head")
     for path in sorted(paths):
-        target = tree / path
-        if target.is_symlink() or not target.is_file():
+        resolved = _checked_tree_path(tree, path)
+        if not resolved.is_file():
             raise FixError(f"finding source is not a regular file: {path}")
-        resolved = target.resolve()
-        if not str(resolved).startswith(str(tree.resolve()) + os.sep):
-            raise FixError(f"finding source escapes repository: {path}")
         try:
             content = resolved.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
@@ -279,10 +365,10 @@ def _assert_index_matches_worktree(tree: Path, paths: set[str]) -> None:
 def _source_hashes(tree: Path, paths: set[str]) -> dict[str, str]:
     result = {}
     for path in sorted(paths):
-        target = tree / path
-        if target.is_symlink() or not target.is_file():
+        resolved = _checked_tree_path(tree, path, require_safe_path=False)
+        if not resolved.is_file():
             raise FixError("tested source is missing or is a symlink")
-        result[path] = hashlib.sha256(target.read_bytes()).hexdigest()
+        result[path] = hashlib.sha256(resolved.read_bytes()).hexdigest()
     return result
 
 
@@ -342,7 +428,7 @@ def _primary(config: RepoConfig) -> tuple[str, ForgeBinding]:
 
 
 def _is_github(binding: ForgeBinding) -> bool:
-    return urllib.parse.urlsplit(binding.api_base).hostname in {"api.github.com", "github.com"}
+    return forge_urls.is_github_base(binding.api_base)
 
 
 @contextlib.contextmanager
@@ -382,9 +468,11 @@ class _Forge:
             data=json.dumps(data).encode() if data is not None else None,
             headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=30) as response:
-                body = response.read().decode()
+            with _urlopen(req, timeout=30) as response:
+                body = _bounded_read(response).decode()
                 return json.loads(body) if body else {}
+        except FixError:
+            raise
         except urllib.error.HTTPError as exc:
             raise FixError(f"forge {method} {path}: HTTP {exc.code}") from exc
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
@@ -422,6 +510,7 @@ class _Forge:
 
     def pages(self, path: str, field: str | None = None) -> list[dict]:
         rows = []
+        short_page = 100 if self.github else 50
         for page in range(1, 101):
             param = "per_page" if self.github else "limit"
             value = self.call("GET", path + ("&" if "?" in path else "?")
@@ -430,7 +519,7 @@ class _Forge:
             if not isinstance(batch, list) or any(not isinstance(row, dict) for row in batch):
                 raise FixError("forge paginated response is malformed")
             rows.extend(batch)
-            if len(batch) < 100:
+            if not batch or len(batch) < short_page:
                 if field and value.get("total_count") != len(rows):
                     raise FixError("forge paginated enumeration changed or is incomplete")
                 return rows
@@ -555,6 +644,7 @@ class _Forge:
         COMPLETELY (transport error, non-list page, 20-page cap): partial
         evidence never authorizes a merge, so the caller fails closed."""
         rows: list[dict] = []
+        short_page = 100 if self.github else 50
         for page in range(1, 21):
             param = "per_page" if self.github else "limit"
             value = self.call(
@@ -562,7 +652,7 @@ class _Forge:
             if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
                 return None
             rows.extend(value)
-            if len(value) < 100:
+            if not value or len(value) < short_page:
                 return rows
         return None
 
@@ -607,9 +697,16 @@ def fetch_merged_head(repo: Path, config: RepoConfig, merged_head: str) -> None:
 
 def _receipt(path: Path, result: dict) -> None:
     path.mkdir(parents=True, exist_ok=True)
-    tmp = path / ("." + _RECEIPT + ".tmp")
-    tmp.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path / _RECEIPT)
+    fd, tmp_name = tempfile.mkstemp(prefix="." + _RECEIPT + ".", suffix=".tmp", dir=path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(result, sort_keys=True, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path / _RECEIPT)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def _prepared_patch(config, reviewed_head, findings, repo, evidence_dir, test_command=None):
@@ -649,6 +746,8 @@ def _protected_decision(forge, config: RepoConfig, number: int, head: str):
     """
     try:
         files = forge.changed_files(config.repo, number)
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception:  # noqa: BLE001 — unreadable changed-file list = fail closed
         files = None
     return mergepolicy.decide(repo=config.repo, pr=number, head=head,
@@ -949,6 +1048,8 @@ def attempt_fix_with_regression_pin(
             result["phase"] = "merged"
             _receipt(evidence_dir, result)
             return result
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # containment: credentials are already unwound
         result = {**result, "status": "pending" if result.get("phase") == "merging" else "error",
                   "reason": str(exc)[:300]}

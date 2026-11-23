@@ -36,6 +36,8 @@ from . import fixlane, gatekeeper, renderer, state
 from .config import RepoConfig
 from .forges import ForgeAdapter, ForgeError, adapter_for
 from .models import CycleReport  # CycleReport moved to models (L6 split)
+from .telemetry import TelemetryCustodyError
+from .writeguard import OutOfBoundsWrite
 # sweep family moved to engine_omni (L6 split); run_cycle calls the steps,
 # the aliased names stay re-exported because the tests import them from here
 from .engine_omni import (REVIEW_BUDGET_S, ShadowSink, _ci_watch_step,
@@ -88,6 +90,8 @@ def _mirror_shas(mirrors: list[ForgeAdapter], repo: str, report: CycleReport) ->
     for m in mirrors:
         try:
             shas |= {pr.head_sha for pr in m.list_open_prs(repo)}
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:  # mirror degrade law
 
             report.mirror_degraded += 1
@@ -364,7 +368,7 @@ def _fix_lane(
         if deadline is not None and time.monotonic() >= deadline:
             report.alerts.append(f"#{pr.number}: fix work deferred — cycle deadline reached")
             return
-        depth = int(pr_state.get("fix_depth", 0))
+        depth = max(0, int(pr_state.get("fix_depth", 0)))
         try:
             blocked = fixlane.fix_allowed(pr, config, depth)
         except fixlane.FixLaneBlocked as exc:
@@ -375,10 +379,12 @@ def _fix_lane(
             body = fixlane.escalate(pr, [f], blocked)
             primary.create_comment(config.repo, pr.number, body)
             report.fix_escalations += 1
-            pr_state["pending_fixes"].pop(0)
+            if pr_state["pending_fixes"]:
+                pr_state["pending_fixes"].pop(0)
             continue
         if not _fix_freshness_gate(primary, config, f, None if post_merge else pr.head_sha):
-            pr_state["pending_fixes"].pop(0)
+            if pr_state["pending_fixes"]:
+                pr_state["pending_fixes"].pop(0)
             continue
         if deadline is not None and time.monotonic() >= deadline:
             report.alerts.append(f"#{pr.number}: fix work deferred — cycle deadline reached")
@@ -386,13 +392,16 @@ def _fix_lane(
         report.fix_attempts += 1
         try:
             result = executor.attempt_fix(pr, f, config, depth_used=depth)
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:  # noqa: BLE001 — unexpected escape past the
             # containment belts must not lose the pending entry: it stays
             # queued and is re-derived next cycle (entries rebuild per lane).
             report.alerts.append(f"#{pr.number}: fix attempt crashed, entry kept: {type(exc).__name__}")
             report.fix_failures += 1
             continue
-        pr_state["pending_fixes"].pop(0)
+        if pr_state["pending_fixes"]:
+            pr_state["pending_fixes"].pop(0)
         status = result.get("status")
         if status == "pr_opened":
             report.fix_prs_opened += 1
@@ -415,12 +424,17 @@ def _fix_lane(
 def _resume_fix_lane(pr, config, primary, st, report, run_fixes, deadline, *, post_merge=False):
     """Resume only unattempted fixes; a completed review stays completed.
 
-    Returns "gated-off" when the fix lane is structurally unable to run
-    (run_fixes=False, fix.enabled=false, shadow, or a non-GitHub primary —
-    the Forgejo cutover shape), "dropped" when a stale/malformed record was
-    cleared, and "attempted" when the lane actually executed for this PR."""
-    if not (run_fixes and config.fix.enabled and not config.shadow and primary.name == "github"):
+    Returns "shadow" in shadow mode, "gated-off" when the fix lane is
+    structurally disabled (fix.enabled=false or non-GitHub primary),
+    "skipped-no-flag" when fix.enabled=true but --fixes was not passed on this
+    run, "dropped" when a stale/malformed record was cleared, and "attempted"
+    when the lane actually executed for this PR."""
+    if config.shadow:
+        return "shadow"
+    if not config.fix.enabled or primary.name != "github":
         return "gated-off"
+    if not run_fixes:
+        return "skipped-no-flag"
     rec = st["prs"].get(str(pr.number), {})
     if rec.get("pending_fix_sha") != pr.head_sha:
         rec.pop("pending_fixes", None)
@@ -455,6 +469,8 @@ def _poll_fix_merges(config: RepoConfig, primary: ForgeAdapter, report: CycleRep
         # authorship against it — a missing identity fails every merge closed.
         merged = executor.check_and_merge_own_prs(config, primary.bot_login, deadline=deadline)
         report.fix_prs_merged += len(merged)  # Sol audit: was int += list
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # merge scan must not kill the cycle
         log.warning("merge scan failed for %s: %s", config.repo, exc)
         report.alerts.append("owned fix merge scan unavailable — will retry")

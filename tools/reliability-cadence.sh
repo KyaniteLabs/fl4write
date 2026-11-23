@@ -23,9 +23,15 @@ RUNS=5; MIN_DET=0.93; DRY_RUN_FILE=""; SERVING_HOST=""; SERVING_HOST_GIVEN=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --quick) RUNS=3; MIN_DET=0.80; shift ;;
-    --dry-run) DRY_RUN_FILE="$2"; shift 2 ;;
-    --serving-host) SERVING_HOST="$2"; SERVING_HOST_GIVEN=1; shift 2 ;;
-    *) shift ;;
+    --dry-run)
+      [ $# -ge 2 ] || { echo "ERROR: --dry-run requires a file path" >&2; exit 2; }
+      DRY_RUN_FILE="$2"; shift 2 ;;
+    --serving-host)
+      [ $# -ge 2 ] || { echo "ERROR: --serving-host requires a value" >&2; exit 2; }
+      SERVING_HOST="$2"; SERVING_HOST_GIVEN=1; shift 2 ;;
+    *)
+      echo "ERROR: unknown option: $1" >&2
+      exit 2 ;;
   esac
 done
 OUT_DIR="$OUT_BASE/run-$STAMP"
@@ -128,7 +134,7 @@ if state.get('unavailable'):
 print(json.dumps({'status': 'ok', 'boot_id': state['runtime']['boot_id'],
                    'pid': state['runtime']['pid']}, indent=2))
 " "${SERVING_HOST}" "$BEFORE_STATE_FILE"
-echo "Before state captured: $(python3 -c "import json; d=json.load(open('$BEFORE_STATE_FILE')); print(d['runtime']['boot_id'], d['runtime']['pid'])")"
+echo "Before state captured: $(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print(d["runtime"]["boot_id"], d["runtime"]["pid"])' "$BEFORE_STATE_FILE")"
 
 # --- RUN MEASUREMENT ---
 # Cycle-3: --quick runs only 3 repeats, where one divergent run already
@@ -160,7 +166,7 @@ if state.get('unavailable'):
 print(json.dumps({'status': 'ok', 'boot_id': state['runtime']['boot_id'],
                    'pid': state['runtime']['pid']}, indent=2))
 " "${SERVING_HOST}" "$AFTER_STATE_FILE"
-echo "After state captured: $(python3 -c "import json; d=json.load(open('$AFTER_STATE_FILE')); print(d['runtime']['boot_id'], d['runtime']['pid'])")"
+echo "After state captured: $(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print(d["runtime"]["boot_id"], d["runtime"]["pid"])' "$AFTER_STATE_FILE")"
 
 # --- BUILD RECEIPT ROW with proper before/after binding ---
 TREND_PATH="$OUT_BASE/trend.jsonl"

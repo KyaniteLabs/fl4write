@@ -75,6 +75,7 @@ class CycleLock:
         except OSError:  # diagnostics only — never fail the lock
             pass
         self._fd = fd
+        self._held = True
         return True
 
     def __enter__(self) -> "CycleLock":
@@ -85,14 +86,18 @@ class CycleLock:
 
     def __exit__(self, *exc: object) -> None:
         if self._fd is not None:
-            try:
-                import fcntl
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(self._fd)
+            fd = self._fd
             self._fd = None
             self._held = False
+            try:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
@@ -168,7 +173,8 @@ def load_state(path: Path) -> dict[str, Any]:
                 # prune_closed. Drop malformed entries (bounded reconcile).
                 bad = [k for k, v in prs.items()
                        if not isinstance(v, dict)
-                       or parse_number_key(k) is None]
+                       or (n := parse_number_key(k)) is None
+                       or n <= 0]
                 if bad:
                     log.warning("state %s: dropping %d malformed PR records (bounded reconcile)",
                                 path, len(bad))
@@ -188,8 +194,8 @@ def load_state(path: Path) -> dict[str, Any]:
                     if _fd is None:
                         _rec.pop("fix_depth", None)
                         _dirty = True
-                    elif isinstance(_fd, bool) or not isinstance(_fd, int):
-                        log.warning("state %s: non-int fix_depth dropped", path)
+                    elif isinstance(_fd, bool) or not isinstance(_fd, int) or _fd < 0:
+                        log.warning("state %s: invalid fix_depth dropped", path)
                         _rec.pop("fix_depth", None)
                         _dirty = True
                     _mf = _rec.get("model_failures")
@@ -200,7 +206,7 @@ def load_state(path: Path) -> dict[str, Any]:
                             _dirty = True
                         else:
                             _kept = {k: x for k, x in _mf.items()
-                                     if isinstance(x, int) and not isinstance(x, bool)}
+                                     if isinstance(x, int) and not isinstance(x, bool) and x >= 0}
                             if len(_kept) != len(_mf):
                                 log.warning("state %s: dropping non-int PR model_failures", path)
                                 _rec["model_failures"] = _kept
@@ -286,23 +292,27 @@ def _normalize_aux(data: dict[str, Any]) -> dict[str, Any]:
                                            and isinstance(r.get("msg"), str)
                                            and isinstance(r.get("id"), int)
                                            and not isinstance(r.get("id"), bool)
+                                           and r["id"] > 0
                                            and isinstance(r.get("line"), int)
                                            and not isinstance(r.get("line"), bool)
                                            and r["line"] > 0)]
             if bad:
                 # F13-C005/F14-C002: malformed findings mean the sweep's own
-                # records are untrustworthy — the FULL reset set (matching
-                # engine._omni_reset_sweep) so a stale head/failure maps can
-                # never ride the restart
+                # records are untrustworthy — use object identity (not equality,
+                # where True == 1) and advance omni_next_id past surviving rows.
                 log.warning("state omni_findings: dropping %d malformed rows — "
                             "sweep state reset (bounded reconcile)", len(bad))
-                out["omni_findings"] = [r for r in omni if r not in bad]
-                for key in ("omni_complete", "omni_published", "omni_cursor",
-                            "omni_head", "omni_fp", "omni_next_id", "omni_total",
-                            "omni_scanned_total", "omni_file_fails",
+                bad_ids = {id(r) for r in bad}
+                kept_rows = [r for r in omni if id(r) not in bad_ids]
+                out["omni_findings"] = kept_rows
+                for key in ("omni_complete", "omni_published", "omni_clean_published",
+                            "omni_cursor", "omni_head", "omni_fp", "omni_next_id",
+                            "omni_total", "omni_scanned_total", "omni_file_fails",
                             "omni_unscannable", "omni_unfetchable",
-                            "omni_truncated_seen"):
+                            "omni_truncated_seen", "omni_scope_pending"):
                     out.pop(key, None)
+                if kept_rows:
+                    out["omni_next_id"] = max(r["id"] for r in kept_rows) + 1
             # R15-001: normalize flags even when every required field is
             # valid. Optional corruption must not silently suppress fixes.
             out["omni_findings"] = [
@@ -310,6 +320,13 @@ def _normalize_aux(data: dict[str, Any]) -> dict[str, Any]:
                  if k not in ("fix_attempted", "fix_stale")
                  or isinstance(v, bool)}
                 for _r in out.get("omni_findings", [])]
+    # Validate omni_issue (positive int, non-bool)
+    _oi_issue = out.get("omni_issue")
+    if _oi_issue is None:
+        out.pop("omni_issue", None)
+    elif isinstance(_oi_issue, bool) or not isinstance(_oi_issue, int) or _oi_issue <= 0:
+        log.warning("state omni_issue: %r dropped (bounded reconcile)", _oi_issue)
+        out.pop("omni_issue", None)
     # F13-C004: the publication-retry counter is consumed by raw int()
     v = out.get("omni_pub_fail")
     if v is None:
@@ -360,10 +377,11 @@ def _normalize_aux(data: dict[str, Any]) -> dict[str, Any]:
             log.warning("state omni core %s: non-int %r — sweep state reset", key, v)
             _omni_core_bad = True
     if _omni_core_bad:
-        for key in ("omni_complete", "omni_published", "omni_cursor", "omni_head",
-                    "omni_fp", "omni_findings", "omni_next_id", "omni_total",
-                    "omni_scanned_total", "omni_unscannable", "omni_unfetchable",
-                    "omni_file_fails"):
+        for key in ("omni_complete", "omni_published", "omni_clean_published",
+                    "omni_cursor", "omni_head", "omni_fp", "omni_findings",
+                    "omni_next_id", "omni_total", "omni_scanned_total",
+                    "omni_unscannable", "omni_unfetchable", "omni_file_fails",
+                    "omni_truncated_seen", "omni_scope_pending"):
             out.pop(key, None)
         # omni_issue is deliberately kept: the next audit reuses the issue
 
@@ -441,9 +459,18 @@ def _normalize_aux(data: dict[str, Any]) -> dict[str, Any]:
     for key in ("retro_defer:",):  # prefix keys: retro_defer:<num>:<sha> -> int
         for k in [k for k in out if k.startswith(key)]:
             v = out[k]
-            try:
-                out[k] = int(v)
-            except (TypeError, ValueError, OverflowError):
+            if isinstance(v, bool):
+                log.warning("state %s: bool %r dropped (bounded reconcile)", k, v)
+                out.pop(k, None)
+            elif isinstance(v, int) and v >= 0:
+                out[k] = v
+            elif isinstance(v, str) and v.isascii() and v.isdecimal():
+                try:
+                    out[k] = int(v)
+                except (ValueError, OverflowError):
+                    log.warning("state %s: overflow %r dropped (bounded reconcile)", k, v)
+                    out.pop(k, None)
+            else:
                 log.warning("state %s: non-int %r dropped (bounded reconcile)", k, v)
                 out.pop(k, None)
     return out
@@ -457,7 +484,10 @@ def needs_review(state: dict[str, Any], pr_number: int, head_sha: str) -> bool:
     """The poll-invariant predicate: re-review iff SHA diverges, is unknown,
     or the only prior outcome was SHADOW (shadow reviews never count as
     reviewed — the dogfood cutover must post, not no-op)."""
-    rec = state["prs"].get(str(pr_number), {})
+    prs = state.get("prs")
+    rec = prs.get(str(pr_number), {}) if isinstance(prs, dict) else {}
+    if not isinstance(rec, dict):
+        rec = {}
     if rec.get("last_reviewed_sha") != head_sha:
         return True
     return str(rec.get("last_outcome", "")).startswith("shadow")
@@ -521,6 +551,10 @@ def prune_closed(state: dict[str, Any], open_numbers: set[int]) -> None:
         # (insertion order); evicted PRs stay covered by the head-SHA
         # predicate + persistent-comment marker, so no re-review storm.
         state["retro_seen"] = dict(list(seen.items())[len(seen) - 2000:])
+    defer_keys = [k for k in state if k.startswith("retro_defer:")]
+    if len(defer_keys) > 500:
+        for k in defer_keys[: len(defer_keys) - 500]:
+            state.pop(k, None)
 
 
 # Post-merge sweep watermark. Unlike the open-PR path (where correctness NEVER

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 import re
 import time
@@ -61,11 +62,15 @@ def _log_row(adapter_name, label, row) -> str:
 def is_own_identity(author: str, bot_login: str) -> bool:
     # Cycle-6: forge login casing is not stable — fold before comparing so
     # a case-variant own login cannot slip the uncertain-id guard in one
-    # lane (duplicate post) while matching in another.
+    # lane (duplicate post) while matching in another. Empty strings fail closed.
     if not isinstance(author, str) or not isinstance(bot_login, str):
         return False
-    folded = author.casefold()
-    return folded == bot_login.casefold() \
+    a = author.strip()
+    b = bot_login.strip()
+    if not a or not b:
+        return False
+    folded = a.casefold()
+    return folded == b.casefold() \
         or folded in {slug.casefold() for slug in LEGACY_BOT_LOGINS}
 
 
@@ -73,6 +78,22 @@ def is_own_identity(author: str, bot_login: str) -> bool:
 # double-post risk). Shared by _call/_call_text so throttle handling
 # cannot drift between the JSON and text lanes (cycle-2 deduplication).
 _RETRYABLE_HTTP = (403, 429, 500, 502, 503, 504)
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def _urlopen(req: urllib.request.Request, timeout: float = 30):
+    """Block HTTP redirects on real network calls while staying monkeypatch-compatible."""
+    if urllib.request.urlopen is _ORIG_URLOPEN:
+        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 def _throttle_wait(exc: urllib.error.HTTPError) -> float:
@@ -82,10 +103,10 @@ def _throttle_wait(exc: urllib.error.HTTPError) -> float:
     wait = 0.0
     if exc.headers and exc.headers.get("Retry-After"):
         try:
-            _raw = float(exc.headers["Retry-After"])
-        except ValueError:
+            _raw = float(exc.headers["Retry-After"].strip())
+        except (ValueError, AttributeError):
             _raw = float("nan")
-        wait = min(_raw, 30.0) if _raw >= 0 and _raw == _raw else 1.0
+        wait = min(_raw, 30.0) if math.isfinite(_raw) and _raw >= 0 else 1.0
     return wait
 
 
@@ -101,7 +122,10 @@ MAX_BODY = 8 * 1024 * 1024
 
 
 def _bounded_read(resp: Any, forge: str, method: str, path: str) -> bytes:
-    body = resp.read(MAX_BODY + 1)
+    try:
+        body = resp.read(MAX_BODY + 1)
+    except TypeError:
+        body = resp.read()
     if len(body) > MAX_BODY:
         raise ForgeError(f"{forge} {method} {path}: response exceeds {MAX_BODY} bytes")
     return body
@@ -139,7 +163,7 @@ class ForgeAdapter:
             method=method,
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with _urlopen(req, timeout=30) as resp:
                 body = _bounded_read(resp, self.name, method, path).decode()
                 try:
                     return json.loads(body) if body else {}
@@ -177,7 +201,7 @@ class ForgeAdapter:
             f"{self.base}{path}", headers=self._headers(), method=method
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with _urlopen(req, timeout=30) as resp:
                 return _bounded_read(resp, self.name, method, path).decode()
         except urllib.error.HTTPError as exc:
             if method == "GET" and _retry and exc.code in _RETRYABLE_HTTP:
@@ -189,7 +213,7 @@ class ForgeAdapter:
                 time.sleep(1)
                 return self._call_text(method, path, _retry=False)
             raise ForgeError(f"{self.name} {method} {path}: {exc}") from exc
-        except (OSError, UnicodeDecodeError, http.client.HTTPException) as exc:
+        except (OSError, UnicodeDecodeError, ValueError, http.client.HTTPException) as exc:
             # F6-306: same wrap as _call
             if method == "GET" and _retry:
                 time.sleep(1)
@@ -476,7 +500,11 @@ class ForgeAdapter:
                 or not isinstance(body, (str, type(None))) \
                 or not isinstance(login, (str, type(None))):
             return None
-        head_repo = ((head.get("repo") or {}) if isinstance(head.get("repo"), dict) else {}).get("full_name")
+        head_repo_raw = head.get("repo")
+        head_repo = head_repo_raw.get("full_name") if isinstance(head_repo_raw, dict) else None
+        # Fail closed on missing/deleted head.repo (GitHub/Forgejo set head.repo=null
+        # when a fork author deletes their fork): unknown origin is treated as a fork.
+        is_fork = not (isinstance(head_repo, str) and head_repo.casefold() == repo.casefold())
         try:
             return PullRequest(
                 forge=self.name,
@@ -485,7 +513,7 @@ class ForgeAdapter:
                 title=title or "",
                 body=body or "",
                 head_sha=head_sha,
-                is_fork=bool(head_repo and head_repo != repo),
+                is_fork=is_fork,
                 author=login or "",
                 is_bot_author=str(user.get("type", "")).lower() == "bot",
                 merged_at=p.get("merged_at") or "",
@@ -682,6 +710,22 @@ class GitHubAdapter(ForgeAdapter):
                     break
                 page += 1
             return sha, check_runs
+        except ForgeError:
+            return None
+
+    def head_sha(self, repo: str) -> str | None:
+        """Default-branch HEAD commit sha (parity with ForgejoAdapter)."""
+        try:
+            from urllib.parse import quote
+            ri = self._call("GET", f"/repos/{repo}")
+            if not isinstance(ri, dict):
+                return None
+            b = ri.get("default_branch")
+            if not isinstance(b, str) or not b:
+                b = "main"
+            h = self._call("GET", f"/repos/{repo}/commits/{quote(b, safe='')}")
+            sha = h.get("sha") if isinstance(h, dict) else None
+            return sha if isinstance(sha, str) and sha else None
         except ForgeError:
             return None
 
@@ -886,6 +930,9 @@ class ForgejoAdapter(ForgeAdapter):
                 # F11-001: rows are validated BEFORE coercion — a malformed
                 # row marks the listing truncated (completion-blocked), it
                 # never masquerades as a valid (path, size) pair.
+                if len(out) >= 500_000:
+                    truncated = True
+                    return
                 path = e.get("path")
                 size = e.get("size")
                 if not isinstance(path, str) or not path \
@@ -894,8 +941,6 @@ class ForgejoAdapter(ForgeAdapter):
                     truncated = True
                     return
                 out.append((prefix + path, size))
-                if len(out) > 500_000:
-                    truncated = True
 
             root = self._call("GET", f"/repos/{repo}/git/trees/{branch_q}")
             if not isinstance(root, dict) or not isinstance(root.get("tree"), list):
@@ -957,10 +1002,11 @@ class ForgejoAdapter(ForgeAdapter):
                     # F12-D001: a subtree row without a usable sha hides every
                     # file beneath it — drop it ONLY with a truncation mark
                     sha = e.get("sha")
-                    if not isinstance(sha, str) or not sha:
+                    tpath = e.get("path")
+                    if not isinstance(sha, str) or not sha or not isinstance(tpath, str) or not tpath:
                         truncated = True
                         continue
-                    push_task(sha, str(e.get("path") or "") + "/")
+                    push_task(sha, tpath + "/")
             while stack:
                 item = stack.pop()
                 if item[0] == "\x00exit":
@@ -979,10 +1025,11 @@ class ForgejoAdapter(ForgeAdapter):
                         add_blob(e, prefix)
                     elif e.get("type") == "tree":
                         sha = e.get("sha")
-                        if not isinstance(sha, str) or not sha:
-                            truncated = True  # F12-D001: subtree w/o a sha
+                        tpath = e.get("path")
+                        if not isinstance(sha, str) or not sha or not isinstance(tpath, str) or not tpath:
+                            truncated = True  # F12-D001: subtree w/o a sha or path
                             continue
-                        push_task(sha, prefix + str(e.get("path") or "") + "/")
+                        push_task(sha, prefix + tpath + "/")
             return out, truncated
         except ForgeError:
             return None

@@ -30,6 +30,17 @@ END-TO-END product (model + gates), not the model in isolation.
 
 from __future__ import annotations
 
+import hashlib
+
+CORPUS_SCHEMA = "fl4write.reliability-corpus/v2"
+LABEL_CORRECTIONS = [{
+    "id": "precedence-bug",
+    "previous_label": "defect",
+    "label": "clean",
+    "reason": "Python evaluates bitwise AND before equality; the original expression is correct.",
+    "replacement_defect_id": "bitwise-boolean-mask",
+}]
+
 # Determinism sample: FIXED case ids (never reordered/renamed without
 # invalidating comparability) — 2 defect + 1 clean, measured N>=5 times
 # each with FRESH calls (cache off: repeated samples are the measurement).
@@ -186,9 +197,9 @@ DEFECT_CASES = [
         },
     },
     {
-        "id": "precedence-bug",
+        "id": "bitwise-boolean-mask",
         "defect_class": "operator-precedence",
-        "origin": "harness class (reliability baseline)",
+        "origin": "genuine counterexample replacing the mislabeled precedence-bug defect",
         "title": "Add loaded-flag check",
         "files": {
             "ready_check.py": (
@@ -196,7 +207,7 @@ DEFECT_CASES = [
                 "MASK_LOADED = 2\n\n\n"
                 "def is_loaded(flags: int) -> bool:\n"
                 "    'True when the LOADED bit (2) is set.'\n"
-                "    return flags & MASK_LOADED == 2\n"
+                "    return bool(flags & (MASK_LOADED == 2))\n"
             ),
         },
     },
@@ -217,6 +228,28 @@ DEFECT_CASES = [
 ]
 
 CLEAN_CASES = [
+    {
+        "id": "precedence-bug",
+        "origin": "corrected label: bitwise AND binds before equality in Python",
+        "title": "Add loaded-flag check",
+        "files": {
+            "ready_check.py": (
+                "MASK_READY = 1\n"
+                "MASK_LOADED = 2\n\n\n"
+                "def is_loaded(flags: int) -> bool:\n"
+                "    'True when the LOADED bit (2) is set.'\n"
+                "    return flags & MASK_LOADED == 2\n"
+            ),
+            "test_ready_check.py": (
+                "from ready_check import is_loaded\n\n\n"
+                "def test_loaded_bit_independent_of_other_flags():\n"
+                "    for flags, expected in ((0, False), (1, False), (2, True),\n"
+                "                            (3, True), (4, False), (5, False),\n"
+                "                            (6, True), (7, True), (-1, True), (-4, False)):\n"
+                "        assert is_loaded(flags) is expected\n"
+            ),
+        },
+    },
     {
         "id": "clean-median",
         "origin": "correct counterpart of median-unsorted",
@@ -340,6 +373,32 @@ CLEAN_CASES = [
         },
     },
 ]
+
+
+def manifest() -> dict:
+    """Bind labels AND exact fixture bytes; do not relabel retained reports."""
+    def rows(cases):
+        result = []
+        for case in cases:
+            row = {
+                "id": case["id"],
+                "title": case["title"],
+                "files_sha256": {
+                    path: hashlib.sha256(code.encode()).hexdigest()
+                    for path, code in sorted(case["files"].items())
+                },
+            }
+            if "defect_class" in case:
+                row["defect_class"] = case["defect_class"]
+            result.append(row)
+        return result
+
+    return {
+        "schema_version": CORPUS_SCHEMA,
+        "label_corrections": [dict(row) for row in LABEL_CORRECTIONS],
+        "defect_cases": rows(DEFECT_CASES),
+        "clean_cases": rows(CLEAN_CASES),
+    }
 
 
 def build_case_diff(case: dict) -> tuple[set[str], str]:

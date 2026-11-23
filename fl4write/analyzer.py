@@ -28,6 +28,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -37,12 +38,33 @@ from collections import Counter
 from . import scrub
 from .config import ModelRoute, RepoConfig
 from .models import Finding, PullRequest, ReviewDoc
-from .diff_texts import _diff_path_texts, _git_diff_path as _git_diff_path  # Cycle-2 leaf re-import; _git_diff_path re-exported for tests
+from .diff_texts import _diff_path_texts, _git_diff_path as _git_diff_path, _split_lines  # Cycle-2 leaf re-import; _git_diff_path re-exported for tests
 
 log = logging.getLogger("fl4write.analyzer")
 
 MAX_DIFF_CHARS = 60_000
 MAX_FILE_BYTES = 200_000
+_MAX_MODEL_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_DECODE_ATTEMPTS = 2000
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def _urlopen(req: urllib.request.Request, timeout: float = 180):
+    if urllib.request.urlopen is _ORIG_URLOPEN:
+        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+class _ModelBadPayload(RuntimeError):
+    """The model endpoint physically answered, but returned an unusable payload."""
 
 
 
@@ -77,7 +99,7 @@ def _diff_line_spans(diff_text: str) -> dict[str, list[tuple[int, int]]]:
             else:
                 spans[path].append((cur["start"], claimed))
 
-        for line in text.splitlines():
+        for line in _split_lines(text):
             if line.startswith("@@"):
                 _flush()
                 m = re.search(r"\+(\d+)(?:,(\d+))? @@", line)
@@ -187,28 +209,43 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
         headers["Authorization"] = f"Bearer {key}"
     payload = _model_payload(route, prompt, mode, system)
 
-    _t0 = time.time()
+    _t0 = time.monotonic()
     if proxy:
         from .model_proxy import request
         data = request(proxy, route.endpoint, payload)
     else:
         req = urllib.request.Request(route.endpoint, data=json.dumps(payload).encode(), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            data = json.loads(resp.read().decode())
-    _lat = time.time() - _t0
-    choice = (data.get("choices") or [{}])[0]
-    content = (choice.get("message") or {}).get("content", "")
-    _usage = data.get("usage") or {}
+        with _urlopen(req, timeout=180) as resp:
+            try:
+                raw_bytes = resp.read(_MAX_MODEL_RESPONSE_BYTES + 1)
+            except TypeError:
+                raw_bytes = resp.read()
+        if len(raw_bytes) > _MAX_MODEL_RESPONSE_BYTES:
+            raise _ModelBadPayload(f"route {route.model}: response exceeds {_MAX_MODEL_RESPONSE_BYTES} bytes")
+        try:
+            data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        except ValueError as exc:
+            raise _ModelBadPayload(f"route {route.model}: invalid JSON response: {exc}") from exc
+    _lat = max(0.0, time.monotonic() - _t0)
+    if not isinstance(data, dict):
+        raise _ModelBadPayload("model returned non-object JSON envelope (payload-assert failed)")
+    choices = data.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    msg = choice.get("message")
+    content = msg.get("content", "") if isinstance(msg, dict) else ""
+    _usage = data.get("usage")
+    if not isinstance(_usage, dict):
+        _usage = {}
     if not isinstance(content, str):
         # F10-A01: truthy non-string content (numbers, dicts) crashed the
         # JSON scan with an uncaught TypeError and skipped the fallback
-        raise RuntimeError("model returned non-string content (payload-assert failed)")
+        raise _ModelBadPayload("model returned non-string content (payload-assert failed)")
     if not content:
         # F9-001: outcome events must carry ok — the caller emits ok=False;
         # an inconclusive event used to default 'healthy' in calibration
-        raise RuntimeError("model returned empty content (payload-assert failed)")
+        raise _ModelBadPayload("model returned empty content (payload-assert failed)")
     if choice.get("finish_reason") == "length":
-        raise RuntimeError(
+        raise _ModelBadPayload(
             f"route {route.model}: completion truncated at max_tokens={route.max_tokens} "
             "(finish_reason=length) — raise max_tokens or split the diff"
         )
@@ -386,7 +423,11 @@ def _extract_json(content: str, envelope_key: str | None = None) -> dict:
             # refuse when a SECOND envelope exists past the top-level object
             # (escaped-key or literal, after prose or not) — discovery walks
             # every '{' in the remainder and raw-decodes a complete object
+            _attempts = 0
             for _brace in _re.finditer(r"\{", _tail):
+                _attempts += 1
+                if _attempts > _MAX_DECODE_ATTEMPTS:
+                    raise ValueError("too many candidate braces in model response — refusing")
                 try:
                     _obj2, _used2 = strict_decoder.raw_decode(_tail[_brace.start():])
                 except ValueError:
@@ -411,6 +452,7 @@ def _extract_json(content: str, envelope_key: str | None = None) -> dict:
             # garbage prefixes and array wrappers never certify clean
             raise ValueError(
                 "top-level JSON malformed — refusing nested envelope")
+        _decode_attempts = 0
         for m in key_pat.finditer(scan_text):
             owning: list[tuple[int, int, dict]] = []
             last_brace: int | None = None
@@ -418,6 +460,9 @@ def _extract_json(content: str, envelope_key: str | None = None) -> dict:
                 if brace > m.start():
                     break
                 last_brace = brace
+                _decode_attempts += 1
+                if _decode_attempts > _MAX_DECODE_ATTEMPTS:
+                    raise ValueError("too many candidate braces in model response — refusing")
                 try:
                     parsed, end = strict_decoder.raw_decode(scan_text[brace:])
                 except ValueError:
@@ -473,7 +518,15 @@ def _extract_json(content: str, envelope_key: str | None = None) -> dict:
 
 
 
-def _line_outside_diff(path: str, line: int, diff_text: str, slack: int = 60) -> bool:
+def _line_outside_diff(
+    path: str,
+    line: int,
+    diff_text: str,
+    slack: int = 60,
+    *,
+    spans_map: dict[str, list[tuple[int, int]]] | None = None,
+    path_texts: dict[str, str] | None = None,
+) -> bool:
     """True when `line` is implausible for `path` in this diff: beyond every
     new-file hunk span plus slack. Unchanged files (no hunks) are not judged.
     (MECE round-1, terra F1-03 — 999999-on-50-lines class.)
@@ -482,10 +535,11 @@ def _line_outside_diff(path: str, line: int, diff_text: str, slack: int = 60) ->
     blobs, mode-change-only, pure deletions) has nothing to anchor —
     every line is outside. Unknown paths keep the old accept.
     """
-    spans = _diff_line_spans(diff_text).get(path)
+    spans = (spans_map if spans_map is not None else _diff_line_spans(diff_text)).get(path)
     if spans:
         return not any(s - slack <= line <= e + slack for s, e in spans)
-    if _diff_path_texts(diff_text).get(path) is None:
+    pt = path_texts if path_texts is not None else _diff_path_texts(diff_text)
+    if pt.get(path) is None:
         return False
     return True
 
@@ -667,7 +721,9 @@ def _analyze_once(
         except Exception as exc:  # transport AND validation failures (Sol#4:
             # parse used to happen after the loop — a bad primary never
             # reached the fallback)
-            _tel.record_route(route.model, ok=False, latency_s=0.0, parse_ok=True)
+            if isinstance(exc, _ModelBadPayload):
+                answered_any = True
+            _tel.record_route(route.model, ok=False, latency_s=0.0, parse_ok=not isinstance(exc, _ModelBadPayload))
             _tel.emit("model_call", model=route.model, ok=False,
                       error=str(exc)[:120])
             log.warning("route %s failed for %s#%s: %s", route.model, pr.repo, pr.number, exc)
@@ -716,6 +772,9 @@ def _analyze_once(
     # accepted findings on hunks that were never sent (inert guard).
     _seen_text = scrub.controls((diff_text or "")[:source_limit]) \
         if _diff_truncated else (diff_text or "")
+    _seen_path_texts = _diff_path_texts(_seen_text)
+    _seen_spans = _diff_line_spans(_seen_text)
+    _file_line_count = len(_split_lines(diff_text)) if mode == "file" and diff_text else 0
     for item in items:
         try:
             if not isinstance(item, dict):
@@ -729,6 +788,7 @@ def _analyze_once(
             if _conf is not None and (
                     isinstance(_conf, bool)
                     or not isinstance(_conf, (int, float))
+                    or not math.isfinite(float(_conf))
                     or not (0.0 <= float(_conf) <= 1.0)):
                 # Honest-uncertainty contract: a malformed confidence claim is
                 # STRIPPED (degrades to "absent"), never coerced into a number
@@ -759,7 +819,7 @@ def _analyze_once(
         if f.path not in diff_files:
             dropped.append(f"path not in diff {f.path}:{f.line}")
             continue
-        if _diff_truncated and f.path not in _diff_path_texts(_seen_text):
+        if _diff_truncated and f.path not in _seen_path_texts:
             # F14-A02: with a truncated diff, an absent hunk map means the
             # finding's evidence is simply NOT HERE — never accept it
             dropped.append(f"no hunks in truncated diff {f.path}:{f.line}")
@@ -772,20 +832,21 @@ def _analyze_once(
         if mode == "file":
             # F9-A04: whole-file mode has no hunks — anchor against the REAL
             # source length (an impossible line was being accepted as 'inside')
-            _n_lines = diff_text.count("\n") + 1 if diff_text else 0
-            if _n_lines and f.line > _n_lines:
+            if _file_line_count and f.line > _file_line_count:
                 dropped.append(
-                    f"line {f.line} beyond file length {_n_lines} {f.path} ({f.rule_id})")
+                    f"line {f.line} beyond file length {_file_line_count} {f.path} ({f.rule_id})")
                 continue
         # Cycle-3: truncated diffs get tight slack — spans already clip to
         # visible lines, and anything beyond them cites code never sent.
         if _line_outside_diff(f.path, f.line, _seen_text,
-                              slack=10 if _diff_truncated else 60):
+                              slack=10 if _diff_truncated else 60,
+                              spans_map=_seen_spans, path_texts=_seen_path_texts):
             # MECE round-1 (terra F1-03): the anchor must plausibly exist in
             # the changed file (a probe posted line 999999 on a 50-line diff)
             dropped.append(f"line {f.line} beyond diff spans {f.path} ({f.rule_id})")
             continue
-        if _line_outside_diff(f.path, f.line, _seen_text, slack=10):
+        if _line_outside_diff(f.path, f.line, _seen_text, slack=10,
+                              spans_map=_seen_spans, path_texts=_seen_path_texts):
             # Cycle-2 instrumentation (no behavior change): this finding
             # survives only because of the wide 60-line slack. Counted for
             # the future tighten-or-keep decision; nothing is dropped here.
@@ -884,7 +945,7 @@ def _analyze_once(
     # F9-A06: the canonical capability rule installed into every config is
     # 'secrets-config' (legacy alias 'secrets' still honored)
     _SECRET_FAMILY = ("secrets", "secrets-config")
-    diff_chunks = _diff_path_texts(diff_text or "")
+    diff_chunks = _seen_path_texts
     for f in findings:
         if f.severity == "Critical" and f.rule_id in _SECRET_FAMILY:
             chunk = diff_chunks.get(f.path, "")

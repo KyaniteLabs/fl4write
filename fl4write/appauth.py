@@ -21,6 +21,7 @@ after 50 minutes if a process lives that long.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -37,6 +38,22 @@ KEY_PATH = Path.home() / ".sinter" / "forgejo" / "github-app-key.pem"
 # MITM must not OOM the cycle) — mirrors forges._bounded_read at API-JSON
 # scale. Oversize reads fail the call like any transport error.
 _MAX_API_BODY = 1024 * 1024
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def _urlopen(req: urllib.request.Request, timeout: float = 15):
+    """Block HTTP redirects on real network calls while staying monkeypatch-compatible."""
+    if urllib.request.urlopen is _ORIG_URLOPEN:
+        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 def _bounded_json_body(resp: Any, what: str) -> Any:
@@ -46,18 +63,25 @@ def _bounded_json_body(resp: Any, what: str) -> Any:
     return json.loads(raw.decode())
 
 
-# installation_id -> (token, minted_at, key_fingerprint). Tokens last 1h;
+# installation_id -> (token, minted_at_monotonic, key_fingerprint). Tokens last 1h;
 # 50min refresh margin. Scoped single-repo tokens share the cache under
 # ("scoped", id, repo, bot) keys. The fingerprint binds entries to the
 # signing key on disk (review follow-up): a key rotation or same-slug
 # App swap inside the TTL window invalidates instead of serving stale.
 _TOKEN_CACHE: dict = {}
+_CACHE_LOCK = threading.Lock()
 _TOKEN_TTL = 50 * 60
 
 
+def _read_key_bytes_and_fingerprint() -> tuple[bytes, str]:
+    import hashlib
+
+    raw = KEY_PATH.read_bytes()
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
 def _key_fingerprint() -> str:
-    """sha256 of the signing key, "" when unreadable (fail-open to mint:
-    a missing key fails loudly at _make_jwt, never serves foreign cache)."""
+    """sha256 of the signing key, "" when unreadable (fail-closed in _cache_hit)."""
     import hashlib
 
     try:
@@ -67,31 +91,43 @@ def _key_fingerprint() -> str:
 
 
 def _cache_hit(key: object) -> str | None:
-    entry = _TOKEN_CACHE.get(key)
+    with _CACHE_LOCK:
+        entry = _TOKEN_CACHE.get(key)
     if not entry or len(entry) != 3:
         return None
     token, minted, fingerprint = entry
-    if time.time() - minted >= _TOKEN_TTL:
+    if time.monotonic() - minted >= _TOKEN_TTL:
         return None
     if fingerprint != _key_fingerprint():
         return None
     return token
 
 
-def _make_jwt() -> str:
-    """Create a JWT signed with the app's private key (RS256)."""
+def _make_jwt_with_fingerprint() -> tuple[str, str]:
+    """Create a JWT signed with the app's private key (RS256) and return its key fingerprint."""
     import jwt  # PyJWT
 
-    private_key = KEY_PATH.read_text()
+    raw, fp = _read_key_bytes_and_fingerprint()
+    private_key = raw.decode("utf-8")
     now = int(time.time())
-    payload = {"iat": now - 60, "exp": now + 600, "iss": str(APP_ID)}
-    return jwt.encode(payload, private_key, algorithm="RS256")
+    payload = {"iat": now - 60, "exp": now + 540, "iss": str(APP_ID)}
+    return jwt.encode(payload, private_key, algorithm="RS256"), fp
+
+
+def _make_jwt() -> str:
+    """Create a JWT signed with the app's private key (RS256)."""
+    token, _ = _make_jwt_with_fingerprint()
+    return token
+
+
+def _valid_token(token: object) -> bool:
+    return (isinstance(token, str) and bool(token)
+            and all(0x20 < ord(c) < 0x7F for c in token))
 
 
 def _api(url: str, method: str = "GET") -> dict:
     jwt_token = _make_jwt()
     req = urllib.request.Request(
-
         url,
         method=method,
         headers={
@@ -99,9 +135,8 @@ def _api(url: str, method: str = "GET") -> dict:
             "Accept": "application/vnd.github+json",
         },
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-
-        return _bounded_json_body(resp, 'api')
+    with _urlopen(req, timeout=15) as resp:
+        return _bounded_json_body(resp, "api")
 
 
 def resolve_installation_id(repo: str) -> int:
@@ -129,6 +164,14 @@ def resolve_installation_id(repo: str) -> int:
             f"installation resolution for {repo}: malformed response envelope "
             f"({type(data).__name__})"
         )
+    account = data.get("account")
+    if isinstance(account, dict) and isinstance(account.get("login"), str):
+        expected_owner = repo.split("/", 1)[0].casefold()
+        if account["login"].casefold() != expected_owner:
+            raise RuntimeError(
+                f"installation resolution for {repo}: returned installation belongs to "
+                f"different account {account['login']!r}"
+            )
     iid = data.get("id")
     if isinstance(iid, bool) or not isinstance(iid, int) or iid <= 0:
         raise RuntimeError(
@@ -140,15 +183,16 @@ def resolve_installation_id(repo: str) -> int:
 def get_installation_token(repo: str | None = None) -> str:
     """Generate an installation token for the installation covering `repo`.
 
-    Without `repo`, falls back to the org installation (legacy behavior).
+    Without `repo` (None), falls back to the org installation (legacy behavior).
+    An explicit empty string fails closed via resolve_installation_id.
     """
-    installation_id = resolve_installation_id(repo) if repo else DEFAULT_INSTALLATION_ID
+    installation_id = resolve_installation_id(repo) if repo is not None else DEFAULT_INSTALLATION_ID
     hit = _cache_hit(installation_id)
     if hit is not None:
         return hit
     jwt_token = _make_jwt()
+    key_fp = _key_fingerprint()
     req = urllib.request.Request(
-
         f"https://api.github.com/app/installations/{installation_id}/access_tokens",
         method="POST",
         headers={
@@ -156,9 +200,8 @@ def get_installation_token(repo: str | None = None) -> str:
             "Accept": "application/vnd.github+json",
         },
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-
-        data = _bounded_json_body(resp, 'installation token')
+    with _urlopen(req, timeout=15) as resp:
+        data = _bounded_json_body(resp, "installation token")
     # F10-D006: envelope + non-empty-token validation BEFORE cache/export —
     # an empty token used to be cached and exported while the CLI still
     # selected fl4write[bot], producing unauthenticated app-identity ops
@@ -170,10 +213,10 @@ def get_installation_token(repo: str | None = None) -> str:
     # F14-D013 (reopened F10-D006): whitespace/control-bearing tokens are
     # unusable — "   " used to be cached and exported, failing auth for the
     # whole cache lifetime while the CLI still selected the bot identity
-    if not isinstance(token, str) or not token or token != token.strip() \
-            or any(ord(c) < 0x20 for c in token):
+    if not _valid_token(token):
         raise RuntimeError("app token response: unusable token — refusing to cache/export")
-    _TOKEN_CACHE[installation_id] = (token, time.time(), _key_fingerprint())
+    with _CACHE_LOCK:
+        _TOKEN_CACHE[installation_id] = (token, time.monotonic(), key_fp)
     return token
 
 
@@ -210,7 +253,7 @@ def get_repository_token(repo: str, bot_login: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise RuntimeError("invalid repository for scoped GitHub App token")
     installation_id = resolve_installation_id(repo)
-    cache_key = ("scoped", installation_id, repo, bot_login)
+    cache_key = ("scoped", installation_id, repo.casefold(), bot_login.casefold())
     hit = _cache_hit(cache_key)
     if hit is not None:
         return hit
@@ -218,25 +261,33 @@ def get_repository_token(repo: str, bot_login: str) -> str:
     # cached token was verified at mint, and bot_login joins the cache
     # key so cross-bot confusion still re-verifies. Saves 2 HTTPS calls
     # per cached repeat (verify + the resolve above stays: 1 call).
-    if verified_app_login() != bot_login:
+    if verified_app_login().casefold() != bot_login.casefold():
         raise RuntimeError("configured bot does not match the signing GitHub App")
     permissions = {"contents": "write", "pull_requests": "write", "issues": "write",
                    "actions": "read", "statuses": "read"}
+    jwt_token = _make_jwt()
+    key_fp = _key_fingerprint()
     req = urllib.request.Request(
         f"https://api.github.com/app/installations/{installation_id}/access_tokens",
         data=json.dumps({"repositories": [repo.split("/", 1)[1]],
                          "permissions": permissions}).encode(),
-        method="POST", headers={"Authorization": f"Bearer {_make_jwt()}",
-                                 "Accept": "application/vnd.github+json"},
+        method="POST", headers={"Authorization": f"Bearer {jwt_token}",
+                                 "Accept": "application/vnd.github+json",
+                                 "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=15) as response:
-        data = _bounded_json_body(response, 'scoped token')
-    token = data.get("token") if isinstance(data, dict) else None
-    repositories = data.get("repositories") if isinstance(data, dict) else None
-    if (not isinstance(token, str) or not token or token != token.strip()
-            or any(ord(c) < 0x20 for c in token)
-            or not isinstance(repositories, list) or len(repositories) != 1
-            or not isinstance(repositories[0], dict) or repositories[0].get("full_name") != repo
+    with _urlopen(req, timeout=15) as response:
+        data = _bounded_json_body(response, "scoped token")
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"GitHub App token scope could not be verified: malformed envelope ({type(data).__name__})"
+        )
+    token = data.get("token")
+    repositories = data.get("repositories")
+    full_name = repositories[0].get("full_name") if (
+        isinstance(repositories, list) and len(repositories) == 1 and isinstance(repositories[0], dict)
+    ) else None
+    if (not _valid_token(token)
+            or not isinstance(full_name, str) or full_name.casefold() != repo.casefold()
             or data.get("permissions") != permissions):
         # Cycle-6: EXACT grant match, not subset — a server returning extra
         # grants (e.g. administration:write) previously passed and widened
@@ -245,5 +296,6 @@ def get_repository_token(repo: str, bot_login: str) -> str:
         raise RuntimeError(
             "GitHub App token scope could not be verified: "
             f"got {data.get('permissions')!r}, want {permissions!r}")
-    _TOKEN_CACHE[cache_key] = (token, time.time(), _key_fingerprint())
+    with _CACHE_LOCK:
+        _TOKEN_CACHE[cache_key] = (token, time.monotonic(), key_fp)
     return token

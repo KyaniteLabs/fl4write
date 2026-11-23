@@ -21,8 +21,10 @@ import json
 import math
 import os
 import re
+import secrets
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,8 @@ from typing import Any
 from . import scrub as _scrub
 
 _STREAM: Path | None = None
+_STREAM_ENV: str | None = None
+_ROUTE_LOCK = threading.Lock()
 
 # --- custody sink (card t_dd1d922a) -----------------------------------------
 # The stream has TWO possible destinations, chosen by FL4WRITE_TELEMETRY:
@@ -67,6 +71,7 @@ _MAX_LINE = 32 * 1024
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,64}$")
 _PLAIN_RE = re.compile(r"^[A-Za-z0-9_.:@/+=-]{1,128}$")
+_KEY_IDENT_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}\Z")
 _SHA_KEYS = frozenset({"head", "base", "sha", "commit", "merge_sha",
                         "head_sha", "base_sha"})
 _PLAIN_KEYS = frozenset({"ts", "kind", "lane", "model", "route", "status",
@@ -117,6 +122,13 @@ def _sink_is_custody() -> bool:
     return _sink()[0] == "journald"
 
 
+def _scrub_key(key: str) -> str:
+    s = _scrub.controls(str(key))
+    if _KEY_IDENT_RE.fullmatch(s) and not _scrub._SECRET_PREFIX_RE.search(s):
+        return s
+    return _scrub.redact_credentials(_scrub.scrub(s))[:64]
+
+
 def _scrub_value(key: str, value: Any) -> Any:
     """Boundary scrub for one field value. Never raises."""
     if not isinstance(value, str):
@@ -129,49 +141,66 @@ def _scrub_value(key: str, value: Any) -> Any:
             return s
         if key == "repo" and _REPO_RE.match(s):
             return s
-        if key in _PLAIN_KEYS and _PLAIN_RE.match(s):
+        if key in _PLAIN_KEYS and _PLAIN_RE.match(s) and not _scrub._SECRET_PREFIX_RE.search(s):
             return s
-        if key == "cmd" and _CMD_RE.match(s):
+        if key == "cmd" and _CMD_RE.match(s) and not _scrub._SECRET_PREFIX_RE.search(s):
             return s
         return _scrub.redact_credentials(_scrub.scrub(s))
     except Exception:  # noqa: BLE001 — a scrub bug must not lose the record
         return "[unscrubbable]"
 
 
+def _scrub_nested(key: str, value: Any, depth: int = 0) -> Any:
+    if depth >= 6:
+        return _scrub_value(key, str(value))
+    if isinstance(value, dict):
+        return {_scrub_key(str(kk)): _scrub_nested(str(kk), vv, depth + 1)
+                for kk, vv in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_nested(key, x, depth + 1) for x in value]
+    return _scrub_value(key, value)
+
+
 def scrub_record(event: dict[str, Any]) -> dict[str, Any]:
-    """Apply the boundary scrub to every value of a record (recursively for
-    one level of dict/list, which is all the emitters use)."""
-    out: dict[str, Any] = {}
-    for k, v in event.items():
-        key = str(k)
-        if isinstance(v, dict):
-            out[key] = {str(kk): _scrub_value(str(kk), vv) for kk, vv in v.items()}
-        elif isinstance(v, (list, tuple)):
-            out[key] = [_scrub_value(key, x) for x in v]
-        else:
-            out[key] = _scrub_value(key, v)
-    return out
+    """Apply the boundary scrub recursively to every key and value of a record."""
+    return {
+        _scrub_key(str(k)): _scrub_nested(str(k), v, 1)
+        for k, v in event.items()
+    }
 
 
 def _serialize(event: dict[str, Any]) -> str:
-    """JSONL line, bounded. Truncation keeps the record (with a marker)
-    rather than dropping it: a truncated failure record still proves the
-    failure happened."""
+    """JSONL line, bounded and guaranteed valid single-line JSON."""
     line = json.dumps(event, default=str)
-    if len(line) > _MAX_LINE:
-        trimmed = {}
+    if len(line.encode("utf-8")) <= _MAX_LINE:
+        return line
+    for limit in (2000, 512, 128):
+        trimmed: dict[str, Any] = {}
         for k, v in event.items():
-            trimmed[k] = v if not isinstance(v, str) else v[:2000]
+            if isinstance(v, str):
+                trimmed[k] = v[:limit]
+            elif isinstance(v, (dict, list)):
+                trimmed[k] = json.dumps(v, default=str)[:limit]
+            else:
+                trimmed[k] = v
         trimmed["truncated"] = True
-        line = json.dumps(trimmed, default=str)[:_MAX_LINE]
-    return line
+        cand = json.dumps(trimmed, default=str)
+        if len(cand.encode("utf-8")) <= _MAX_LINE:
+            return cand
+    minimal = {
+        "ts": str(event.get("ts", ""))[:64],
+        "kind": str(event.get("kind", "unknown"))[:64],
+        "truncated": True,
+    }
+    return json.dumps(minimal)
 
 
 def _send_journald(ident: str, line: str) -> None:
     """Append one MESSAGE to the journal. Raises on failure — journald is
     the only writable path, and a closed socket means no record."""
+    safe_line = line.replace("\r", " ").replace("\n", " ")
     payload = ("SYSLOG_IDENTIFIER=%s\nPRIORITY=6\nMESSAGE=%s\n"
-               % (ident, line)).encode("utf-8", "replace")
+               % (ident, safe_line)).encode("utf-8", "replace")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     try:
         sock.settimeout(2.0)
@@ -190,26 +219,26 @@ def _write_line(line: str) -> None:
 
 
 def _path() -> Path:
-    global _STREAM
-    if _STREAM is None:
-        _STREAM = Path(os.environ.get(
-            "FL4WRITE_TELEMETRY",
-            Path.home() / ".fl4write" / "telemetry.jsonl",
-        ))
-        # Cycle-1 fix: the stream path is env-controlled. Refuse values
-        # that could redirect appends into a repo's .git directory (e.g. a
-        # hook overwrite) or non-log destinations; fall back to default.
-        try:
-            ok_suffix = _STREAM.suffix in {".jsonl", ".log", ".ndjson"}
-            ok_parts = ".git" not in _STREAM.parts
-        except Exception:  # noqa: BLE001 — unparseable path is unsafe
-            ok_suffix, ok_parts = False, False
-        if not (ok_suffix and ok_parts):
-            _STREAM = Path.home() / ".fl4write" / "telemetry.jsonl"
-        try:
-            _STREAM.parent.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
+    global _STREAM, _STREAM_ENV
+    env_val = os.environ.get("FL4WRITE_TELEMETRY")
+    if _STREAM is not None and (_STREAM_ENV is None or env_val == _STREAM_ENV):
+        return _STREAM
+    candidate = Path(env_val) if env_val else Path.home() / ".fl4write" / "telemetry.jsonl"
+    try:
+        resolved = candidate.resolve(strict=False)
+        ok_suffix = candidate.suffix in {".jsonl", ".log", ".ndjson"}
+        ok_parts = ".git" not in candidate.parts and ".git" not in resolved.parts
+        ok_not_symlink = not candidate.is_symlink()
+    except Exception:  # noqa: BLE001 — unparseable path is unsafe
+        ok_suffix, ok_parts, ok_not_symlink = False, False, False
+    if not (ok_suffix and ok_parts and ok_not_symlink):
+        candidate = Path.home() / ".fl4write" / "telemetry.jsonl"
+    try:
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    _STREAM = candidate
+    _STREAM_ENV = env_val
     return _STREAM
 
 
@@ -247,7 +276,8 @@ def emit(kind: str, **fields: Any) -> None:
 def route_stats() -> dict[str, dict[str, float]]:
     """Aggregate the current process's model-call stats (per route/model):
     calls, ok, parse_failures, total latency, tokens. Surfaced per cycle."""
-    return {k: dict(v) for k, v in _ROUTE_STATS.items()}
+    with _ROUTE_LOCK:
+        return {k: dict(v) for k, v in _ROUTE_STATS.items()}
 
 
 _ROUTE_STATS: dict[str, dict[str, float]] = {}
@@ -273,22 +303,25 @@ def record_route(model: str, ok: bool, latency_s: float, parse_ok: bool,
                  prompt_tokens: int = 0, completion_tokens: int = 0) -> None:
     try:
         key = str(model)
-        st = _ROUTE_STATS.setdefault(key, {
-            "calls": 0, "ok": 0, "parse_fail": 0, "latency_s": 0.0,
-            "prompt_tokens": 0, "completion_tokens": 0,
-        })
         latency_s = float(latency_s or 0.0)
         if latency_s < 0 or not math.isfinite(latency_s):
             # F14-B001: negative latency is corrupt data. Round-4 hunt:
             # NaN/inf poisoned the running aggregate permanently (nan +
             # anything stays nan) — non-finite reads as 0.0 like negatives.
             latency_s = 0.0
-        st["calls"] += 1
-        st["ok"] += int(bool(ok))
-        st["parse_fail"] += int(not parse_ok)
-        st["latency_s"] += latency_s
-        st["prompt_tokens"] += _safe_int(prompt_tokens)
-        st["completion_tokens"] += _safe_int(completion_tokens)
+        pt = _safe_int(prompt_tokens)
+        ct = _safe_int(completion_tokens)
+        with _ROUTE_LOCK:
+            st = _ROUTE_STATS.setdefault(key, {
+                "calls": 0, "ok": 0, "parse_fail": 0, "latency_s": 0.0,
+                "prompt_tokens": 0, "completion_tokens": 0,
+            })
+            st["calls"] += 1
+            st["ok"] += int(bool(ok))
+            st["parse_fail"] += int(not parse_ok)
+            st["latency_s"] += latency_s
+            st["prompt_tokens"] += pt
+            st["completion_tokens"] += ct
     except Exception:  # telemetry never raises (Sol#5)
         pass
 
@@ -337,7 +370,7 @@ def calibration_snapshot(recent: int = 500) -> dict[str, Any]:
     # last 3N raw lines erased calibration when reviews outnumbered calls.
     # Walk backward from the tail until exactly N model_call events are seen.
     collected = 0
-    order: list[str] = []
+    order: list[dict[str, Any]] = []
     for ln in reversed(lines):
         try:
             ev = json.loads(ln)
@@ -348,31 +381,19 @@ def calibration_snapshot(recent: int = 500) -> dict[str, Any]:
         if ev.get("kind") == "model_call" and "ok" in ev:
             # F9-001: only OUTCOME events count — pre-validation events (no
             # ok field) must never default to healthy
-            order.append(ln)
+            order.append(ev)
             collected += 1
             if collected >= recent:
                 break
-    for ln in reversed(order):
-        try:
-            ev = json.loads(ln)
-        except (json.JSONDecodeError, ValueError):
+    for ev in reversed(order):
+        _ok = ev.get("ok")
+        if not isinstance(_ok, bool):
             continue
-        if not isinstance(ev, dict):
-            continue  # a stray JSON scalar must not break the snapshot (Sol#5)
-        if ev.get("kind") == "model_call":
-            # F11-B007: ok must be a REAL boolean — the string "false" is
-            # truthy and used to count as a success; malformed events are
-            # quarantined (neither ok nor fail) instead of corrupting ratios
-            _ok = ev.get("ok")
-            if not isinstance(_ok, bool):
-                continue
-            m = models.setdefault(str(ev.get("model", "?")), {"calls": 0, "fails": 0, "tokens": 0})
-            m["calls"] += 1
-            m["fails"] += int(not _ok)
-            # MECE round-2 (M3 DOM-B): provider usage fields can arrive as
-            # strings ("unknown") — never let the snapshot crash on them
-            m["tokens"] += (_safe_int(ev.get("completion_tokens"))
-                            + _safe_int(ev.get("prompt_tokens")))
+        m = models.setdefault(str(ev.get("model", "?")), {"calls": 0, "fails": 0, "tokens": 0})
+        m["calls"] += 1
+        m["fails"] += int(not _ok)
+        m["tokens"] += (_safe_int(ev.get("completion_tokens"))
+                        + _safe_int(ev.get("prompt_tokens")))
     if not models:
         return {}
     out = {}
@@ -412,6 +433,8 @@ def _read_stream(max_bytes: int = 8 * 1024 * 1024) -> str:
 def read_events(limit: int = 500) -> list[dict[str, Any]]:
     """Parsed events, oldest-first, last `limit` records. Malformed lines are
     skipped (a kill mid-append is not a reason to lose the rest)."""
+    if limit is not None and limit < 0:
+        return []
     evs: list[dict[str, Any]] = []
     for ln in _read_stream().splitlines():
         try:
@@ -429,7 +452,7 @@ def sink_probe() -> dict[str, Any]:
     A probe that was written but not read back means the sink is not durable
     as seen by this identity, and custody records must not be attempted."""
     kind, target = _sink()
-    nonce = "%x" % ((os.getpid() << 48) ^ time.time_ns())
+    nonce = secrets.token_hex(8)
     try:
         event = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                  "kind": "sink_probe", "nonce": nonce}

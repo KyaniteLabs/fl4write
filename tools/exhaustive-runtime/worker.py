@@ -42,9 +42,16 @@ def _read_report():
 
 
 def main():
+    if len(sys.argv) < 2:
+        return 2
     mode = sys.argv[1]
     if mode == "wait":
-        deadline = time.monotonic() + int(sys.argv[2])
+        if len(sys.argv) < 3:
+            return 2
+        wait_s = int(sys.argv[2])
+        if wait_s <= 0:
+            return 2
+        deadline = time.monotonic() + wait_s
         while not STATUS.exists() and time.monotonic() < deadline:
             time.sleep(0.1)
         if not STATUS.is_file():
@@ -59,9 +66,11 @@ def main():
         return 0
     if mode != "run":
         return 2
+    if len(sys.argv) < 6:
+        return 2
     uid, gid, timeout = map(int, sys.argv[2:5])
     command = json.loads(sys.argv[5])
-    if uid <= 0 or gid < 0 or not isinstance(command, list) or not command:
+    if uid <= 0 or gid < 0 or timeout <= 0 or not isinstance(command, list) or not command:
         return 2
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8",
            "PYTHONPATH": "/work", "PYTHONDONTWRITEBYTECODE": "1",
@@ -94,11 +103,12 @@ def main():
             # Kill the whole group on EVERY exit path, then snapshot the
             # report bytes into the ROOT-OWNED /control status document so
             # the host never trusts evidence the test uid can still write.
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            process.wait()
+            if process is not None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                process.wait()
     except OSError:
         pass
     embedded = _read_report()

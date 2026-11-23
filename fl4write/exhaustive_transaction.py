@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from contextlib import contextmanager
 from pathlib import Path
 
 from .exhaustive_publication import PublicationError, inspect_owned, ledger_body, publish_owned
+from .telemetry import TelemetryCustodyError
+from .writeguard import OutOfBoundsWrite
+
+
+_SAFE_HEX_PREFIX = re.compile(r"^[0-9a-f]{12,64}$")
 
 
 @contextmanager
@@ -84,9 +90,9 @@ def replay_publication(repo: Path, state_path: Path, adapter, config, issue: int
             # gone used to fail the candidate_sha256 check on EVERY run —
             # a permanent RC-2 deadlock. Archive it beside the obsolete
             # transactions and proceed with a fresh round instead.
-            _atomic_json(state_path.parent / ("publication-orphaned-"
-                                              + str(request.get("candidate_sha256", "unknown"))[:12]
-                                              + ".json"), request)
+            raw_sha = request.get("candidate_sha256") if isinstance(request, dict) else None
+            safe_prefix = raw_sha[:12] if isinstance(raw_sha, str) and _SAFE_HEX_PREFIX.fullmatch(raw_sha) else "unknown"
+            _atomic_json(state_path.parent / f"publication-orphaned-{safe_prefix}.json", request)
             pending.unlink()
             return False
         state = _load_state(candidate, _identity(repo)[1])
@@ -122,7 +128,7 @@ def replay_publication(repo: Path, state_path: Path, adapter, config, issue: int
             })
         pending.unlink()
         return True
-    except Deferred:
+    except (Deferred, OutOfBoundsWrite, TelemetryCustodyError):
         raise
     except Exception as exc:  # NEW-1 (2026-09-16): appauth validation errors
         # (RuntimeError on a 404 installation, scope/identity failures) and

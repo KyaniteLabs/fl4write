@@ -45,8 +45,13 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
+import os
 import sys
+import tempfile
+import threading
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from pathlib import Path
@@ -121,9 +126,11 @@ class ResponseCache:
         h = hashlib.sha256()
         for part in (route.endpoint, route.model, repr(route.temperature),
                      repr(route.seed), repr(route.max_tokens),
+                     repr(route.thinking),
                      hashlib.sha256(system.encode()).hexdigest(),
                      hashlib.sha256(prompt.encode()).hexdigest()):
-            h.update(part.encode() if isinstance(part, str) else repr(part).encode())
+            raw = part.encode() if isinstance(part, str) else repr(part).encode()
+            h.update(f"{len(raw)}:".encode() + raw + b"\x00")
         return h.hexdigest()
 
     def get(self, key: str) -> str | None:
@@ -138,10 +145,19 @@ class ResponseCache:
     def put(self, key: str, content: str) -> None:
         if self.dir is None:
             return
+        tmp: Path | None = None
         try:
-            (self.dir / f"{key}.txt").write_text(content, encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(prefix=".cache-", suffix=".tmp", dir=str(self.dir))
+            tmp = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.replace(tmp, self.dir / f"{key}.txt")
         except OSError:
-            pass
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def install_cached_call(cache: ResponseCache | None) -> Callable[[], None]:
@@ -497,9 +513,15 @@ def confidence_calibration(records: list[dict]) -> dict:
         for f in (r.get("findings") or []):
             total += 1
             conf = f.get("confidence")
-            if conf is None:
+            if conf is None or isinstance(conf, bool):
                 continue
-            points.append((float(conf), label))
+            try:
+                val = float(conf)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+                continue
+            points.append((val, label))
     bins = []
     ece = 0.0
     n = len(points)
@@ -550,7 +572,8 @@ def build_config(base_config_path: str | Path,
                  overrides: dict[str, Any] | None = None) -> RepoConfig:
     base = load_config(base_config_path)
     if overrides:
-        route = base.model.model_copy(update=overrides)
+        merged = {**base.model.model_dump(), **overrides}
+        route = ModelRoute.model_validate(merged)
         base = base.model_copy(update={"model": route})
     return base
 
@@ -739,6 +762,14 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.runs < 2:
         ap.error("--runs must be >= 2 (stability needs repeats)")
+    for flag, val in (
+        ("--min-determinism", args.min_determinism),
+        ("--min-recall", args.min_recall),
+        ("--max-actionable-fp", args.max_actionable_fp),
+        ("--max-ece", args.max_ece),
+    ):
+        if val is not None and (not math.isfinite(val) or not (0.0 <= val <= 1.0)):
+            ap.error(f"{flag} must be a finite number in [0.0, 1.0], got {val!r}")
 
     config = build_config(args.config, _route_overrides(args))
     if args.vote_n is not None:
@@ -807,6 +838,7 @@ class TransportCollector:
     def __init__(self):
         self.records: list[dict] = []
         self._seq: int = 0
+        self._lock = threading.Lock()
         self._original_urlopen = None
 
     def __enter__(self):
@@ -823,12 +855,13 @@ class TransportCollector:
         """Intercept urllib.request.urlopen to capture transport evidence."""
         import uuid
 
-        self._seq += 1
-        call_seq = self._seq
+        with self._lock:
+            self._seq += 1
+            call_seq = self._seq
         trace_id = str(uuid.uuid4())
         request_ts = (datetime.datetime.now(datetime.timezone.utc)
                       .isoformat())
-        t0 = time.time()
+        t0 = time.monotonic()
         endpoint = getattr(req, 'full_url', str(req))
 
         record: dict[str, Any] = {
@@ -856,14 +889,17 @@ class TransportCollector:
             record["error"] = ""
             return resp
         except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                record["http_status"] = exc.code
             record["success"] = False
             record["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
             raise
         finally:
             record["response_ts"] = (datetime.datetime.now(
                 datetime.timezone.utc).isoformat())
-            record["latency_s"] = round(time.time() - t0, 4)
-            self.records.append(record)
+            record["latency_s"] = round(time.monotonic() - t0, 4)
+            with self._lock:
+                self.records.append(record)
 
 
 # ---------------------------------------------------------------------------
@@ -927,31 +963,35 @@ def _gather_local_serving_state():
 
     try:
         route_text = _ROUTE_PATH.read_text().strip()
+        if not route_text:
+            raise ValueError("empty route file")
+        route_hash = route_text.split()[0]
     except Exception as exc:
         return {'unavailable': True,
                 'reason': f'route read failed: {exc}',
                 'collected_from': 'local'}
-    route_hash = route_text.split()[0]
     fields = dict(re.findall(r'(\w+)=([^\s]+)', route_text))
     endpoint = fields.get('route', 'unknown')
 
     try:
-        props = subprocess.check_output(
+        props_raw = subprocess.check_output(
             ['systemctl', 'show', _UNIT, '-p', 'FragmentPath',
              '-p', 'DropInPaths', '-p', 'MainPID'], text=True)
+        props = dict(line.split('=', 1) for line in props_raw.splitlines() if '=' in line)
+        pid = int(props['MainPID'])
     except Exception as exc:
         return {'unavailable': True,
                 'reason': f'systemctl failed: {exc}',
                 'collected_from': 'local'}
-    props = dict(line.split('=', 1) for line in props.splitlines())
-    pid = int(props['MainPID'])
-    if pid == 0:
+    if pid <= 0:
         return {'unavailable': True,
                 'reason': 'unit not running (MainPID=0)',
                 'collected_from': 'local'}
-    paths = [props['FragmentPath']] + shlex.split(props.get('DropInPaths', ''))
+    paths = [props.get('FragmentPath', '')] + shlex.split(props.get('DropInPaths', ''))
     files = []
     for p in paths:
+        if not p:
+            continue
         try:
             files.append((p, Path(p).read_text()))
         except Exception:
@@ -960,14 +1000,18 @@ def _gather_local_serving_state():
     proc = Path('/proc') / str(pid)
     try:
         live = (proc.joinpath('cmdline').read_bytes()
-                .rstrip(b'\x00').decode().split('\x00'))
+                .rstrip(b'\x00').decode(errors='replace').split('\x00'))
+        if not live or not live[0]:
+            raise ValueError("empty /proc cmdline")
         stat = proc.joinpath('stat').read_text().rsplit(')', 1)[1].split()
         boot_id = (Path('/proc/sys/kernel/random/boot_id')
                    .read_text().strip())
         live_env = dict(
             x.split('=', 1)
             for x in proc.joinpath('environ').read_bytes()
-                   .decode().split('\x00') if '=' in x)
+                   .decode(errors='replace').split('\x00') if '=' in x)
+        exe_sha = _sha256_file(proc / 'exe')
+        start_ticks = int(stat[19])
     except Exception as exc:
         return {'unavailable': True,
                 'reason': f'/proc read failed: {exc}',
@@ -979,9 +1023,9 @@ def _gather_local_serving_state():
     runtime = {
         'boot_id': boot_id,
         'pid': pid,
-        'start_ticks': int(stat[19]),
+        'start_ticks': start_ticks,
         'argv_sha256': _sha256_dict(live),
-        'executable_sha256': _sha256_file(proc / 'exe'),
+        'executable_sha256': exe_sha,
         'environment_sha256': _sha256_dict(env),
     }
 
@@ -1170,10 +1214,14 @@ json.dump({
     # argv repro -> bash syntax error; multi-line body -> SyntaxError at
     # import; same body via stdin -> rc=0 with real state).  `python3 -`
     # reads the program from stdin — nothing to quote, nothing to re-parse.
+    if not isinstance(host, str) or not host.strip() or host.startswith('-'):
+        return {'unavailable': True,
+                'reason': f'invalid ssh host: {host!r}',
+                'host': str(host)}
     try:
         result = subprocess.run(
-            ['ssh', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=no',
-             host, 'python3', '-'],
+            ['ssh', '-o', 'ConnectTimeout=10', '-o', 'BatchMode=yes',
+             '--', host, 'python3', '-'],
             input=_PROBE, capture_output=True, text=True, timeout=30)
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {'unavailable': True,
@@ -1190,6 +1238,11 @@ json.dump({
     except json.JSONDecodeError as exc:
         return {'unavailable': True,
                 'reason': f'unparseable probe output: {exc}',
+                'host': host}
+
+    if not isinstance(state, dict):
+        return {'unavailable': True,
+                'reason': f'probe returned non-object JSON ({type(state).__name__})',
                 'host': host}
 
     if state.get('unavailable'):
@@ -1218,53 +1271,96 @@ def gather_serving_state(host: str | None = None) -> dict:
 
 def check_identity_binding(serving_before: dict,
                            serving_after: dict) -> dict:
-    """Check that before/after serving identity match (no restart).
+    """Check that before/after serving identity match (no restart or mutation).
 
-    Compares boot_id and pid between before and after snapshots.
-    Returns ``{'ok': True}`` if identity is stable, or
-    ``{'ok': False, 'reason': ..., 'before': ..., 'after': ...}``
-    if identity changed or either snapshot is unavailable.
-
-    This is a pure function — it does not take any action, only
-    reports the binding status for the receipt to carry.
+    Fails closed when either snapshot is unavailable or lacks a usable boot_id
+    or positive integer pid. Compares boot_id, pid, start_ticks, executable,
+    argv, environment, and manifest digests whenever present.
     """
-    if serving_before.get('unavailable'):
+    if not isinstance(serving_before, dict) or serving_before.get('unavailable'):
+        reason = serving_before.get('reason', 'unknown') if isinstance(serving_before, dict) else 'malformed'
         return {
             'ok': False,
-            'reason': f'before state unavailable: {serving_before.get("reason", "unknown")}',
+            'reason': f'before state unavailable: {reason}',
             'before': serving_before,
             'after': serving_after,
         }
-    if serving_after.get('unavailable'):
+    if not isinstance(serving_after, dict) or serving_after.get('unavailable'):
+        reason = serving_after.get('reason', 'unknown') if isinstance(serving_after, dict) else 'malformed'
         return {
             'ok': False,
-            'reason': f'after state unavailable: {serving_after.get("reason", "unknown")}',
+            'reason': f'after state unavailable: {reason}',
             'before': serving_before,
             'after': serving_after,
         }
 
-    before_rt = serving_before.get('runtime', {})
-    after_rt = serving_after.get('runtime', {})
+    before_rt = serving_before.get('runtime')
+    after_rt = serving_after.get('runtime')
+    if not isinstance(before_rt, dict) or not isinstance(after_rt, dict):
+        return {
+            'ok': False,
+            'reason': 'runtime identity missing in before/after state',
+            'before': serving_before,
+            'after': serving_after,
+        }
 
-    if before_rt.get('boot_id') != after_rt.get('boot_id'):
+    before_boot = before_rt.get('boot_id')
+    after_boot = after_rt.get('boot_id')
+    if not isinstance(before_boot, str) or not before_boot.strip() \
+            or not isinstance(after_boot, str) or not after_boot.strip():
+        return {
+            'ok': False,
+            'reason': 'boot_id missing in before/after state',
+            'before': serving_before,
+            'after': serving_after,
+        }
+    if before_boot != after_boot:
         return {
             'ok': False,
             'reason': 'boot_id changed (system reboot during measurement)',
-            'before_boot_id': before_rt.get('boot_id'),
-            'after_boot_id': after_rt.get('boot_id'),
+            'before_boot_id': before_boot,
+            'after_boot_id': after_boot,
             'before': serving_before,
             'after': serving_after,
         }
 
-    if before_rt.get('pid') != after_rt.get('pid'):
+    before_pid = before_rt.get('pid')
+    after_pid = after_rt.get('pid')
+    if type(before_pid) is not int or before_pid <= 0 \
+            or type(after_pid) is not int or after_pid <= 0:
         return {
             'ok': False,
-            'reason': 'pid changed (serving process restarted during measurement)',
-            'before_pid': before_rt.get('pid'),
-            'after_pid': after_rt.get('pid'),
+            'reason': 'pid missing or invalid in before/after state',
             'before': serving_before,
             'after': serving_after,
         }
+    if before_pid != after_pid:
+        return {
+            'ok': False,
+            'reason': 'pid changed (serving process restarted during measurement)',
+            'before_pid': before_pid,
+            'after_pid': after_pid,
+            'before': serving_before,
+            'after': serving_after,
+        }
+
+    for field in ('start_ticks', 'executable_sha256', 'argv_sha256', 'environment_sha256'):
+        if field in before_rt or field in after_rt:
+            if before_rt.get(field) != after_rt.get(field):
+                return {
+                    'ok': False,
+                    'reason': f'{field} changed during measurement',
+                    'before': serving_before,
+                    'after': serving_after,
+                }
+    if 'manifest_sha256' in serving_before or 'manifest_sha256' in serving_after:
+        if serving_before.get('manifest_sha256') != serving_after.get('manifest_sha256'):
+            return {
+                'ok': False,
+                'reason': 'manifest_sha256 changed during measurement',
+                'before': serving_before,
+                'after': serving_after,
+            }
 
     return {'ok': True}
 
@@ -1314,11 +1410,27 @@ def build_receipt_row(report, report_path, serving_state_before,
         if k in report:
             scores[k] = report[k]
 
+    # --- identity binding check (fail-closed on changed identity) ---
+    identity_check = check_identity_binding(
+        serving_state_before, serving_state_after)
+    report_errors = sum(
+        1 for lane_recs in (report.get("records") or {}).values()
+        if isinstance(lane_recs, list)
+        for rec in lane_recs
+        if isinstance(rec, dict) and (rec.get("error") or rec.get("flag") == "error")
+    )
+    if not identity_check['ok']:
+        outcome = 'identity_binding_failed'
+    elif report_errors or report.get('determinism', {}).get('errors', 0):
+        outcome = 'measurement_errors'
+    else:
+        outcome = 'success'
+
     # --- report artifact ---
     report_artifact = {
         'run_id': run_id,
         'evaluator': evaluator,
-        'outcome': 'success',
+        'outcome': outcome,
         'scores': scores,
         'measured_at': report.get('measured_at', ts),
         'route': report.get('route', {}),
@@ -1329,15 +1441,7 @@ def build_receipt_row(report, report_path, serving_state_before,
 
     # --- corpus artifact ---
     from . import reliability_corpus as corpus
-    corpus_data = {
-        'defect_cases': [
-            {'id': c['id'], 'title': c['title'],
-             'defect_class': c.get('defect_class', '')}
-            for c in corpus.DEFECT_CASES],
-        'clean_cases': [
-            {'id': c['id'], 'title': c['title']}
-            for c in corpus.CLEAN_CASES],
-    }
+    corpus_data = corpus.manifest()
     corpus_sha = _save_artifact(
         corpus_data,
         str(artifacts_dir / ('corpus-%s.json' % run_id[:12])))
@@ -1363,12 +1467,6 @@ def build_receipt_row(report, report_path, serving_state_before,
         str(artifacts_dir / ('inputs-%s.json' % run_id[:12])))
 
     # --- evidence artifact (transport-real, not synthesized) ---
-    #
-    # Build request records from actual transport observations.
-    # Each entry in transport_records is one real HTTP call that happened
-    # during the measurement run.  The trace_id was generated at call
-    # initiation and is bound to the actual HTTP exchange — not derived
-    # from the run_id.
     requests = []
     for tr in transport_records:
         requests.append({
@@ -1383,10 +1481,6 @@ def build_receipt_row(report, report_path, serving_state_before,
             'success': tr['success'],
             'error': tr.get('error', ''),
         })
-
-    # --- identity binding check (fail-closed on changed identity) ---
-    identity_check = check_identity_binding(
-        serving_state_before, serving_state_after)
 
     # Gracefully handle unavailable serving states — the identity_binding
     # field carries the failure; the receipt builder must not crash.
@@ -1420,11 +1514,9 @@ def build_receipt_row(report, report_path, serving_state_before,
         str(artifacts_dir / ('evidence-%s.json' % run_id[:12])))
 
     # --- trend row (minus payload_sha256) ---
-    # Use .get() for serving_state_before fields — unavailable state
-    # has no route_hash/endpoint/manifest fields.
     row = {
         'schema': _SCHEMA,
-        'outcome': 'success',
+        'outcome': outcome,
         'run_id': run_id,
         'producer': 'fl4write-reliability',
         'route_hash': serving_state_before.get('route_hash', 'unavailable'),
