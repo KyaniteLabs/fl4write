@@ -35,7 +35,7 @@ import time
 import urllib.request
 from collections import Counter
 
-from . import scrub
+from . import http_client, scrub
 from .capabilities import RISK_SEVERITY_MAP
 from .config import ModelRoute, RepoConfig
 from .models import Finding, PullRequest, ReviewDoc
@@ -48,20 +48,11 @@ MAX_FILE_BYTES = 200_000
 _MAX_MODEL_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_DECODE_ATTEMPTS = 2000
 _ORIG_URLOPEN = urllib.request.urlopen
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+_NoRedirect = http_client.NoRedirectHandler
 
 
 def _urlopen(req: urllib.request.Request, timeout: float = 180):
-    if urllib.request.urlopen is _ORIG_URLOPEN:
-        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
+    return http_client.urlopen(req, timeout=timeout, module_urlopen=_ORIG_URLOPEN)
 
 
 class _ModelBadPayload(RuntimeError):

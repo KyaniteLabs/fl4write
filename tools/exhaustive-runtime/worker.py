@@ -115,8 +115,8 @@ def main():
                 except (ProcessLookupError, PermissionError):
                     pass
                 process.wait()
-    except OSError as exc:
-        result = {"kind": "deferred", "reason": f"test process unavailable: {type(exc).__name__}"}
+    except OSError:
+        result = {"kind": "deferred", "reason": "test process unavailable"}
     embedded = _read_report()
     if embedded is not None:
         result["report_b64"] = embedded

@@ -38,12 +38,12 @@ identifier, file, or behaviour.
 | #21 | `a276786` reliability corpus to 20 defect / 20 clean | deferred-out-of-lane | `reliability_corpus.py` has 430 lines against 993 on the audit lineage. `DEFECT_CASES`=10 and `CLEAN_CASES`=6. `noise_by_rule` is absent from `reliability.py`. |
 | #22 | `b84f2dd` tidy repo root; scrub tailnet hosts from docs | deferred-architectural-refactor | The root layout is intact: `AVATAR-PROMPT.txt`, `DESIGN-SYSTEM.md`, `CEO-MENU-2026-09-21.md`, `docs-reliability-report-baseline-2026-09-17.json` and others are still at root. Fleet tooling and `README.md` reference those paths, so a move needs a coordinated re-pointing. |
 | #23 | `2a2a0ec` fork detection fails closed when head repo unknown | already-covered | `forges.py:507`: `is_fork = not (isinstance(head_repo, str) and head_repo.casefold() == repo.casefold())`. This is the fail-closed form and also casefolds. `tests/test_fork_detection.py` (14 pins) was not carried. |
-| #24 | `2565569` run executed tests in the isolated Docker runtime | deferred-architectural-refactor | `FL4WRITE_TEST_IMAGE` / `FL4WRITE_TEST_ISOLATION` appear nowhere. Only the exhaustive lane uses `exhaustive_sandbox.run_isolated` (`exhaustive.py:253`). The verify and fix lanes in `executor.py` still run on the runner user. `tests/test_test_isolation.py` is absent. |
+| #24 | `2565569` run executed tests in the isolated Docker runtime | **backported-here** (opt-in) | Lane 1 (`fcfd52d`) wired `FL4WRITE_TEST_IMAGE` / `test_image=` Docker isolation via `exhaustive_sandbox.run_isolated` into `executor._run_tests` and `failure_loop.run_command` (fail-closed when configured, process fallback when unset). The exhaustive runtime worker (`worker.py`) was also fixed (`47f3e74`) to `chdir('/work')` after `setuid` for `0o500` `_pack()` trees and verified live against Docker image `fl4write-test-runtime:ultraqa-v2`. |
 | #25 | `1bfc8ac` ci: run the review-hardening toolkit tests | deferred-architectural-refactor | It exists only to test `25c978f`'s toolkit, which is absent. Adding the step now would point at a missing directory. |
 | #26 | `397c2ed` Forgejo `api_base` literal → `FL4WRITE_FORGEJO_API_BASE` | already-covered | Every `*.fj.fl4write.yaml` uses `api_base: ${FL4WRITE_FORGEJO_API_BASE}` (`grep -L` over them finds none without it). `run-cycle.sh` loads the variable (pinned by `test_ultraqa_wave6`). |
 | #28 | `c9c07ba` source-backed product and architecture overview | deferred-out-of-lane | `ARCHITECTURE.md` and `PRODUCT.md` are absent. The text describes the audit lineage's modules, so it needs a rewrite against this tree. |
 | #29 | `c0da976` operator-path catalog + credential-free QA runner | deferred-out-of-lane | `qa/` is absent: `operator-paths.yaml`, `run.sh`, `run_paths.py`, `fixtures/`. It is self-contained and could be ported once the paths are checked against this tree. |
-| #30 | `890a223` pin scrub/fixlane rails; fix 2 bugs found by mutation | **backported-here** (test fix only) | The handler-thread join race in `test_incomplete_clients_cannot_exceed_host_limit_and_capacity_recovers` was present (a 1 s unchecked `while proxy.handlers` poll). The deterministic fix is applied in `tests/test_model_proxy_boundaries.py`: join the admitted handler threads (5 s cap) and assert none is alive. **Still open from #30:** `fixlane.dependency_depth` matches substrings (`fixlane.py:58`, `"pin" in title_l`), so "typing-extensions" and "pinia" are skipped as pins and "dispatcher" hits "patch" — a live defect, deferred-out-of-lane. Scrub key matching is partly covered (`(?i:` on key names). HEAD deliberately pins the opposite for capital-A "Authorization: Bearer" (`scrub.py` comment above `_ASSIGN_KEY_QUOTED_RE`), so that half is not a drop-in. |
+| #30 | `890a223` pin scrub/fixlane rails; fix 2 bugs found by mutation | **backported-here** | Both real fixes landed: Lane 3 (`cc2c326`) fixed the handler-thread join race in `tests/test_model_proxy_boundaries.py`, and Lane 2 (`94ffa77`) fixed `fixlane.dependency_depth` to use whole-word matching (`\b...\b`) plus "lock file maintenance" so "typing-extensions", "pinia", and "dispatcher" are no longer skipped. Scrub key matching uses `(?i:` on credential keys; HEAD intentionally preserves capital-A `Authorization: Bearer abc` per pinned `test_fl4write.py`. |
 | #31 | `59353de` pin analyzer gates; a credential proven in the source stays Critical | deferred-out-of-lane | `VERIFIED_SECRET_CATEGORY` is absent from `models.py`, `analyzer.py` and `gatekeeper.py`. The owner decision of 2026-11-10 (a verified credential is never dropped or demoted by the gatekeeper) is therefore not implemented here. |
 | #32 | `6beca20` pin executor token rails, auto-merge gate, verify/fix lanes | deferred-architectural-refactor | The commit rewrites `executor.py` by 126 lines and adds 1008 lines of pins against that shape. It sits on the same restructuring as #24. |
 | #33 | `232d7ad` case-insensitive bot identity; share the forge adapter surface | already-covered (identity); deferred (pins) | `forges.py:72-74`: `is_own_identity` casefolds both sides plus the legacy slugs and fails closed on non-strings. `ForgeAdapter._row_pr` (`forges.py:482`) already serves both forges. `tests/test_mutation_pins_forges.py` (783 lines) is absent. |
@@ -64,23 +64,16 @@ identifier, file, or behaviour.
 | Class | Count | Commits |
 |---|---|---|
 | already-covered | 9 | #17, #19, #23, #26, #33, #34, #36, #37, #38 |
-| backported-here | 2 | #18 (LICENSE and metadata), #30 (test race fix) |
-| deferred-architectural-refactor | 11 | `25c978f`, #22, #24, #25, #32, #41, #42, #43, #44, #45, #46 |
+| backported-here | 3 | #18 (LICENSE and metadata), #24 (opt-in Docker isolation in executor/failure_loop), #30 (test race + whole-word dependency_depth) |
+| deferred-architectural-refactor | 10 | `25c978f`, #22, #25, #32, #41, #42, #43, #44, #45, #46 |
 | deferred-out-of-lane | 6 | #20, #21, #28, #29, #31, #35 |
 | **total** | **28** | |
 
 #33 is counted once, as already-covered: its identity fix is present and only its 783-line pin file is not.
 
-## Findings recorded while doing this
+## Findings recorded while doing this (resolved in `0978f4b`)
 
-Neither is fixed here, since the files are outside this lane's exclusive list.
+Both fuzzer-discovered findings were fixed on this branch (`0978f4b`) and pinned in `tests/test_lane3_fuzz_properties.py`:
 
-1. **`scrub.scrub` is super-linear on repeated hidden-structure openers.** `"<!--" * N` takes
-   0.05 s at N=1000, 0.56 s at 4000 and 8.9 s at 16000, which is quadratic. `"![](x" * N`
-   behaves the same. Credential-run shapes (`a`, `a.`, `ab/`, `token=a `) stay linear. The
-   linear shapes are pinned in `tests/test_lane3_fuzz_properties.py`.
-2. **`redact_credentials` leaks a short value after an unterminated quote.**
-   `API-KEY:"2YZ2Y2bXc12Zab` is returned unchanged, because the quoted-assignment pattern
-   needs a closing quote and the bare pattern cannot start on `"`. Values of 16 or more
-   characters are still caught by the run rule. The fuzz test uses balanced quotes and
-   records this.
+1. **`scrub.scrub` unclosed-opener quadratic scan (fixed).** `_HTML_COMMENT_RE` and image rules now pre-check for closing delimiters (`-->`, `)`, `][`, `//`, `base64`), reducing `"<!--" * 16000` and `"![](x" * 16000` from 8.9 s to milliseconds.
+2. **`redact_credentials` short value after unterminated quote (fixed).** `_ASSIGN_KEY_QUOTED_RE` now allows an optional closing quote (`(\1?)`), redacting `API-KEY:"2YZ2Y2bXc12Zab` to `API-KEY:"[redacted]`.

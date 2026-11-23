@@ -387,3 +387,44 @@ def test_bounded_read_fallback_accepts_zero_arg_mock():
             return io.BytesIO(b'{"ok": true}').read()
 
     assert exhaustive_fix._bounded_read(ZeroArg()) == b'{"ok": true}'
+
+
+def test_live_merge_clients_forward_config_gate_to_mergepolicy(tmp_path, monkeypatch):
+    from fl4write import executor, mergepolicy
+
+    pol = tmp_path / "protected.json"
+    pol.write_text(json.dumps({"protected_paths": ["fl4write/writeguard.py"]}), encoding="utf-8")
+    monkeypatch.setenv(mergepolicy.POLICY_ENV, str(pol))
+
+    sentinel_gate = SimpleNamespace(
+        risk=SimpleNamespace(paths=SimpleNamespace(high=["payments/**"])),
+        required_paths=["billing/ledger.py"],
+    )
+    cfg = _cfg(github=False).model_copy(update={"gate": sentinel_gate})
+    forge = SimpleNamespace(changed_files=lambda r, n: [{"filename": "payments/charge.py"}])
+    dec = exhaustive_fix._protected_decision(forge, cfg, 7, "a" * 40)
+    assert dec.allowed is False and dec.matched_paths == ("payments/charge.py",)
+
+    seen_gates = []
+    real_decide = mergepolicy.decide
+
+    def spy_decide(*, repo, pr, head, changed_files, gate_policy=None):
+        seen_gates.append(gate_policy)
+        return real_decide(repo=repo, pr=pr, head=head, changed_files=changed_files, gate_policy=gate_policy)
+
+    monkeypatch.setattr(mergepolicy, "decide", spy_decide)
+    monkeypatch.setattr(
+        executor, "_gh_api",
+        lambda m, p, d=None: (
+            [{"number": 3, "user": {"login": "fl4write[bot]"},
+              "head": {"ref": "fl4write/fix-1", "sha": "a" * 40, "repo": {"full_name": "acme/widget"}}}]
+            if "pulls?state=open" in p else {}
+        ),
+    )
+    monkeypatch.setattr(executor, "_commit_ci_green", lambda *a, **kw: True)
+    monkeypatch.setattr(executor, "_pr_changed_files", lambda *a, **kw: [{"filename": "billing/ledger.py"}])
+    monkeypatch.setattr(mergepolicy.telemetry, "emit", lambda *a, **kw: None)
+    gh_cfg = _cfg(github=True).model_copy(update={"gate": sentinel_gate})
+    merged = executor.check_and_merge_own_prs(gh_cfg, "fl4write[bot]")
+    assert merged == []
+    assert seen_gates == [sentinel_gate]

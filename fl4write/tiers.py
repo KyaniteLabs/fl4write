@@ -33,7 +33,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import forge_urls, scrub, writeguard
+from . import forge_urls, http_client, scrub, writeguard
 from .timestamps import parse_iso
 
 TIER_CADENCE_S = {"hot": 3600, "warm": 4 * 3600, "cold": 24 * 3600}
@@ -42,20 +42,11 @@ _MAX_PROBE_BYTES = 4 * 1024 * 1024
 _MAX_KNOWN_BYTES = 16 * 1024 * 1024
 _OWNER_SEG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
 _ORIG_URLOPEN = urllib.request.urlopen
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+_NoRedirect = http_client.NoRedirectHandler
 
 
 def _urlopen(req: urllib.request.Request, timeout: float = 20):
-    if urllib.request.urlopen is _ORIG_URLOPEN:
-        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
+    return http_client.urlopen(req, timeout=timeout, module_urlopen=_ORIG_URLOPEN)
 try:
     from .state import STATE_VERSION  # one source of truth (state.py)
 except ImportError:  # pragma: no cover - standalone invocation

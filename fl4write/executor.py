@@ -1508,7 +1508,8 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
             merge_decision = mergepolicy.decide(
                 repo=config.repo, pr=number, head=head_sha,
                 changed_files=(_pr_changed_files(config.repo, number) if is_github
-                               else _pr_changed_files(config.repo, number, binding=binding)))
+                               else _pr_changed_files(config.repo, number, binding=binding)),
+                gate_policy=config.gate)
             merge_own_pr(author=author, bot_identity=bot_identity, ci_green=ci_green,
                          config=config, merge_decision=merge_decision)
             if is_github:

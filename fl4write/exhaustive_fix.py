@@ -701,7 +701,7 @@ def _protected_decision(forge, config: RepoConfig, number: int, head: str):
     except Exception:  # noqa: BLE001 — unreadable changed-file list = fail closed
         files = None
     return mergepolicy.decide(repo=config.repo, pr=number, head=head,
-                               changed_files=files)
+                              changed_files=files, gate_policy=config.gate)
 
 
 def _recover_merge(forge, config, reviewed_head, commit_sha, author, default, evidence_dir):
