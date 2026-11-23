@@ -24,6 +24,9 @@ Policy document (JSON):
         "fl4write/scrub*.py",
         "fl4write/writeguard*.py",          # E1's outbound guard
         "fl4write/config_trust*.py",        # credential-endpoint egress trust
+        "fl4write/http_client*.py",         # redirect refusal for token-bearing calls
+        "fl4write/git_client*.py",          # hardened git env + outbound push guard
+        "fl4write/model_proxy*.py",         # model-key egress + its redirect refusal
         ".github/workflows/**",
         ".forgejo/workflows/**",            # the CI Forgejo actually runs
         "tools/ci-*",                       # CI gate scripts the workflows run

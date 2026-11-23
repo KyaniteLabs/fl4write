@@ -44,6 +44,9 @@ pretty = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Zero-warning suite (2026-11-23): any warning, including unclosed-resource
+# ResourceWarnings from leaked HTTP responses, fails the run.
+filterwarnings = ["error"]
 # The suite is also invoked from OUTSIDE this repo (a sibling checkout runs it
 # as `../<repo>/tests/`), where `python -m pytest` puts the INVOCATION
 # directory on sys.path and `import fl4write` fails for every module — 59

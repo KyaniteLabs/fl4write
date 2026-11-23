@@ -123,8 +123,8 @@ class TestReliabilityHarnessHardening:
                 url = "https://example.test/fail" if idx % 2 else "https://example.test/ok"
                 try:
                     urllib.request.urlopen(url)
-                except urllib.error.HTTPError:
-                    pass
+                except urllib.error.HTTPError as err:
+                    err.close()
 
             threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
             for t in threads:

@@ -136,15 +136,19 @@ class TestMECERound4M3Pins:
 
         import fl4write.forges as fmod
 
-        def exc_with(header):
+        def wait_for(header):
             headers = {"Retry-After": header} if header is not None else {}
-            return urllib.error.HTTPError("http://x", 429, "t", headers, None)
+            exc = urllib.error.HTTPError("http://x", 429, "t", headers, None)
+            try:
+                return fmod._throttle_wait(exc)
+            finally:
+                exc.close()
 
-        assert fmod._throttle_wait(exc_with(None)) == 0.0
-        assert fmod._throttle_wait(exc_with("5")) == 5.0
-        assert fmod._throttle_wait(exc_with("99")) == 30.0
-        assert fmod._throttle_wait(exc_with("junk")) == 1.0
-        assert fmod._throttle_wait(exc_with("-3")) == 1.0
+        assert wait_for(None) == 0.0
+        assert wait_for("5") == 5.0
+        assert wait_for("99") == 30.0
+        assert wait_for("junk") == 1.0
+        assert wait_for("-3") == 1.0
 
     def test_tree_scan_quotes_slash_branch_names(self):
         for cls in (GitHubAdapter, ForgejoAdapter):

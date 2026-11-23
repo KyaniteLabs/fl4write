@@ -42,6 +42,11 @@ CRITICAL = {
     "filter_findings": "gatekeeper filter",
     "credential_endpoint_trusted": "credential egress trust",
     "list_tree_files": "forge tree listing (fail-closed completeness)",
+    "redirect_request": "redirect refusal for token-bearing requests",
+    "urlopen": "shared redirect-refusing transport",
+    "guard_git_push": "outbound git push guard",
+    "hardened_git_env": "hardened git environment",
+    "push_remote_target": "push target resolution for the guard",
 }
 
 

@@ -222,9 +222,23 @@ class FakeResp(io.BytesIO):
         return False
 
 
+_CREATED_ERRORS: list = []
+
+
 def _http_error(code, retry_after=None):
     headers = {"Retry-After": retry_after} if retry_after is not None else {}
-    return urllib.error.HTTPError("u", code, "m", headers, None)
+    err = urllib.error.HTTPError("u", code, "m", headers, None)
+    _CREATED_ERRORS.append(err)
+    return err
+
+
+@pytest.fixture(autouse=True)
+def _close_created_http_errors():
+    """HTTPError wraps a body file; close every one this module builds so
+    an unclosed error in a test never masks a real leak warning."""
+    yield
+    while _CREATED_ERRORS:
+        _CREATED_ERRORS.pop().close()
 
 
 class Net:
@@ -743,7 +757,9 @@ def test_retry_wait_is_bounded(retry_after, wait):
 
 
 def test_retry_wait_without_headers_is_immediate():
-    assert forges._throttle_wait(urllib.error.HTTPError("u", 503, "m", None, None)) == 0.0
+    err = urllib.error.HTTPError("u", 503, "m", None, None)
+    _CREATED_ERRORS.append(err)
+    assert forges._throttle_wait(err) == 0.0
 
 
 def test_own_comment_with_id_one_is_found(monkeypatch, adapter):

@@ -117,6 +117,7 @@ class TestHttpClient:
         with pytest.raises(urllib.error.HTTPError) as exc:
             h.redirect_request(req, io.BytesIO(b""), 301, "moved", {}, "http://evil/")
         assert exc.value.code == 301
+        exc.value.close()
 
     def test_patched_urllib_urlopen_is_honored(self, monkeypatch):
         seen = {}
