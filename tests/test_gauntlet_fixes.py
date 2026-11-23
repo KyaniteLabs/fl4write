@@ -1204,7 +1204,7 @@ class TestMECERound3GlmPins:
     def test_retro_loop_contained(self):
         # the retro loop carries a ForgeError except now
         src = ((REPO_ROOT / "fl4write/engine.py").read_text()
-               + (REPO_ROOT / "fl4write/engine_omni.py").read_text())
+               + "".join(f.read_text() for f in sorted((REPO_ROOT / "fl4write").glob("engine_omni*.py"))))
         assert "retro #" in src and "forge error contained" in src
 
 
@@ -4577,13 +4577,13 @@ class TestMECERound11Engine:
 
     def test_escalation_title_scrubbed_and_bounded(self):
         src = ((REPO_ROOT / "fl4write/engine.py").read_text()
-               + (REPO_ROOT / "fl4write/engine_omni.py").read_text())
+               + "".join(f.read_text() for f in sorted((REPO_ROOT / "fl4write").glob("engine_omni*.py"))))
         assert "scrub.inline(r.get(\"name\") or \"?\", 60)" in src
         assert "_title[:140]" in src
 
     def test_head_probe_helper_validates_shape(self):
         src = ((REPO_ROOT / "fl4write/engine.py").read_text()
-               + (REPO_ROOT / "fl4write/engine_omni.py").read_text())
+               + "".join(f.read_text() for f in sorted((REPO_ROOT / "fl4write").glob("engine_omni*.py"))))
         assert "def _probe_head(" in src
         from fl4write.engine import _probe_head
 
@@ -4648,7 +4648,7 @@ class TestMECERound11Engine2:
 
     def test_pm_shadow_belt_and_defer_cleanup_laws(self):
         src = ((REPO_ROOT / "fl4write/engine.py").read_text()
-               + (REPO_ROOT / "fl4write/engine_omni.py").read_text())
+               + "".join(f.read_text() for f in sorted((REPO_ROOT / "fl4write").glob("engine_omni*.py"))))
         # bounded shadow belt
         assert "len(pm_shadow) > 200" in src
         # defer counters die with their reason (terminal success)
