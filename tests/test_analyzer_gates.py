@@ -118,7 +118,7 @@ class TestSelfContradictionGate:
         }
         doc = _analyze(monkeypatch, item)
         assert len(doc.findings) == 1
-        assert doc.findings[0].severity == "Major"  # L1-B5 ceiling applies
+        assert doc.findings[0].severity == "Minor"  # coverage note: L1-B5 then the coverage-note ceiling
 
     def test_major_self_contradiction_also_dropped(self, monkeypatch):
         item = {
@@ -164,7 +164,7 @@ class TestTestingQualityCeiling:
         }
         doc = _analyze(monkeypatch, item, config=make_config())
         assert len(doc.findings) == 1
-        assert doc.findings[0].severity == "Major"
+        assert doc.findings[0].severity == "Minor"  # coverage note: L1-B5 then the coverage-note ceiling
 
     def test_failure_claim_without_test_cmd_demoted(self, monkeypatch):
         # even an explicit "would fail" claim is unverifiable when the bot cannot
@@ -271,7 +271,7 @@ class TestSolAuditPins:
         }
         doc = _analyze(monkeypatch, item, config=make_config(test_cmd="pnpm vitest run"))
         assert len(doc.findings) == 1
-        assert doc.findings[0].severity == "Major"
+        assert doc.findings[0].severity == "Minor"  # coverage note: L1-B5 then the coverage-note ceiling
 
     def test_unicode_and_empty_messages_safe(self, monkeypatch):
         item = {

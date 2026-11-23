@@ -38,7 +38,7 @@ from collections import Counter
 from . import http_client, scrub
 from .capabilities import RISK_SEVERITY_MAP
 from .config import ModelRoute, RepoConfig
-from .models import Finding, PullRequest, ReviewDoc
+from .models import VERIFIED_SECRET_CATEGORY, Finding, PullRequest, ReviewDoc
 from .diff_texts import _diff_path_texts, _git_diff_path as _git_diff_path, _split_lines  # Cycle-2 leaf re-import; _git_diff_path re-exported for tests
 
 log = logging.getLogger("fl4write.analyzer")
@@ -633,6 +633,26 @@ _FAILURE_VERB_RE = re.compile(
     r"\b(fail(s|ed|ing|ure)?s?|break(s|ing)?|broke(n)?)\b")
 
 
+# Coverage-verb constructions ("the tests fail to COVER/exercise the new
+# branch") are NOT failure claims (UltraQA round 1, ADV-02; round-2 qualifier
+# variants per Sol audit: "fails to adequately cover", "failed to fully
+# exercise"); genuine failure verbs ("failed to compile/run/start") stay claims.
+_COVERAGE_VERB_RE = re.compile(
+    r"\bfail(s|ed|ing)? to (adequately |fully |properly |actually |really )?"
+    r"(cover|exercise|assert|test|reach|hit|touch|catch|detect|verify)\b")
+
+
+# Positive coverage-GAP wording: what a "no tests ship with this" reminder says.
+# The coverage-note ceiling needs this AND no failure claim, so a real failing
+# assertion phrased without a failure verb ("expects 2, receives 0") keeps its
+# severity.
+_COVERAGE_GAP_RE = re.compile(
+    r"\b(?:no|missing|lacks?|lacking|without)\b[^.;!?\n]{0,30}\btests?\b"
+    r"|\buntested\b|\bnot (?:covered|tested|accompanied)\b|\bcoverage gap\b"
+    r"|\bfail(?:s|ed|ing)? to (?:adequately |fully |properly |actually |really )?"
+    r"(?:cover|exercise)\b")
+
+
 def _failure_claimed(text: str) -> bool:
     """F13-A6-follow-on: a failure verb is a CLAIM unless a negation ends
     within ~a clause of it — 'never fail' refutes; 'never runs it: skip
@@ -897,20 +917,27 @@ def _analyze_once(
     # engine can actually prove it); anything else is a coverage note -> Major.
     for f in findings:
         if f.severity == "Critical" and f.rule_id in ("testing-quality", "tests"):
-            low = f.message.lower()
-            # coverage-verb constructions ("the tests fail to COVER/exercise the
-            # new branch") are NOT failure claims (UltraQA round 1, ADV-02;
-            # round-2 qualifier variants per Sol audit: "fails to adequately
-            # cover", "failed to fully exercise"); genuine failure verbs
-            # ("failed to compile/run/start") stay claims.
-            low = re.sub(
-                r"\bfail(s|ed|ing)? to (adequately |fully |properly |actually |really )?"
-                r"(cover|exercise|assert|test|reach|hit|touch)\b",
-                " ", low)
+            low = _COVERAGE_VERB_RE.sub(" ", f.message.lower())
             claims_failure = _failure_claimed(low)
             if not claims_failure or not (config.test_cmd or "").strip():
                 f.severity = "Major"
                 log.info("demoted testing-quality Critical->Major (unverifiable/no-failure claim): %s:%s",
+                         scrub.inline(f.path, 200), f.line)
+    # Coverage-note ceiling (2026-09-17 reliability baseline: both clean-case
+    # false positives were "the new function is not accompanied by any tests"
+    # at Major): a testing-family finding that names a coverage gap and claims
+    # no failing or red test is a reminder, not a defect -> Minor. It still
+    # renders; it no longer counts as actionable (Critical/Major) or feeds
+    # Major-floor fix lanes.
+    for f in findings:
+        if f.severity in ("Critical", "Major") and f.rule_id in ("testing-quality", "tests"):
+            raw = f.message.lower()
+            low = _COVERAGE_VERB_RE.sub(" ", _REFUTATION_SPAN_RE.sub(
+                " ", _normalize_negations(raw)))
+            if _COVERAGE_GAP_RE.search(raw) and not (
+                    _failure_claimed(low) or re.search(r"\bred\b", low)):
+                f.severity = "Minor"
+                log.info("demoted testing-family finding->Minor (coverage note): %s:%s",
                          scrub.inline(f.path, 200), f.line)
     # L1-B3: a secrets-family Critical must carry a LITERAL credential in the
     # message — a token PREFIX (ghp_/sk-/AKIA/xoxb/glpat-) or a high-entropy
@@ -918,8 +945,6 @@ def _analyze_once(
     # sweep: most Criticals were mention-noise).
     import re as _re2
 
-    _SECRET_PREFIX = ("ghp_", "gho_", "github_pat_", "sk-", "sk_", "AKIA",
-                      "xoxb-", "xoxp-", "glpat-", "AIza")
     import math as _math
 
     def _entropy(s: str) -> float:
@@ -957,6 +982,12 @@ def _analyze_once(
     # 'secrets-config' (legacy alias 'secrets' still honored)
     _SECRET_FAMILY = ("secrets", "secrets-config")
     diff_chunks = _seen_path_texts
+    verified_secrets: set[int] = set()  # findings whose credential the SOURCE proves
+    for f in findings:
+        # the protected category is the analyzer's to grant: a model that
+        # writes it itself must not shield a finding from the gatekeeper
+        if f.category == VERIFIED_SECRET_CATEGORY:
+            f.category = "General"
     for f in findings:
         if f.severity == "Critical" and f.rule_id in _SECRET_FAMILY:
             chunk = diff_chunks.get(f.path, "")
@@ -965,6 +996,9 @@ def _analyze_once(
                 # the anchored source for credential evidence (message text is
                 # redacted pre-render, so it can never be the evidence)
                 chunk = diff_text or ""
+            if _has_credential(chunk):
+                verified_secrets.add(id(f))
+                f.category = VERIFIED_SECRET_CATEGORY
             has_literal = _has_credential(chunk) or _has_credential(f.message)
             if not has_literal:
                 f.severity = "Nit"
@@ -979,7 +1013,9 @@ def _analyze_once(
                          "execut", "arbitrary", "rce", "ssrf", "privilege",
                          "denial", "remote", "overwrite", "destruct")
     for f in findings:
-        if f.severity == "Critical":
+        # a credential proven in the anchored source IS the concrete scenario:
+        # its severity must not hinge on the model's wording
+        if f.severity == "Critical" and id(f) not in verified_secrets:
             low = _normalize_negations(f.message.lower())
             # F9-A07/F10-A02: negated risk clauses ("no credible scenario ...",
             # "cannot crash") are refutations, not scenario evidence
