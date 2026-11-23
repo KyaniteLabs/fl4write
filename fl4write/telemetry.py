@@ -360,7 +360,7 @@ def calibration_snapshot(recent: int = 500) -> dict[str, Any]:
         # tail is the bound — slicing [-recent*12:] by LINES discarded
         # qualifying model_call events whenever noise events outnumbered the
         # slack, silently erasing failures from calibration
-        lines = chunk.splitlines()
+        lines = [ln for ln in chunk.replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln]
     except OSError:
         return {}
     if recent <= 0:
@@ -436,7 +436,7 @@ def read_events(limit: int = 500) -> list[dict[str, Any]]:
     if limit is not None and limit < 0:
         return []
     evs: list[dict[str, Any]] = []
-    for ln in _read_stream().splitlines():
+    for ln in [s for s in _read_stream().replace("\r\n", "\n").replace("\r", "\n").split("\n") if s]:
         try:
             ev = json.loads(ln)
         except (json.JSONDecodeError, ValueError):

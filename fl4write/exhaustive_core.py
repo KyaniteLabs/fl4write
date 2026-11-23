@@ -254,8 +254,29 @@ def _text_sources(tree: Path):
             raise Deferred(f"tracked text candidate unreadable: {rel}") from exc
         yield rel, text, hashlib.sha256(raw).hexdigest()
 
+_ASCII_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
+
+
+def _ascii_lines_keepends(text: str) -> list[str]:
+    """Split ONLY on ASCII CR/LF, preserving exact line endings so U+2028/U+2029
+    cannot shift line numbers between source files, chunks, and grounding."""
+    if not text:
+        return []
+    return [m.group(0) for m in _ASCII_LINE_RE.finditer(text) if m.group(0)]
+
+
+def _ascii_lines(text: str) -> list[str]:
+    """Split ONLY on ASCII CR/LF, stripping line endings (parity with diff_texts)."""
+    if not text:
+        return []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    return normalized.split("\n")
+
+
 def _chunks(text: str, limit: int):
-    lines, start, buf = text.splitlines(keepends=True) or [""], 1, ""
+    lines, start, buf = _ascii_lines_keepends(text) or [""], 1, ""
     for number, line in enumerate(lines, 1):
         if len(line) > limit:
             raise Deferred(f"source line {number} exceeds chunk limit")
@@ -268,7 +289,7 @@ def _chunks(text: str, limit: int):
 def _validated(value: Any, path: str, start: int, end: int, source: str):
     if not isinstance(value, dict) or set(value) != {"findings"} or not isinstance(value["findings"], list):
         raise Deferred("model returned malformed recon JSON")
-    lines, out = source.splitlines(), []
+    lines, out = _ascii_lines(source), []
     for row in value["findings"]:
         line, evidence = (
             row.get("line") if isinstance(row, dict) else None,
@@ -381,7 +402,7 @@ def _recon_prompts(source: str, limit: int, ledger: dict, path: str, route: Mode
     ledger = recon_ledger_context(ledger)
 
     def fit(start, end, body):
-        lines = body.splitlines(keepends=True)
+        lines = _ascii_lines_keepends(body)
         numbered = "".join(f"{start + offset}: {line}" for offset, line in enumerate(lines))
         prompt = json.dumps(
             {"ledger": ledger, "path": path, "start_line": start, "end_line": end, "content": numbered},

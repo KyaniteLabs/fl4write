@@ -20,6 +20,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from typing import Any
 
 from .config import ForgeBinding
@@ -223,9 +224,25 @@ class ForgeAdapter:
 
     bot_login: str = "fl4write[bot]"
 
-    def _paginated(self, path: str, page_size: int, max_pages: int = 10) -> list[dict]:
+    def _paginated(
+        self,
+        path: str,
+        page_size: int,
+        max_pages: int = 10,
+        *,
+        stop_before: datetime | None = None,
+    ) -> list[dict]:
         """Page through until a short page (finding 6: PRs/comments past
-        page one must not be invisible)."""
+        page one must not be invisible).
+
+        When ``stop_before`` is provided on descending-by-updated_at listings
+        (closed PR sweeps), stop cleanly once a full page is proven
+        monotonically descending by ``updated_at`` and its final row is
+        strictly older than ``stop_before``. Avoids tripping the 10-page cap
+        on mature repos (>500 historical closed PRs such as KyaniteLabs/liminal)
+        while staying fail-closed whenever >500 PRs actually updated inside the
+        window or page ordering cannot be proven.
+        """
         out: list[dict] = []
         for page in range(1, max_pages + 1):
             batch = self._call(
@@ -236,6 +253,19 @@ class ForgeAdapter:
             out.extend(batch)
             if len(batch) < page_size:
                 break
+            if stop_before is not None and batch:
+                updated = [
+                    _parse_iso(r.get("updated_at"))
+                    if isinstance(r, dict) and isinstance(r.get("updated_at"), str)
+                    else None
+                    for r in batch
+                ]
+                if (
+                    all(ts is not None for ts in updated)
+                    and all(updated[i] >= updated[i + 1] for i in range(len(updated) - 1))
+                    and updated[-1] < stop_before
+                ):
+                    break
         else:
             # MECE round-1 (luna F1-008): stopped at max_pages with every page
             # full — rows past the cap exist. F12-D002 (reopened): returning
@@ -551,13 +581,14 @@ class GitHubAdapter(ForgeAdapter):
 
     def list_merged_prs(self, repo: str, since_iso: str) -> list[PullRequest]:
         # state=closed includes unmerged (closed-without-merge) PRs: filter on
-        # merged_at. sort=updated keeps freshly-touched PRs first, so recent
-        # merges arrive in the first pages; the pagination cap (10x50) is the
-        # documented discovery bound for very high-volume repos.
-        data = self._paginated(
-            f"/repos/{repo}/pulls?state=closed&sort=updated&direction=desc", page_size=50
-        )
+        # merged_at. sort=updated&direction=desc keeps freshly-touched PRs
+        # first so _paginated stops once updated_at crosses below since.
         since = _parse_iso(since_iso)
+        path = f"/repos/{repo}/pulls?state=closed&sort=updated&direction=desc"
+        if since is not None and getattr(self._paginated, "__func__", None) is ForgeAdapter._paginated:
+            data = self._paginated(path, page_size=50, stop_before=since)
+        else:
+            data = self._paginated(path, page_size=50)
         prs = []
         self._pr_rows_dropped = 0
         for p in data:
@@ -778,10 +809,16 @@ class ForgejoAdapter(ForgeAdapter):
         return prs
 
     def list_merged_prs(self, repo: str, since_iso: str) -> list[PullRequest]:
-        # Forgejo/Gitea: closed pulls carry `merged` + `merged_at`; same
-        # filtered-paginate shape as GitHub.
-        data = self._paginated(f"/repos/{repo}/pulls?state=closed", page_size=50)
+        # Forgejo/Gitea: closed pulls carry `merged` + `merged_at`;
+        # sort=recentupdate returns newest updated_at first so _paginated
+        # stops cleanly past since instead of tripping the 10-page cap on
+        # high-history repos (e.g. KyaniteLabs/liminal).
         since = _parse_iso(since_iso)
+        path = f"/repos/{repo}/pulls?state=closed&sort=recentupdate"
+        if since is not None and getattr(self._paginated, "__func__", None) is ForgeAdapter._paginated:
+            data = self._paginated(path, page_size=50, stop_before=since)
+        else:
+            data = self._paginated(path, page_size=50)
         prs = []
         self._pr_rows_dropped = 0
         for p in data:
