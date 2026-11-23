@@ -150,22 +150,27 @@ def _scrub_once(s: str) -> str:
     # visibility: styles, "fl4write:vN:" markers). Text with none is a no-op.
     if "<" not in s and "!" not in s and ":" not in s:
         return s
-    while True:
-        stepped = _HTML_COMMENT_RE.sub("", s)
-        if stepped == s:
-            break
-        s = stepped
+    if "<!--" in s and "-->" in s:
+        while True:
+            stepped = _HTML_COMMENT_RE.sub("", s)
+            if stepped == s:
+                break
+            s = stepped
     if "<!--" in s:
         # MECE round-1 (terra F1-07): an UNCLOSED comment opener can swallow
         # the remainder of the rendered comment — remove any leftover opener
         s = s.replace("<!--", "")
     s = _DATA_URL_RE.sub("[scrubbed-data-url]", s)
-    s = _BASE64_IMG_RE.sub("[scrubbed-image]", s)
-    s = _REMOTE_IMG_RE.sub("[image removed]", s)
-    s = _ESC_ALT_IMG_RE.sub("[image removed]", s)
-    s = _PROTOCOL_RELATIVE_IMG_RE.sub("[image removed]", s)
-    s = _IMG_REF_USAGE_RE.sub("[image removed]", s)
-    s = _ANGLE_IMG_RE.sub("[image removed]", s)
+    if "![" in s and ")" in s:
+        if "base64" in s.lower():
+            s = _BASE64_IMG_RE.sub("[scrubbed-image]", s)
+        if "//" in s:
+            s = _REMOTE_IMG_RE.sub("[image removed]", s)
+            s = _ESC_ALT_IMG_RE.sub("[image removed]", s)
+            s = _PROTOCOL_RELATIVE_IMG_RE.sub("[image removed]", s)
+            s = _ANGLE_IMG_RE.sub("[image removed]", s)
+    if "![" in s and "][" in s:
+        s = _IMG_REF_USAGE_RE.sub("[image removed]", s)
     s = _SRCSET_RE.sub("&lt;remote-srcset ", s)
     # reference DEFINITIONS feed the reference-style images above; removing
     # the usage alone leaves the URL live for other renderers
@@ -226,7 +231,7 @@ _KNOWN_IDENTIFIERS = {"documentQuerySelector", "getElementById", "getElementByCl
 _ASSIGN_KEY_QUOTED_RE = re.compile(
     r"(?:(?:(?i:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
     r"client[_-]?secret|private[_-]?key)|auth(?:orization)?)s?)[ \t]*[:=][ \t]*"
-    r"(['\"])([^\r\n'\"`]{1,})\1"
+    r"(['\"])([^\r\n'\"`]{1,})(\1?)"
 )
 _ASSIGN_KEY_BARE_RE = re.compile(
     r"(?:(?:(?i:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
@@ -249,8 +254,7 @@ def redact_credentials(text: str) -> str:
     out = text
 
     def _assign_quoted_sub(m: re.Match) -> str:
-        quote = m.group(1)
-        return out[m.start():m.start(2)] + "[redacted]" + quote
+        return out[m.start():m.start(2)] + "[redacted]" + m.group(3)
 
     out = _ASSIGN_KEY_QUOTED_RE.sub(_assign_quoted_sub, out)
 

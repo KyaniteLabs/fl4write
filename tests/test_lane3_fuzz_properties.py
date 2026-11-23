@@ -377,3 +377,18 @@ def test_changes_gate_config_fails_closed_on_yaml_tricks():
 
 def test_each_property_draws_at_least_a_hundred_inputs():
     assert N >= 100
+
+
+def test_scrub_unclosed_comment_and_image_openers_stay_linear_and_unclosed_quote_redacts():
+    t0 = time.monotonic()
+    out_c = scrub.scrub("<!--" * 16_000)
+    out_i = scrub.scrub("![](x" * 16_000)
+    elapsed = time.monotonic() - t0
+    assert "<!--" not in out_c
+    assert len(out_i) > 0
+    assert elapsed < 1.0, f"unclosed-opener scrub took {elapsed:.2f}s"
+
+    redacted = scrub.redact_credentials('API-KEY:"2YZ2Y2bXc12Zab')
+    assert "2YZ2Y2bXc12Zab" not in redacted
+    assert redacted == 'API-KEY:"[redacted]'
+    assert scrub.redact_credentials('password = "abcdef"') == 'password = "[redacted]"'
