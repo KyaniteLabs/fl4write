@@ -18,6 +18,7 @@ import pytest
 from fl4write import config as cfg
 from fl4write import reliability as rel
 from fl4write import reliability_corpus as corpus
+from fl4write import reliability_corpus_clean as corpus_clean
 from fl4write.reliability import (
     ResponseCache,
     confidence_calibration,
@@ -30,7 +31,9 @@ from fl4write.reliability import (
     verdict_signature,
 )
 
-_CORPUS_SRC = Path(corpus.__file__).read_text(encoding="utf-8")
+# clean-case fixtures live in a sibling module; source laws read both
+_CORPUS_SRC = "".join(Path(m.__file__).read_text(encoding="utf-8")
+                      for m in (corpus, corpus_clean))
 
 
 def _offline_config() -> cfg.RepoConfig:
