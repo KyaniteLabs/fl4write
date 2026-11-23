@@ -25,14 +25,11 @@ Audit 2026-09-01:
 from __future__ import annotations
 
 import logging
-
-import re
 import time
-from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
-from . import fixlane, gatekeeper, renderer, state
+from . import fixlane, gatekeeper, renderer, state  # noqa: F401 — tests patch engine.gatekeeper/renderer
 from .config import RepoConfig
 from .forges import ForgeAdapter, ForgeError, adapter_for
 from .models import CycleReport  # CycleReport moved to models (L6 split)
@@ -40,7 +37,8 @@ from .telemetry import TelemetryCustodyError
 from .writeguard import OutOfBoundsWrite
 # sweep family moved to engine_omni (L6 split); run_cycle calls the steps,
 # the aliased names stay re-exported because the tests import them from here
-from .engine_omni import (REVIEW_BUDGET_S, ShadowSink, _ci_watch_step,
+from .engine_omni import REVIEW_BUDGET_S as REVIEW_BUDGET_S  # noqa: F401 re-export
+from .engine_omni import (ShadowSink, _ci_watch_step,
                           _fix_freshness_gate, _omnisweep_step, _retro_sweep)
 from .engine_omni import _CI_BENIGN as _CI_BENIGN  # noqa: F401 re-export
 from .engine_omni import _has_prior_findings as _has_prior_findings
@@ -59,33 +57,19 @@ from .outcomes import (FIX_FAILURES, TERMINAL_STEPS, FixResume, FixStatus, Revie
 from .outcomes import fix_status as _fix_status
 from .outcomes import raw_fix_status as _raw_status
 from .state import CycleLock, CycleLockHeld
+# single-decision steps moved to engine_steps (L6 split); the test-used names
+# stay re-exported here
+from .engine_steps import (_Cycle, _PMStep, _budget_short, _escalate_non_github,
+                           _fixable_findings, _gate_findings, _is_dependency_skip,
+                           _list_merged_guarded, _list_open_prs_guarded, _load_pm_shadow,
+                           _merged_since, _on_model_unavailable, _park_plane_down,
+                           _pm_belt_hit, _publish_review, _run_verify_gate)
+from .engine_steps import MODEL_FAILURE_CAP as MODEL_FAILURE_CAP  # noqa: F401 re-export
+from .engine_steps import _DIR_TEST_RE as _DIR_TEST_RE  # noqa: F401 re-export
+from .engine_steps import _TEST_FILE_RE as _TEST_FILE_RE  # noqa: F401 re-export
+from .engine_steps import _is_test_path as _is_test_path  # noqa: F401 re-export
 
 log = logging.getLogger("fl4write.engine")
-
-
-
-# F10-E004 (sol DOM-E): test discovery must cover the standard conventions —
-# *_test.go/_test.rs/_test.ts/_test.js, *.test.* and *.spec.* for the JS/TS
-# families, python test_* files, and the __tests__/ + tests?/ directory
-# conventions for non-python files. Widening matters: a changed test that
-# discovery misses bypasses the deterministic verifier SILENTLY (no UNVERIFIED
-# state); one it flags but cannot target degrades to UNVERIFIED, never a false
-# Critical.
-_TEST_FILE_RE = re.compile(
-    r"(^|/)(test_[^/]+\.py|[^/]+_test\.(go|rs|ts|js)|"
-    r"[^/]+\.(test|spec)\.(ts|js|tsx|jsx|mjs|cjs)|tests?\.py)$"
-)
-_DIR_TEST_RE = re.compile(
-    r"(^|/)(__tests__/|tests?/)[^/]+\.(ts|js|tsx|jsx|mjs|cjs|go|rs)$"
-)
-
-
-def _is_test_path(path: str) -> bool:
-    """Single source of truth for 'is this changed file a test?' — used by
-    the deterministic verify gate (python files are targetable by pytest;
-    every other convention must reach the UNVERIFIED degrade, never silence)."""
-    return bool(_TEST_FILE_RE.search(path) or _DIR_TEST_RE.search(path))
-MODEL_FAILURE_CAP = 3  # per (PR, head SHA); exceed = alert-and-stop retrying
 
 
 def _mirror_shas(mirrors: list[ForgeAdapter], repo: str, report: CycleReport) -> set[str]:
@@ -138,230 +122,48 @@ def _review_pr(
         report.alerts.append(f"diff unavailable for #{pr.number} — not reviewed, will retry")
         return ReviewStep.DIFF_UNAVAILABLE
     diff_files, diff_text = diff
-    findings: list = []
-
-    # Deterministic spec check first: run the diff's own tests (sandboxed).
-    # Rails (audit A2): NEVER on fork PRs (hostile by org law); GitHub-only
-    # (the fetch is github.com — on Forgejo it silently died per-cycle).
-    # Budget (audit A7): verify can cost ~500s worst case — reserve it or skip.
-    test_like = sorted(p for p in diff_files if _is_test_path(p))
-    if (
-        test_like and config.verify_tests and not config.shadow
-        and not pr.is_fork and primary.name == "github"
-        and (deadline is None or (deadline - time.monotonic()) > REVIEW_BUDGET_S + 500)
-    ):
-        from . import executor as _ex
-
-        verify_outcome: dict[str, str] = {}
-        failing = _ex.verify_diff_tests(pr, config, test_like, deadline=deadline,
-                                        outcome=verify_outcome)
-        if verify_outcome.get("status") == "unverified":
-            if verify_outcome.get("kind") == "policy":
-                report.verify_unverified_policy += 1
-            else:
-                report.verify_unverified_infra += 1
-                report.alerts.append(
-                    f"#{pr.number}: diff's own tests UNVERIFIED (infra: "
-                    f"{verify_outcome.get('reason') or 'unknown'}) — deterministic check did not run"
-                )
-        if failing is not None:
-            findings.append(failing)
-            report.alerts.append(
-                f"#{pr.number}: diff's own tests FAIL at head — deterministic Critical filed"
-            )
-            # MECE round-6 (luna-max F6-C016): verify consumed the budget —
-            # re-check BEFORE starting model work even when it FAILED (the
-            # deterministic finding posts on a later cycle with the model)
-            if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
-                report.alerts.append(f"#{pr.number}: verify consumed the review budget — deferred")
-                return ReviewStep.DEFERRED
-        elif deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S + 5:
-            # MECE round-3 (glm F3-3): verify_tests can consume ~500s of a
-            # ~90s review budget — defer the analyze rather than overrun the
-            # whole cycle on one PR (the old comment claimed a later gate
-            # that never existed)
-            report.alerts.append(f"#{pr.number}: verify consumed the review budget — deferred")
-            return ReviewStep.DEFERRED
+    findings: list[Finding] = []
+    deferred = _run_verify_gate(pr, config, primary, diff_files, findings, report, deadline)
+    if deferred is not None:
+        return deferred
 
     try:
         doc = analyze(pr, diff_files, diff_text, config)
     except ModelPlaneDown as exc:
-        # t_0a2166a1: NO route answered — 402 unfunded / refused / unset
-        # key. Post the deterministic verify finding if the verify lane
-        # produced one (F6-C007: verify evidence is model-independent),
-        # then PARK: zero model_failures counters, no terminal mark, no
-        # needs_review loss. The live burn this prevents: evo-x2-ec#5 hit
-        # 2/3 of its cap on the 2026-11-20 18:00 cycle with the plane
-        # down; one more blind cycle would have terminalized a real PR
-        # SHA with no analysis ever produced.
-        deterministic = [f for f in findings if f.category == "CI"]
-        if deterministic:
-            rh = f"{pr.head_sha[:12]}{len(deterministic):04x}"
-            body = renderer.render_review(
-                pr, deterministic, config, rh, [], diff_truncated=False,
-                post_merge=post_merge)
-            if config.shadow:
-                if shadow_sink:
-                    shadow_sink(config.repo, pr.number, body)
-            else:
-                existing = primary.get_persistent_comment(config.repo, pr.number)
-                if existing:
-                    primary.update_comment(config.repo, pr.number, existing[0], body)
-                else:
-                    primary.create_comment(config.repo, pr.number, body)
-            report.reviewed += 1
-            report.alerts.append(
-                f"#{pr.number}: model plane down — deterministic verify finding "
-                f"posted (model analysis parked, zero failure counters)")
-        if not report.model_parked:
-            report.alerts.append(
-                f"model plane down — reviews PARKED this cycle, zero failure "
-                f"counters written: {exc}")
-        report.model_parked += 1
-        report._plane_down = True
-        log.warning("model plane down for %s#%s (parked, no counters): %s",
-                    config.repo, pr.number, exc)
-        return ReviewStep.MODEL_PARKED
+        return _park_plane_down(pr, findings, config, primary, shadow_sink, report,
+                                post_merge, exc)
     except ModelUnavailable as exc:
-        deterministic = [f for f in findings if f.category == "CI"]
-        if deterministic:
-            # MECE round-6 (luna-max F6-C007): the deterministic verify
-            # finding must never be swallowed by a model outage — post it now
-            # (verify evidence is model-independent), then mark reviewed
-            rh = f"{pr.head_sha[:12]}{len(deterministic):04x}"
-            body = renderer.render_review(
-                pr, deterministic, config, rh, [], diff_truncated=False,
-                post_merge=post_merge)
-            if config.shadow:
-                if shadow_sink:
-                    shadow_sink(config.repo, pr.number, body)
-            else:
-                existing = primary.get_persistent_comment(config.repo, pr.number)
-                if existing:
-                    primary.update_comment(config.repo, pr.number, existing[0], body)
-                else:
-                    primary.create_comment(config.repo, pr.number, body)
-            report.reviewed += 1
-            if config.shadow:
-                report.alerts.append(
-                    f"#{pr.number}: model unavailable — deterministic verify finding "
-                    f"posted to the shadow sink (live retries under its own cap)")
-                return ReviewStep.MODEL_UNAVAILABLE
-            # F11-C003 (reopened F6-C007): posting the deterministic finding
-            # must NOT terminalize the SHA — the old mark_reviewed made
-            # 'reviewed:1' and needs_review False, so the deferred model
-            # analysis was NEVER retried and other defects at this SHA were
-            # permanently invisible. The SHA stays reviewable under the
-            # ordinary model-failure cap; the edit-in-place comment is
-            # idempotent while only the deterministic finding exists.
-            key = f"{pr.number}:{pr.head_sha[:10]}"
-            fails = int(st.get("model_failures", {}).get(key, 0)) + 1
-            st.setdefault("model_failures", {})[key] = fails
-            report.alerts.append(
-                f"#{pr.number}: model unavailable — deterministic verify finding posted "
-                f"(model analysis deferred; attempt {fails}/{MODEL_FAILURE_CAP} at this SHA)")
-            if fails >= MODEL_FAILURE_CAP:
-                state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.MODEL_FAILED_CAP)
-                report.alerts.append(
-                    f"#{pr.number}: model failed {fails}x at this SHA after the "
-                    f"deterministic finding — needs human look")
-                return ReviewStep.MODEL_FAILED_CAP
-            return ReviewStep.MODEL_UNAVAILABLE
-        report.model_unavailable += 1
-        # MECE round-6 (luna-max F6-C005): shadow runs must not consume the
-        # LIVE model-failure counters or reach the live model-failed-cap — the
-        # live cutover then never retries the SHA
-        if config.shadow:
-            log.warning("model unavailable for %s#%s (shadow): %s", config.repo, pr.number, exc)
-            return ReviewStep.MODEL_UNAVAILABLE
-        key = f"{pr.number}:{pr.head_sha[:10]}"
-        fails = int(st.get("model_failures", {}).get(key, 0)) + 1
-        st.setdefault("model_failures", {})[key] = fails
-        if fails >= MODEL_FAILURE_CAP:
-            # Terminal: stop retrying this SHA (the alert asks for a human);
-            # mark it so a re-listed PR is not re-modeled every sweep.
-            state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.MODEL_FAILED_CAP)
-            report.alerts.append(f"#{pr.number}: model failed {fails}x at this SHA — needs human look")
-            return ReviewStep.MODEL_FAILED_CAP
-        log.warning("model unavailable for %s#%s: %s", config.repo, pr.number, exc)
-        return ReviewStep.MODEL_UNAVAILABLE
+        return _on_model_unavailable(pr, findings, config, primary, shadow_sink, st,
+                                     report, post_merge, exc)
     st.get("model_failures", {}).pop(f"{pr.number}:{pr.head_sha[:10]}", None)
 
-    deterministic = [f for f in findings if f.category == "CI"]
-    findings = [f for f in findings if f.category != "CI"] + doc.findings
-    dropped_here = 0  # MECE round-4 (luna F4-006): per-PR count for the comment
-    if findings and config.gatekeeper:
-        findings, dropped, failed_open = gatekeeper.filter_findings(findings, config)
-        report.gatekeeper_dropped += dropped
-        dropped_here = dropped
-        if failed_open:
-            report.gatekeeper_failed += 1
-    # the deterministic verify finding is NEVER gatekeeper-droppable (A4)
-    findings = deterministic + findings
-
-    rh = f"{pr.head_sha[:12]}{len(findings):04x}"
-    previous: list[Finding] = []
-    existing = primary.get_persistent_comment(config.repo, pr.number)
-    if existing:
-        previous = _prior_findings(existing[1])
-    body = renderer.render_review(
-        pr, findings, config, rh, previous,
-        gatekeeper_dropped=dropped_here or 0,
-        diff_truncated=bool(doc.digest.get("_diff_truncated")),
-        post_merge=post_merge,
-    )
-    if config.shadow:
-        if shadow_sink:
-            shadow_sink(config.repo, pr.number, body)
-        report.shadow_only = True
-    elif existing:
-        primary.update_comment(config.repo, pr.number, existing[0], body)
-    else:
-        primary.create_comment(config.repo, pr.number, body)
-    state.mark_reviewed(st, pr.number, pr.head_sha,
-                        ReviewMark.SHADOW if config.shadow else ReviewMark.REVIEWED,
-                        len(findings))
-    report.reviewed += 1
-
-    # finding-level severity into telemetry (the gap: the quality loop
-    # couldn't measure "fixable findings per day" without this)
-    from . import telemetry as _tel
-    sev_counts = Counter(f.severity for f in findings)
-    _tel.emit("review", repo=config.repo, pr=pr.number,
-              findings_total=len(findings), severity=dict(sev_counts),
-              lane="post-merge" if post_merge else "pr")
+    findings, dropped_here = _gate_findings(findings, doc.findings, config, report)
+    _publish_review(pr, findings, bool(doc.digest.get("_diff_truncated")), dropped_here,
+                    config, primary, shadow_sink, st, report, post_merge)
 
     if run_fixes and config.fix.enabled and not config.shadow:
-        if any(f.category == "CI" for f in findings):
-            # audit A5: a verify Critical anchors at the TEST file — the fix
-            # lane patching it is structurally test-weakening. Human surface.
-            findings_for_fix = [f for f in findings if f.category != "CI"]
-            report.alerts.append(
-                f"#{pr.number}: failing-diff Critical posted for HUMAN action — "
-                "the fix lane will not patch test files"
-            )
-        else:
-            findings_for_fix = findings
-        if primary.name != "github":
-            # Comorbidity pass catch: the executor's PR/merge path is
-            # GitHub-hardcoded — attempting anyway burns a model call then
-            # dies as a contained error every cycle (silent feature death).
-            # Fail LOUD as an escalation instead.
-            blocked = "fix lane is GitHub-only in v1 — Forgejo repos are review/comment-only"
-            # MECE round-1 (M3 DOM-C #7): escalate ONCE with the full finding
-            # list — one comment per finding was comment-spam on FJ PRs
-            escalatable = [f for f in findings_for_fix if f.severity in ("Critical", "Major")]
-            if escalatable:
-                primary.create_comment(config.repo, pr.number,
-                                       fixlane.escalate(pr, escalatable, blocked))
-                report.fix_escalations += len(escalatable)
-        else:
-            _fix_lane(pr, findings_for_fix, config, primary, st, report,
-                      post_merge=post_merge, deadline=deadline)
-            if st["prs"][str(pr.number)].get("pending_fixes"):
-                return ReviewStep.FIX_DEFERRED
+        fix_step = _dispatch_fixes(pr, findings, config, primary, st, report,
+                                   post_merge=post_merge, deadline=deadline)
+        if fix_step is not None:
+            return fix_step
 
     return ReviewStep.SHADOW if config.shadow else ReviewStep.REVIEWED
+
+
+def _dispatch_fixes(pr: PullRequest, findings: list[Finding], config: RepoConfig,
+                    primary: ForgeAdapter, st: dict[str, Any], report: CycleReport,
+                    *, post_merge: bool, deadline: float | None) -> ReviewStep | None:
+    """Route a live review's findings to the fix lane (GitHub) or a single
+    escalation (other forges). FIX_DEFERRED when fixes remain pending."""
+    findings_for_fix = _fixable_findings(pr, findings, report)
+    if primary.name != "github":
+        _escalate_non_github(pr, findings_for_fix, config, primary, report)
+        return None
+    _fix_lane(pr, findings_for_fix, config, primary, st, report,
+              post_merge=post_merge, deadline=deadline)
+    if st["prs"][str(pr.number)].get("pending_fixes"):
+        return ReviewStep.FIX_DEFERRED
+    return None
 
 
 def _fix_lane(
@@ -497,6 +299,116 @@ def _poll_fix_merges(config: RepoConfig, primary: ForgeAdapter, report: CycleRep
         report.alerts.append("owned fix merge scan unavailable — will retry")
 
 
+
+def _pm_dependency_skip(c: _Cycle, pr: PullRequest, pm_shadow: dict[str, str]) -> _PMStep | None:
+    """None = not a dependency PR (review it normally)."""
+    if not _is_dependency_skip(pr, c.config):
+        return None
+    c.report.skipped_dependency += 1
+    if c.config.shadow:
+        # F11-C002 (reopened F5-201): shadow NEVER writes live
+        # per-PR terminal state nor advances the live watermark —
+        # the old dependency-skip branch did both, so a live cutover
+        # could miss a shadow-processed PR entirely
+        pm_shadow[str(pr.number)] = pr.head_sha + ":dep"
+        return _PMStep.SKIP
+    state.mark_reviewed(c.st, pr.number, pr.head_sha, ReviewMark.DEPENDENCY_SKIP)
+    return _PMStep.TERMINAL
+
+
+def _pm_already_reviewed(c: _Cycle, pr: PullRequest, since: str) -> _PMStep:
+    """Merged PR already reviewed at this SHA: resume pending fixes only."""
+    config, st, report = c.config, c.st, c.report
+    report.already_done += 1  # poll-invariant no-op: counted, never silent
+    resume = FixResume(_resume_fix_lane(pr, config, c.primary, st, report, c.run_fixes,
+                                        c.deadline, post_merge=True))
+    state.save_state(c.state_path, st)
+    if not st["prs"][str(pr.number)].get("pending_fixes"):
+        return _PMStep.TERMINAL  # already reviewed at this SHA (e.g. while open)
+    if config.shadow:
+        # shadow touches no live belts — skip without mutation
+        return _PMStep.SKIP
+    if resume is FixResume.GATED_OFF:
+        # PM 2026-09-16 (adversarial finding A1): a structurally
+        # off fix lane (Forgejo cutover, fixes disabled, shadow)
+        # used to wedge the merged sweep on this PR forever —
+        # silent, un-healing, blocking every later merge. The
+        # config opted out of fixes; the review itself is
+        # complete, so drop the stale record WITH an alert and
+        # let the sweep proceed.
+        st["prs"][str(pr.number)].pop("pending_fixes", None)
+        st["prs"][str(pr.number)].pop("pending_fix_sha", None)
+        state.save_state(c.state_path, st)
+        report.alerts.append(
+            f"#{pr.number}: stale pending fixes dropped — fix lane is off "
+            "(fixes disabled, shadow, or non-GitHub primary); review itself complete"
+        )
+        return _PMStep.TERMINAL
+    # attempted-but-deferred (e.g. deadline): the record stays
+    # for the next cycle's resume — but never silently
+    report.alerts.append(
+        f"#{pr.number}: merged sweep stalled — pending fixes await resume"
+    )
+    if not config.shadow:  # A2 (2026-09-16): shadow never owns the live watermark
+        st.setdefault("merged_since", since)
+    return _PMStep.STOP
+
+
+def _pm_review(c: _Cycle, pr: PullRequest, pm_shadow: dict[str, str], since: str) -> _PMStep:
+    try:
+        outcome = ReviewStep(_review_pr(
+            pr, c.config, c.primary, c.get_diff, c.shadow_sink, c.st, c.report, c.run_fixes,
+            post_merge=True, deadline=c.deadline,
+        ))
+    except ForgeError as exc:
+        c.report.alerts.append(f"#{pr.number}: forge error contained: {exc}")
+        return _PMStep.STOP  # do not advance the watermark past unprocessed PRs
+    state.save_state(c.state_path, c.st)  # checkpoint after each merged PR
+    if outcome is ReviewStep.SHADOW:
+        pm_shadow[str(pr.number)] = pr.head_sha
+        c.report.postmerge_reviewed += 1
+        return _PMStep.SKIP  # NOT terminal — the live cutover re-reviews and posts
+    if outcome is ReviewStep.FIX_DEFERRED:
+        c.report.postmerge_reviewed += 1
+        if not c.config.shadow:  # A2 (2026-09-16): shadow never owns the live watermark
+            c.st.setdefault("merged_since", since)
+        return _PMStep.STOP
+    if outcome in TERMINAL_STEPS:
+        if outcome is ReviewStep.REVIEWED:
+            c.report.postmerge_reviewed += 1
+        return _PMStep.TERMINAL
+    return _PMStep.STOP  # deferred (diff/model): watermark stops before this PR
+
+
+def _store_pm_shadow(config: RepoConfig, st: dict[str, Any], pm_shadow: dict[str, str]) -> None:
+    if config.shadow and pm_shadow:
+        if len(pm_shadow) > 200:
+            # F11-C016: the shadow belt is bounded — a long shadow soak must
+            # not grow state without limit (entries beyond the newest 200 are
+            # stale merges the live cutover has long passed)
+            pm_shadow = dict(list(pm_shadow.items())[-200:])
+        st["pm_shadow_seen"] = pm_shadow
+    elif not config.shadow and isinstance(st.get("pm_shadow_seen"), dict):
+        st.pop("pm_shadow_seen", None)
+
+
+def _advance_pm_watermark(config: RepoConfig, st: dict[str, Any], merged_prs: list[PullRequest],
+                          terminal: int, row_gap: int) -> None:
+    # Shadow uses pm_shadow_seen as its private dedupe belt. Advancing the live
+    # cursor here can bury earlier shadow-only rows when later rows are already
+    # terminal in live state: `terminal` counts those later rows, while the
+    # prefix slice still contains the shadow rows. A shadow sweep therefore
+    # never owns the live watermark.
+    if terminal and not config.shadow:
+        if row_gap >= 0 and terminal > row_gap:
+            # MECE round-6 (luna-max F6-C013): never advance past a malformed
+            # row — the sweep re-lists it next cycle and the alert persists
+            terminal = row_gap
+        terminal_prs = [p for p in merged_prs[:terminal]]
+        if terminal_prs:
+            state.advance_merged_watermark(st, terminal_prs[-1].merged_at)
+
+
 def _post_merge_sweep(
     config: RepoConfig,
     primary: ForgeAdapter,
@@ -519,47 +431,12 @@ def _post_merge_sweep(
     comment marker hold even on a full rewind. Returns the PR numbers this
     sweep considered — prune keeps their records one cycle so a rewind
     re-list hits the head-SHA guard, not a fresh model call."""
-    from datetime import datetime, timedelta, timezone
-
-    since = state.merged_watermark(st)
-    if not since:
-        since = (
-            datetime.now(timezone.utc) - timedelta(hours=config.post_merge.initial_lookback_h)
-        ).isoformat()
-    try:
-        merged_prs = primary.list_merged_prs(config.repo, since)
-    except ForgeError as exc:
-        report.alerts.append(f"post-merge listing failed (skipped this cycle): {exc}")
-        log.warning("merged-PR listing failed for %s: %s", config.repo, exc)
-        report._merged_listing_incomplete = True
-        report.note_listing_failure()
+    since = _merged_since(st, config)
+    listed = _list_merged_guarded(primary, config, report, since)
+    if listed is None:
         return set()
-    except (ValueError, TypeError, KeyError, AttributeError) as exc:
-        # UltraQA round 3: shape drift degrades the lane, never crashes
-        report.alerts.append(f"post-merge listing degraded (skipped this cycle): {exc}")
-        report._merged_listing_incomplete = True
-        report.note_listing_failure()
-        return set()
-    if not isinstance(merged_prs, list):
-        # MECE round-6 (luna-max F6-C012): a truthy non-list envelope
-        # (dict/None) crashed the row filter below — degrade loudly
-        report.alerts.append(
-            f"post-merge listing wrong shape ({type(merged_prs).__name__}; skipped this cycle)")
-        report._merged_listing_incomplete = True
-        report.note_listing_failure()
-        return set()
-    _raw_rows = merged_prs
-    merged_prs = [p for p in merged_prs if isinstance(p, PullRequest)]
-    if len(merged_prs) != len(_raw_rows):
-        report._merged_listing_incomplete = True
-        report.note_listing_failure()
-        first_bad = next(i for i, r in enumerate(_raw_rows) if not isinstance(r, PullRequest))
-        report.alerts.append(
-            f"post-merge: {len(_raw_rows) - len(merged_prs)} malformed merged rows "
-            f"(first at position {first_bad}) — watermark will NOT advance past them")
-        _row_gap = first_bad  # terminal may never cross the gap
-    else:
-        _row_gap = -1
+    merged_prs, row_gap = listed
+    c = _Cycle(config, primary, state_path, get_diff, shadow_sink, st, report, run_fixes, deadline)
 
     # The cap bounds MODEL WORK (reviews), not list position: PRs already
     # terminal at this SHA (reviewed while open, dependency-skipped) pass
@@ -568,129 +445,226 @@ def _post_merge_sweep(
     terminal = 0  # watermark position: PRs terminally processed, oldest first
     reviewed_budget = 0
     considered: set[int] = set()
-    # MECE round-5 (sol F5-001): shadow runs keep their own dedupe belt and
-    # never advance the live watermark — a shadow-reviewed merged PR must be
-    # re-reviewed (posted) after the live cutover
-    pm_shadow: dict[str, str] = {}
-    if config.shadow:
-        sb = st.get("pm_shadow_seen")
-        if isinstance(sb, dict):
-            pm_shadow = {str(k): v for k, v in sb.items() if isinstance(v, str)}
+    pm_shadow = _load_pm_shadow(config, st)
     for pr in merged_prs:
         considered.add(pr.number)
-        _belt = pm_shadow.get(str(pr.number))
-        if _belt == pr.head_sha or (_belt or "").startswith(pr.head_sha + ":dep"):
-            # F13-C007: dependency skips are recorded as '<sha>:dep' — the
-            # bare compare re-considered the same shadow dependency every cycle
+        if _pm_belt_hit(pm_shadow, pr):
             continue  # already shadow-reviewed at this SHA — belt, not terminal
-        if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+        if _budget_short(deadline):
             report.alerts.append("post-merge sweep deferred — cycle deadline reached")
             break
-        bot_authored = bool(pr.is_bot_author)
-        if bot_authored and fixlane.dependency_depth(pr, pr.title, config) in ("skip",):
-            report.skipped_dependency += 1
-            if config.shadow:
-                # F11-C002 (reopened F5-201): shadow NEVER writes live
-                # per-PR terminal state nor advances the live watermark —
-                # the old dependency-skip branch did both, so a live cutover
-                # could miss a shadow-processed PR entirely
-                pm_shadow[str(pr.number)] = pr.head_sha + ":dep"
-                continue
-            state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.DEPENDENCY_SKIP)
-            terminal += 1
-            continue
-        if not state.needs_review(st, pr.number, pr.head_sha):
-            report.already_done += 1  # poll-invariant no-op: counted, never silent
-            resume = FixResume(_resume_fix_lane(pr, config, primary, st, report, run_fixes,
-                                                deadline, post_merge=True))
-            state.save_state(state_path, st)
-            if st["prs"][str(pr.number)].get("pending_fixes"):
-                if config.shadow:
-                    # shadow touches no live belts — skip without mutation
-                    continue
-                if resume is FixResume.GATED_OFF:
-                    # PM 2026-09-16 (adversarial finding A1): a structurally
-                    # off fix lane (Forgejo cutover, fixes disabled, shadow)
-                    # used to wedge the merged sweep on this PR forever —
-                    # silent, un-healing, blocking every later merge. The
-                    # config opted out of fixes; the review itself is
-                    # complete, so drop the stale record WITH an alert and
-                    # let the sweep proceed.
-                    st["prs"][str(pr.number)].pop("pending_fixes", None)
-                    st["prs"][str(pr.number)].pop("pending_fix_sha", None)
-                    state.save_state(state_path, st)
-                    report.alerts.append(
-                        f"#{pr.number}: stale pending fixes dropped — fix lane is off "
-                        "(fixes disabled, shadow, or non-GitHub primary); review itself complete"
-                    )
-                    terminal += 1
-                    continue
-                # attempted-but-deferred (e.g. deadline): the record stays
-                # for the next cycle's resume — but never silently
+        step = _pm_dependency_skip(c, pr, pm_shadow)
+        if step is None and not state.needs_review(st, pr.number, pr.head_sha):
+            step = _pm_already_reviewed(c, pr, since)
+        elif step is None:
+            if reviewed_budget >= config.post_merge.max_per_cycle:
                 report.alerts.append(
-                    f"#{pr.number}: merged sweep stalled — pending fixes await resume"
+                    f"post-merge backlog: merged PRs pending beyond this cycle's cap "
+                    f"({config.post_merge.max_per_cycle}) — resuming next cycle"
                 )
-                if not config.shadow:  # A2 (2026-09-16): shadow never owns the live watermark
-                    st.setdefault("merged_since", since)
-                break
-            terminal += 1  # already reviewed at this SHA (e.g. while open)
-            continue
-        if reviewed_budget >= config.post_merge.max_per_cycle:
-            report.alerts.append(
-                f"post-merge backlog: merged PRs pending beyond this cycle's cap "
-                f"({config.post_merge.max_per_cycle}) — resuming next cycle"
-            )
-            break  # watermark stops BEFORE this unprocessed PR
-        try:
-            outcome = ReviewStep(_review_pr(
-                pr, config, primary, get_diff, shadow_sink, st, report, run_fixes,
-                post_merge=True, deadline=deadline,
-            ))
-        except ForgeError as exc:
-            report.alerts.append(f"#{pr.number}: forge error contained: {exc}")
-            break  # do not advance the watermark past unprocessed PRs
-        state.save_state(state_path, st)  # checkpoint after each merged PR
-        reviewed_budget += 1
-        if outcome is ReviewStep.SHADOW:
-            pm_shadow[str(pr.number)] = pr.head_sha
-            report.postmerge_reviewed += 1
-            continue  # NOT terminal — the live cutover re-reviews and posts
-        if outcome is ReviewStep.FIX_DEFERRED:
-            report.postmerge_reviewed += 1
-            if not config.shadow:  # A2 (2026-09-16): shadow never owns the live watermark
-                st.setdefault("merged_since", since)
+                break  # watermark stops BEFORE this unprocessed PR
+            step = _pm_review(c, pr, pm_shadow, since)
+            reviewed_budget += 1
+        if step is _PMStep.STOP:
             break
-        if outcome in TERMINAL_STEPS:
-            if outcome is ReviewStep.REVIEWED:
-                report.postmerge_reviewed += 1
+        if step is _PMStep.TERMINAL:
             terminal += 1
-        else:
-            break  # deferred (diff/model): watermark stops before this PR
 
-    if config.shadow and pm_shadow:
-        if len(pm_shadow) > 200:
-            # F11-C016: the shadow belt is bounded — a long shadow soak must
-            # not grow state without limit (entries beyond the newest 200 are
-            # stale merges the live cutover has long passed)
-            pm_shadow = dict(list(pm_shadow.items())[-200:])
-        st["pm_shadow_seen"] = pm_shadow
-    elif not config.shadow and isinstance(st.get("pm_shadow_seen"), dict):
-        st.pop("pm_shadow_seen", None)
-    # Shadow uses pm_shadow_seen as its private dedupe belt. Advancing the live
-    # cursor here can bury earlier shadow-only rows when later rows are already
-    # terminal in live state: `terminal` counts those later rows, while the
-    # prefix slice still contains the shadow rows. A shadow sweep therefore
-    # never owns the live watermark.
-    if terminal and not config.shadow:
-        if _row_gap >= 0 and terminal > _row_gap:
-            # MECE round-6 (luna-max F6-C013): never advance past a malformed
-            # row — the sweep re-lists it next cycle and the alert persists
-            terminal = _row_gap
-        terminal_prs = [p for p in merged_prs[:terminal]]
-        if terminal_prs:
-            state.advance_merged_watermark(st, terminal_prs[-1].merged_at)
+    _store_pm_shadow(config, st, pm_shadow)
+    _advance_pm_watermark(config, st, merged_prs, terminal, row_gap)
     return considered
 
+
+def _bind_adapters(config: RepoConfig) -> tuple[ForgeAdapter, list[ForgeAdapter]]:
+    primary_name = next(k for k, b in config.forges.items() if b.role == "primary")
+    primary: ForgeAdapter = adapter_for(config.forges[primary_name])
+    primary.bot_login = config.bot_login
+    mirrors = [adapter_for(b) for b in config.forges.values() if b.role == "mirror"]
+    for m in mirrors:
+        m.bot_login = config.bot_login
+    return primary, mirrors
+
+
+def _resume_open_pr(c: _Cycle, pr: PullRequest) -> None:
+    """Open PR already reviewed at this SHA: resume pending fixes only."""
+    st, report = c.st, c.report
+    resume = FixResume(_resume_fix_lane(
+        pr, c.config, c.primary, st, report, c.run_fixes, c.deadline))
+    if resume is FixResume.GATED_OFF:
+        # Round-3 hunt: the twin post-merge path drops stale
+        # records with an alert; the open path wedged silently
+        # every cycle. Same drop, same alert, same rationale
+        # (config opted out; the review itself is complete).
+        rec = st.get("prs", {}).get(str(pr.number), {})
+        if rec.pop("pending_fixes", None) is not None:
+            rec.pop("pending_fix_sha", None)
+            report.alerts.append(
+                f"#{pr.number}: stale pending fixes dropped — fix lane is off "
+                "(fixes disabled, shadow, or non-GitHub primary); review itself complete"
+            )
+    if resume is FixResume.ATTEMPTED:
+        # Zero-findings review: mirror the post-merge stall
+        # alert — attempted-but-deferred fixes here were
+        # equally silent while the watermark moved on.
+        pending = st.get("prs", {}).get(str(pr.number), {}).get("pending_fixes") or []
+        if pending:
+            report.alerts.append(
+                f"#{pr.number}: open-PR sweep stalled — "
+                f"{len(pending)} pending fixes await resume"
+            )
+
+
+def _open_pr_step(c: _Cycle, pr: PullRequest, mirror_shas: set[str], trigger_reason: str) -> None:
+    config, st, report = c.config, c.st, c.report
+    mirror_seen = pr.head_sha in mirror_shas
+    if mirror_seen and trigger_reason == "mirror":
+        report.mirror_dedup += 1  # SHA-dedup skip: counted, never silent
+        return  # mirrored PRs are never reviewed twice
+    if _is_dependency_skip(pr, config):
+        report.skipped_dependency += 1
+        if config.shadow:
+            # F14-C001 (reopened F5-201): shadow never writes the
+            # live reviewed marker — a later LIVE run must still
+            # see this PR as unreviewed
+            return
+        state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.DEPENDENCY_SKIP)
+        return
+    if not state.needs_review(st, pr.number, pr.head_sha):
+        report.already_done += 1  # poll-invariant no-op: counted, never silent
+        _resume_open_pr(c, pr)
+        state.save_state(c.state_path, st)
+        return
+    try:
+        _review_pr(pr, config, c.primary, c.get_diff, c.shadow_sink, st, report, c.run_fixes,
+                   deadline=c.deadline)
+    except ForgeError as exc:
+        # Per-PR containment (audit C7): a throttled/broken call
+        # must not abort the cycle or lose already-reviewed state.
+        report.alerts.append(f"#{pr.number}: forge error contained: {exc}")
+        log.warning("forge error on %s#%s (contained): %s", config.repo, pr.number, exc)
+    state.save_state(c.state_path, st)  # checkpoint after each PR
+
+
+def _open_pr_sweep(c: _Cycle, prs: list[PullRequest], mirror_shas: set[str],
+                   trigger_reason: str) -> tuple[set[int], bool]:
+    """Review the open PRs. Returns (open_numbers, truncated_by_deadline)."""
+    open_numbers: set[int] = set()
+    for pr in prs:
+        open_numbers.add(pr.number)
+        c.report.scanned += 1
+        if _budget_short(c.deadline):
+            c.report.alerts.append("cycle deadline reached — remaining PRs deferred to next cycle")
+            return open_numbers, True
+        _open_pr_step(c, pr, mirror_shas, trigger_reason)
+    return open_numbers, False
+
+
+def _merged_lanes(c: _Cycle) -> tuple[set[int], bool]:
+    """Post-merge, ci_watch, retro and omnisweep lanes, in that order.
+    Returns (merged_keep, merged_lane_failed) — the prune barrier inputs."""
+    config, report, deadline = c.config, c.report, c.deadline
+    merged_keep: set[int] = set()
+    merged_lane_failed = False  # F13-C002: prune barrier
+    if config.post_merge.enabled:
+        # BEFORE prune_closed: the sweep's head-SHA guard must see this
+        # cycle's merged records before prune could drop them.
+        if _budget_short(deadline):
+            report.alerts.append("cycle deadline reached — post-merge deferred")
+            report._merged_listing_incomplete = True
+        else:
+            try:
+                merged_keep = _post_merge_sweep(
+                    config, c.primary, c.state_path, c.get_diff, c.shadow_sink, c.st,
+                    report, c.run_fixes, deadline,
+                )
+            except ForgeError as exc:
+                # F13-C002: a failed merged listing must not authorize
+                # destructive pruning (empty keep set = closed!)
+                report.alerts.append(f"post-merge degraded ({exc}) — prune barred")
+                merged_lane_failed = True
+                report.note_listing_failure()
+
+    if config.ci_watch.enabled:
+        if _budget_short(deadline):
+            report.alerts.append("cycle deadline reached — ci_watch deferred")
+        else:
+            _ci_watch_step(config, c.primary, c.st, report, c.run_fixes, deadline)
+
+    if config.retro_audit.enabled:
+        if _budget_short(deadline):
+            report.alerts.append("cycle deadline reached — retro deferred")
+            report._merged_listing_incomplete = True
+        else:
+            try:
+                merged_keep |= _retro_sweep(
+                    config, c.primary, c.state_path, c.get_diff, c.shadow_sink, c.st,
+                    report, deadline,
+                )
+            except ForgeError as exc:
+                report.alerts.append(f"retro degraded ({exc}) — prune barred")
+                merged_lane_failed = True
+                report.note_listing_failure()
+
+    if config.omnisweep.enabled:
+        if _budget_short(deadline):
+            report.alerts.append("cycle deadline reached — omnisweep deferred")
+        else:
+            _omnisweep_step(
+                config, c.primary, c.state_path, c.shadow_sink, c.st, report, deadline,
+            )
+    return merged_keep, merged_lane_failed
+
+
+def _issues_lane(c: _Cycle) -> None:
+    from . import issues as issues_lane
+
+    # F12-C004 (reopened F11-C011): re-check the budget BEFORE the
+    # lane — earlier lanes may have consumed it (model/forge calls).
+    # F13-C001: the summary must exist even when the lane is
+    # deferred (UnboundLocalError used to abort the whole cycle)
+    issue_summary: dict = {}
+    if _budget_short(c.deadline):
+        c.report.alerts.append("cycle deadline reached — issues lane deferred")
+    else:
+        issue_summary = issues_lane.run_issues_cycle(
+            c.config, c.st, c.primary, deadline=c.deadline)
+    c.report.issues_triaged = issue_summary.get("triaged", 0)
+    # F10-B003: a foreign-marker quarantine is a STRUCTURED cycle
+    # alert — the lane claims per-cycle visibility; the claim must
+    # land where operators actually look
+    qn = issue_summary.get("quarantined", 0)
+    if qn:
+        c.report.alerts.append(
+            f"issues lane: {qn} foreign triage marker(s) quarantined "
+            "(no duplicate posted, watermark held) — remove the "
+            "marker or triage the issue manually")
+
+
+def _closing_lanes(c: _Cycle) -> None:
+    """Acceptance metrics, owned-fix merges, and the fix-failure summary."""
+    config, primary, report, deadline = c.config, c.primary, c.report, c.deadline
+    if not config.shadow:
+        from . import metrics
+
+        if _budget_short(deadline):
+            report.alerts.append("cycle deadline reached — acceptance metrics skipped")
+        else:
+            report.acceptance = metrics.acceptance_snapshot(primary, config)
+
+    if (c.run_fixes and primary.name == "github"
+            and config.fix.enabled and config.fix.merge_own_prs
+            and not config.shadow):
+        if _budget_short(deadline):
+            report.alerts.append("cycle deadline reached — owned fix merges deferred")
+        else:
+            _poll_fix_merges(config, primary, report, deadline=deadline)
+
+    if report.fix_failures:
+        # ONE summarizing alert per cycle (V2) — alert fatigue is a
+        # named org incident class; never one line per finding
+        report.alerts.append(
+            f"fix failures: {report.fix_failures} — " + "; ".join(getattr(report, "_fix_failure_notes", [])[:5])
+        )
 
 
 def run_cycle(
@@ -707,181 +681,26 @@ def run_cycle(
     in state.needs_review decides; nothing bypasses it. `get_diff` is
     REQUIRED and may return None on fetch failure (skip, don't fake)."""
     report = CycleReport(repo=config.repo, shadow_only=config.shadow)
-    primary_name = next(k for k, b in config.forges.items() if b.role == "primary")
-    primary: ForgeAdapter = adapter_for(config.forges[primary_name])
-    primary.bot_login = config.bot_login
-    mirrors = [adapter_for(b) for b in config.forges.values() if b.role == "mirror"]
-    for m in mirrors:
-        m.bot_login = config.bot_login
+    primary, mirrors = _bind_adapters(config)
 
     try:
         with CycleLock(state_path.with_suffix(".lock")):
             st = state.load_state(state_path)
+            c = _Cycle(config, primary, state_path, get_diff, shadow_sink, st, report,
+                       run_fixes, deadline)
             mirror_shas = _mirror_shas(mirrors, config.repo, report)
+            prs, listing_failed = _list_open_prs_guarded(primary, config, report)
+            open_numbers, truncated_by_deadline = _open_pr_sweep(c, prs, mirror_shas, trigger_reason)
 
-            listing_failed = False
-            try:
-                prs = primary.list_open_prs(config.repo)
-            except ForgeError as exc:
-                listing_failed = True
-                report.note_listing_failure()
-                report.alerts.append(f"primary unreachable: {exc}")
-                log.warning("primary unreachable for %s: %s", config.repo, exc)
-                prs = []
-            except (ValueError, TypeError, KeyError, AttributeError) as exc:
-                # UltraQA round 2: a forge API SHAPE change (rows missing
-                # fields, unexpected types) is an external-surface failure,
-                # not a bug in the cycle — degrade this lane, never crash it.
-                listing_failed = True
-                report.note_listing_failure()
-                report.alerts.append(f"primary list_open_prs degraded: {exc}")
-                log.warning("list_open_prs shape failure for %s (degraded): %s", config.repo, exc)
-                prs = []
-
-            # F9-C002: the listing ENVELOPE must be a list — a truthy dict
-            # iterates its keys as 'rows' and used to pass the row guard while
-            # listing_failed stayed False (prune then deleted live state)
-            if not isinstance(prs, list):
-                listing_failed = True
-                report.note_listing_failure()
-                report.alerts.append(
-                    f"primary list_open_prs wrong envelope ({type(prs).__name__}; "
-                    "degraded this cycle)")
-                prs = []
-
-            # Adapter contract guard: garbage rows (None, dicts, strings from a
-            # half-parsed API) are dropped with an alert — one bad row must not
-            # crash the cycle (UltraQA round 2, ENG-garbage-rows). F11-C001:
-            # a listing with dropped rows is INCOMPLETE — it must never
-            # authorize destructive pruning or an open_ids replacement (the
-            # drop used to leave listing_failed False and delete reviewed-PR
-            # memory)
-            if not all(isinstance(p, PullRequest) for p in prs):
-                dropped_rows = sum(1 for p in prs if not isinstance(p, PullRequest))
-                report.alerts.append(f"primary returned {dropped_rows} malformed PR rows (dropped)")
-                log.warning("dropped %d malformed PR rows for %s", dropped_rows, config.repo)
-                prs = [p for p in prs if isinstance(p, PullRequest)]
-                listing_failed = True
-                report.note_listing_failure()
-
-            open_numbers = set()
-            truncated_by_deadline = False
-            for pr in prs:
-                open_numbers.add(pr.number)
-                report.scanned += 1
-                if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
-                    truncated_by_deadline = True
-                    report.alerts.append("cycle deadline reached — remaining PRs deferred to next cycle")
-                    break
-                mirror_seen = pr.head_sha in mirror_shas
-                if mirror_seen and trigger_reason == "mirror":
-                    report.mirror_dedup += 1  # SHA-dedup skip: counted, never silent
-                    continue  # mirrored PRs are never reviewed twice
-                bot_authored = bool(pr.is_bot_author)
-                if bot_authored and fixlane.dependency_depth(pr, pr.title, config) in ("skip",):
-                    report.skipped_dependency += 1
-                    if config.shadow:
-                        # F14-C001 (reopened F5-201): shadow never writes the
-                        # live reviewed marker — a later LIVE run must still
-                        # see this PR as unreviewed
-                        continue
-                    state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.DEPENDENCY_SKIP)
-                    continue
-                if not state.needs_review(st, pr.number, pr.head_sha):
-                    report.already_done += 1  # poll-invariant no-op: counted, never silent
-                    resume = FixResume(_resume_fix_lane(
-                        pr, config, primary, st, report, run_fixes, deadline))
-                    if resume is FixResume.GATED_OFF:
-                        # Round-3 hunt: the twin post-merge path drops stale
-                        # records with an alert; the open path wedged silently
-                        # every cycle. Same drop, same alert, same rationale
-                        # (config opted out; the review itself is complete).
-                        rec = st.get("prs", {}).get(str(pr.number), {})
-                        if rec.pop("pending_fixes", None) is not None:
-                            rec.pop("pending_fix_sha", None)
-                            report.alerts.append(
-                                f"#{pr.number}: stale pending fixes dropped — fix lane is off "
-                                "(fixes disabled, shadow, or non-GitHub primary); review itself complete"
-                            )
-                    if resume is FixResume.ATTEMPTED:
-                        # Zero-findings review: mirror the post-merge stall
-                        # alert — attempted-but-deferred fixes here were
-                        # equally silent while the watermark moved on.
-                        pending = st.get("prs", {}).get(str(pr.number), {}).get("pending_fixes") or []
-                        if pending:
-                            report.alerts.append(
-                                f"#{pr.number}: open-PR sweep stalled — "
-                                f"{len(pending)} pending fixes await resume"
-                            )
-                    state.save_state(state_path, st)
-                    continue
-                try:
-                    _review_pr(pr, config, primary, get_diff, shadow_sink, st, report, run_fixes,
-                               deadline=deadline)
-                except ForgeError as exc:
-                    # Per-PR containment (audit C7): a throttled/broken call
-                    # must not abort the cycle or lose already-reviewed state.
-                    report.alerts.append(f"#{pr.number}: forge error contained: {exc}")
-                    log.warning("forge error on %s#%s (contained): %s", config.repo, pr.number, exc)
-                state.save_state(state_path, st)  # checkpoint after each PR
-
-            merged_keep: set[int] = set()
-            merged_lane_failed = False  # F13-C002: prune barrier
             # F11-C011 (reopened F6-C016/C017): every post-review lane checks
             # the remaining budget BEFORE starting — the deadline used to stop
             # review work but the issues/metrics lanes still ran model/forge
             # calls past expiry, defeating the inner budget (outer kill risk)
-            if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+            if _budget_short(deadline):
                 report.alerts.append("cycle deadline reached — post-review lanes deferred to next cycle")
                 state.save_state(state_path, st)
                 return report
-            if config.post_merge.enabled:
-                # BEFORE prune_closed: the sweep's head-SHA guard must see this
-                # cycle's merged records before prune could drop them.
-                if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
-                    report.alerts.append("cycle deadline reached — post-merge deferred")
-                    report._merged_listing_incomplete = True
-                else:
-                    try:
-                        merged_keep = _post_merge_sweep(
-                            config, primary, state_path, get_diff, shadow_sink, st,
-                            report, run_fixes, deadline,
-                        )
-                    except ForgeError as exc:
-                        # F13-C002: a failed merged listing must not authorize
-                        # destructive pruning (empty keep set = closed!)
-                        report.alerts.append(f"post-merge degraded ({exc}) — prune barred")
-                        merged_lane_failed = True
-                        report.note_listing_failure()
-
-            if config.ci_watch.enabled:
-                if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
-                    report.alerts.append("cycle deadline reached — ci_watch deferred")
-                else:
-                    _ci_watch_step(config, primary, st, report, run_fixes, deadline)
-
-            if config.retro_audit.enabled:
-                if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
-                    report.alerts.append("cycle deadline reached — retro deferred")
-                    report._merged_listing_incomplete = True
-                else:
-                    try:
-                        merged_keep |= _retro_sweep(
-                            config, primary, state_path, get_diff, shadow_sink, st,
-                            report, deadline,
-                        )
-                    except ForgeError as exc:
-                        report.alerts.append(f"retro degraded ({exc}) — prune barred")
-                        merged_lane_failed = True
-                        report.note_listing_failure()
-
-            if config.omnisweep.enabled:
-                if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
-                    report.alerts.append("cycle deadline reached — omnisweep deferred")
-                else:
-                    _omnisweep_step(
-                        config, primary, state_path, shadow_sink, st, report, deadline,
-                    )
+            merged_keep, merged_lane_failed = _merged_lanes(c)
 
             # MECE round-4 (luna F4-002): never prune on a listing FAILURE or
             # deadline truncation — empty open_numbers would delete every
@@ -896,51 +715,8 @@ def run_cycle(
                 state.prune_closed(st, open_numbers | merged_keep)
 
             if run_issues and config.issues_enabled:
-                from . import issues as issues_lane
-
-                # F12-C004 (reopened F11-C011): re-check the budget BEFORE the
-                # lane — earlier lanes may have consumed it (model/forge calls).
-                # F13-C001: the summary must exist even when the lane is
-                # deferred (UnboundLocalError used to abort the whole cycle)
-                issue_summary: dict = {}
-                if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
-                    report.alerts.append("cycle deadline reached — issues lane deferred")
-                else:
-                    issue_summary = issues_lane.run_issues_cycle(
-                        config, st, primary, deadline=deadline)
-                report.issues_triaged = issue_summary.get("triaged", 0)
-                # F10-B003: a foreign-marker quarantine is a STRUCTURED cycle
-                # alert — the lane claims per-cycle visibility; the claim must
-                # land where operators actually look
-                qn = issue_summary.get("quarantined", 0)
-                if qn:
-                    report.alerts.append(
-                        f"issues lane: {qn} foreign triage marker(s) quarantined "
-                        "(no duplicate posted, watermark held) — remove the "
-                        "marker or triage the issue manually")
-
-            if not config.shadow:
-                from . import metrics
-
-                if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
-                    report.alerts.append("cycle deadline reached — acceptance metrics skipped")
-                else:
-                    report.acceptance = metrics.acceptance_snapshot(primary, config)
-
-            if (run_fixes and primary.name == "github"
-                    and config.fix.enabled and config.fix.merge_own_prs
-                    and not config.shadow):
-                if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
-                    report.alerts.append("cycle deadline reached — owned fix merges deferred")
-                else:
-                    _poll_fix_merges(config, primary, report, deadline=deadline)
-
-            if report.fix_failures:
-                # ONE summarizing alert per cycle (V2) — alert fatigue is a
-                # named org incident class; never one line per finding
-                report.alerts.append(
-                    f"fix failures: {report.fix_failures} — " + "; ".join(getattr(report, "_fix_failure_notes", [])[:5])
-                )
+                _issues_lane(c)
+            _closing_lanes(c)
             state.save_state(state_path, st)
     except CycleLockHeld as exc:
         log.warning("cycle lock held — skipping this cycle (never double-post): %s", exc)
