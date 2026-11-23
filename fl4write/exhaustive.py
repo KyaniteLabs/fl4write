@@ -288,12 +288,13 @@ def _suite_runner(args):
         return _test
     from functools import partial
 
-    options = {"isolation": "docker", "image": getattr(args, "test_image", None)}
+    model_proxy = None
     if getattr(args, "live_model_tests", False):
-        options["model_proxy"] = getattr(args, "_model_proxy", None)
-        if options["model_proxy"] is None:
+        model_proxy = getattr(args, "_model_proxy", None)
+        if model_proxy is None:
             raise Deferred("live model tests require the active round transport")
-    return partial(_test, **options)
+    return partial(_test, isolation="docker", image=getattr(args, "test_image", None),
+                   model_proxy=model_proxy)
 
 
 def _escalate(path: Path, reason: str, state: dict[str, Any]):

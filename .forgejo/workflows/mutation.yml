@@ -4,7 +4,8 @@ name: Mutation
 # decides which findings get posted across the fleet. Not a required check
 # (~2 min clean); the run goes red if the mutation score drops below 94%
 # (baseline 96.9% = killed/(killed+survived+timeout), the formula below), so a weakening of the tests is visible
-# without blocking merges.
+# without blocking merges. A red nightly run opens (or updates) a tracking issue
+# and the next green run closes it — the lane once failed 13 nights unnoticed.
 on:
   schedule:
     - cron: "53 1 * * *"
@@ -12,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.sha }}
@@ -35,7 +37,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install deps and pinned mutmut
-        run: python3 -m pip install --no-cache-dir -e ".[dev]" mutmut==3.8.1
+        run: python3 -m pip install --no-cache-dir -c constraints/dev.txt -e ".[dev]" mutmut==3.8.1
       - name: Mutation score of the gatekeeper (break below 94%)
         run: |
           mutmut run
@@ -60,3 +62,21 @@ jobs:
           path: mutants/mutmut-cicd-stats.json
           if-no-files-found: warn
           retention-days: 30
+      - name: Open/update tracking issue (red mutation lane)
+        if: ${{ failure() && github.event_name == 'schedule' }}
+        env:
+          CI_ISSUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          python3 tools/ci-failure-issue.py fail --api "$API" --repo "$REPO" --title "Mutation lane red: mutation-score" --body "Nightly mutation-score failed: $RUN_URL"
+      - name: Resolve tracking issue (green mutation lane)
+        if: ${{ success() && github.event_name == 'schedule' }}
+        env:
+          CI_ISSUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          python3 tools/ci-failure-issue.py resolve --api "$API" --repo "$REPO" --title "Mutation lane red: mutation-score" --body "Nightly mutation-score is green again: $RUN_URL"

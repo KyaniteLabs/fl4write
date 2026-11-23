@@ -399,11 +399,11 @@ def _normalize_aux(data: dict[str, Any]) -> dict[str, Any]:
             log.warning("state %s: non-dict %r dropped (bounded reconcile)", key, v)
             out.pop(key, None)
         else:
-            kept = {k: int(x) for k, x in v.items()
-                    if isinstance(x, int) and not isinstance(x, bool)}
-            if len(kept) != len(v):
+            kept_map = {k: int(x) for k, x in v.items()
+                        if isinstance(x, int) and not isinstance(x, bool)}
+            if len(kept_map) != len(v):
                 log.warning("state %s: dropping non-int values (bounded reconcile)", key)
-            out[key] = kept
+            out[key] = kept_map
     for key in ("omni_scanned_total", "omni_next_id", "omni_total",
                 "omni_report_version"):
         v = out.get(key)

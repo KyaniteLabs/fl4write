@@ -260,10 +260,11 @@ class ForgeAdapter:
                     else None
                     for r in batch
                 ]
+                stamps = [ts for ts in updated if ts is not None]
                 if (
-                    all(ts is not None for ts in updated)
-                    and all(updated[i] >= updated[i + 1] for i in range(len(updated) - 1))
-                    and updated[-1] < stop_before
+                    len(stamps) == len(updated)
+                    and all(stamps[i] >= stamps[i + 1] for i in range(len(stamps) - 1))
+                    and stamps[-1] < stop_before
                 ):
                     break
         else:
@@ -372,7 +373,7 @@ class ForgeAdapter:
         # never False — the ci_watch contract keeps findings on None
         return None
 
-    def check_annotations(self, repo: str, check_run_id: int) -> list[dict] | None:
+    def check_annotations(self, repo: str, check_run_id: int | str) -> list[dict] | None:
         """Annotations for one check-run: [{path, start_line, message, level}]."""
         try:
             rows = self._paginated(f"/repos/{repo}/check-runs/{check_run_id}/annotations", page_size=50)
@@ -512,12 +513,13 @@ class ForgeAdapter:
         n = p.get("number")
         if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
             return None
-        head = p.get("head") if isinstance(p.get("head"), dict) else None
+        head_raw, user_raw = p.get("head"), p.get("user")
+        head = head_raw if isinstance(head_raw, dict) else None
         head_sha = head.get("sha") if head else None
         title, body = p.get("title"), p.get("body")
-        user = p.get("user") if isinstance(p.get("user"), dict) else {}
+        user = user_raw if isinstance(user_raw, dict) else {}
         login = user.get("login")
-        if not isinstance(head_sha, str) or not head_sha \
+        if head is None or not isinstance(head_sha, str) or not head_sha \
                 or not isinstance(title, (str, type(None))) \
                 or not isinstance(body, (str, type(None))) \
                 or not isinstance(login, (str, type(None))):
@@ -589,7 +591,7 @@ class GitHubAdapter(ForgeAdapter):
             data = self._paginated(path, page_size=50, stop_before=since)
         else:
             data = self._paginated(path, page_size=50)
-        prs = []
+        dated: list[tuple[datetime, PullRequest]] = []
         self._pr_rows_dropped = 0
         for p in data:
             if not isinstance(p, dict):  # F7-D004: row guard
@@ -616,8 +618,11 @@ class GitHubAdapter(ForgeAdapter):
                 log.warning(_log_row(self.name, "merged-pr row malformed (skipped)", p))
                 self._pr_rows_dropped += 1
                 continue
-            prs.append(pr)
-        prs.sort(key=lambda pr: _parse_iso(pr.merged_at))  # oldest instant first
+            dated.append((merged, pr))
+        # oldest instant first (stable: same-instant rows keep listing order);
+        # merged is _parse_iso(pr.merged_at), already validated non-None
+        dated.sort(key=lambda row: row[0])
+        prs = [pr for _, pr in dated]
         # F14-D007: malformed rows were discarded — the enumeration is
         # INCOMPLETE; returning a filtered list as complete lets the engine
         # prune live state or advance watermarks past unseen rows
@@ -640,26 +645,25 @@ class GitHubAdapter(ForgeAdapter):
             cid = c.get("id")
             cbody = c.get("body")
             cuser = c.get("user")
+            clogin = cuser.get("login") if isinstance(cuser, dict) else None
             # F14-D008: an OWN marked comment with an unusable id is
             # UNCERTAIN, never absence — the engine used to create a duplicate
-            if isinstance(cbody, str) and isinstance(cuser, dict) \
-                    and isinstance(cuser.get("login"), str) \
+            if isinstance(cbody, str) and isinstance(clogin, str) \
                     and any(prefix in cbody for prefix in renderer.LEGACY_MARKER_PREFIXES) \
-                    and is_own_identity(cuser.get("login"), self.bot_login) \
+                    and is_own_identity(clogin, self.bot_login) \
                     and (isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0):
                 raise ForgeError(
                     f"{self.name} comment on {repo}#{number}: own marker with "
                     "unusable id — refusing (at-most-once)")
             if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0 \
                     or not isinstance(cbody, str) \
-                    or not isinstance(cuser, dict) \
-                    or not isinstance(cuser.get("login"), str):
+                    or not isinstance(clogin, str):
                 # F7-D005: rows need usable identity fields before marker
                 # matching — malformed forge content never escapes
                 log.warning(_log_row(self.name, "comment row malformed (skipped)", c))
                 continue
             body = cbody
-            author = cuser.get("login").lower()
+            author = clogin.lower()
             # Marker substring alone is hijackable by any commenter (review
             # finding 2): require BOTH marker and our own authorship.
             if any(prefix in body for prefix in renderer.LEGACY_MARKER_PREFIXES) and is_own_identity(
@@ -819,7 +823,7 @@ class ForgejoAdapter(ForgeAdapter):
             data = self._paginated(path, page_size=50, stop_before=since)
         else:
             data = self._paginated(path, page_size=50)
-        prs = []
+        dated: list[tuple[datetime, PullRequest]] = []
         self._pr_rows_dropped = 0
         for p in data:
             if not isinstance(p, dict):  # F8-004: per-row guard like GitHub
@@ -845,8 +849,9 @@ class ForgejoAdapter(ForgeAdapter):
                 log.warning(_log_row(self.name, "merged-pr row malformed (skipped)", p))
                 self._pr_rows_dropped += 1
                 continue
-            prs.append(pr)
-        prs.sort(key=lambda pr: _parse_iso(pr.merged_at))
+            dated.append((merged, pr))
+        dated.sort(key=lambda row: row[0])  # oldest instant first (stable)
+        prs = [pr for _, pr in dated]
         # F14-D007: malformed rows were discarded — the enumeration is
         # INCOMPLETE; returning a filtered list as complete lets the engine
         # prune live state or advance watermarks past unseen rows
@@ -867,26 +872,25 @@ class ForgejoAdapter(ForgeAdapter):
             cid = c.get("id")
             cbody = c.get("body")
             cuser = c.get("user")
+            clogin = cuser.get("login") if isinstance(cuser, dict) else None
             # F14-D008: an OWN marked comment with an unusable id is
             # UNCERTAIN, never absence — the engine used to create a duplicate
-            if isinstance(cbody, str) and isinstance(cuser, dict) \
-                    and isinstance(cuser.get("login"), str) \
+            if isinstance(cbody, str) and isinstance(clogin, str) \
                     and any(prefix in cbody for prefix in renderer.LEGACY_MARKER_PREFIXES) \
-                    and is_own_identity(cuser.get("login"), self.bot_login) \
+                    and is_own_identity(clogin, self.bot_login) \
                     and (isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0):
                 raise ForgeError(
                     f"{self.name} comment on {repo}#{number}: own marker with "
                     "unusable id — refusing (at-most-once)")
             if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0 \
                     or not isinstance(cbody, str) \
-                    or not isinstance(cuser, dict) \
-                    or not isinstance(cuser.get("login"), str):
+                    or not isinstance(clogin, str):
                 # F7-D005: rows need usable identity fields before marker
                 # matching — malformed forge content never escapes
                 log.warning(_log_row(self.name, "comment row malformed (skipped)", c))
                 continue
             body = cbody
-            author = cuser.get("login").lower()
+            author = clogin.lower()
             if any(prefix in body for prefix in renderer.LEGACY_MARKER_PREFIXES) and is_own_identity(
                 author, self.bot_login
             ):
@@ -988,7 +992,8 @@ class ForgejoAdapter(ForgeAdapter):
             tree_cache: dict[str, list] = {}
             _push_budget = 200_000
             on_stack: set[str] = set()
-            stack: list[tuple[str, str, list]] = []  # (sha, prefix, entries)
+            # (sha, prefix, entries) frames and (EXIT, sha) markers
+            stack: list[tuple[str, str, list] | tuple[str, str]] = []
 
             def entries_of(sha: str) -> list:
                 nonlocal truncated, fetch_budget
@@ -1038,7 +1043,8 @@ class ForgejoAdapter(ForgeAdapter):
                     push_task(sha, tpath + "/")
             while stack:
                 item = stack.pop()
-                if item[0] == "\x00exit":
+                # discriminate by arity, not by a sha value a forge controls
+                if len(item) == 2:
                     # F8-002: ancestors stay on_stack until ALL descendants
                     # finished (EXIT marker below the children we pushed)
                     on_stack.discard(item[1])

@@ -65,7 +65,7 @@ class FixError(RuntimeError):
 
 
 def _result(status: str, reason: str, reviewed_head: str, **extra: Any) -> dict:
-    out = {
+    out: dict[str, Any] = {
         "status": status,
         "reason": reason,
         "reviewed_head": reviewed_head,
@@ -500,6 +500,7 @@ class _Forge:
             raise FixError("branch protection policy is unqueryable")
         if not info["protected"]:
             return set()
+        contexts: object
         if self.github:
             policy = self.call("GET", f"/repos/{repo}/branches/{quoted}/protection/required_status_checks")
             if not isinstance(policy, dict) or not isinstance(policy.get("contexts"), list):
@@ -561,7 +562,7 @@ class _Forge:
         rows = self.pages(f"/repos/{repo}/commits/{sha}/statuses")
         if not rows:
             return None
-        latest = {}
+        latest: dict[str, dict] = {}
         for row in rows:
             context, identifier = row.get("context"), row.get("id")
             if not isinstance(context, str) or not context or type(identifier) is not int:

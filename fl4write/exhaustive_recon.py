@@ -5,7 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from concurrent.futures import Future
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Literal
+
+if TYPE_CHECKING:
+    from .config import ModelRoute
 
 
 def _digest(value):
@@ -186,7 +191,7 @@ def _fake_call(queue, ordinal):
     return call
 
 
-def _invoke(call, route, prompt, system, envelope):
+def _invoke(call: Callable[..., str], route: ModelRoute, prompt: str, system: str, envelope: str) -> dict[Any, Any]:
     """Run one model call + envelope parse inside the pool thread. Kept at
     module level (not a closure) so submit() binds its arguments eagerly and
     the transport call itself executes in the worker thread."""
@@ -292,7 +297,10 @@ def _concurrent_pass(sources, request, route, screen_route, ledger, progress, ca
             # ahead of the first flagged chunk accept immediately (nothing can
             # precede them); flagged ones reserve-then-dispatch their deep leg
             # into the same pool.
-            deeps, rows = [], [None] * admissible
+            # A row is True (clean, accepted ahead of the first flag), None
+            # (clean but held behind a flag) or the deep leg's findings dict.
+            deeps: list[tuple[int, Future[dict[Any, Any]]]] = []
+            rows: list[dict[Any, Any] | Literal[True] | None] = [None] * admissible
             for offset, future in enumerate(screens):
                 path, source, digest, start, end, prompt = window[offset]
                 try:
@@ -336,12 +344,12 @@ def _concurrent_pass(sources, request, route, screen_route, ledger, progress, ca
                     raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
             for offset in range(admissible):
                 path, source, digest, start, end, prompt = window[offset]
-                value = rows[offset]
-                if value is True:
+                row = rows[offset]
+                if row is True:
                     continue  # already accepted ahead of the first flagged chunk
-                if value is not None:
-                    findings += _validated(value, path, start, end, source)
-                    progress.accept_screened(prompt, True, value)
+                if row is not None:
+                    findings += _validated(row, path, start, end, source)
+                    progress.accept_screened(prompt, True, row)
                 else:
                     progress.accept_screened(prompt, False, None)
                 coverage.append({"path": path, "sha256": digest, "bytes": len(source.encode()),

@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import re
 import urllib.parse
+from typing import TypeGuard
 
 from . import telemetry
 
@@ -129,7 +130,7 @@ def host_of(base: str) -> str:
         return ""
 
 
-def _valid_repo_name(repo: str | None) -> bool:
+def _valid_repo_name(repo: str | None) -> TypeGuard[str]:
     if not isinstance(repo, str) or not repo or repo.count("/") != 1:
         return False
     owner, name = repo.split("/", 1)

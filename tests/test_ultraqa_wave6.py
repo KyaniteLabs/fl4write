@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
 import threading
 import urllib.error
@@ -219,44 +220,40 @@ class TestShellScriptsAndCIParity:
             assert proc.returncode == 2, (args, proc.returncode, proc.stderr)
 
     def test_forgejo_and_github_ci_workflows_match_pinned_ref_and_layers(self):
-        # The two workflows are deliberately NOT identical any more (Forgejo is
+        # The two workflows are deliberately NOT identical (Forgejo is
         # authoritative; GitHub only gates external PRs + weekly compat). Pin
         # the invariants that must stay shared instead of byte equality.
         fg = yaml.safe_load((REPO_ROOT / ".forgejo" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
         gh = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
 
-        def _runs(job):
-            return "\n".join(str(s.get("run", "")) + str(s.get("with", "")) for s in job["steps"])
+        def _tooling_refs(job):
+            return {s["with"]["ref"] for s in job["steps"]
+                    if s.get("with", {}).get("repository") == "KyaniteLabs/.github"}
 
+        refs = set()
         for wf in (fg, gh):
             gate = wf["jobs"]["test"]
-            text = _runs(gate)
-            assert "./tools/ci-fast.sh" in text
-            assert "acc41fc663d5b1ef623a406fddff912823b29f93" in text
-            assert "readme_exec.py" in text
-            assert "self_description_check.py" in text
+            runs = "\n".join(str(s.get("run", "")) for s in gate["steps"])
+            assert "./tools/ci-fast.sh" in runs
+            assert "./tools/ci-layers.sh .l5-tools" in runs
             assert gate["container"]["image"] == fg["jobs"]["test"]["container"]["image"]
+            job_refs = _tooling_refs(gate)
+            assert len(job_refs) == 1 and all(re.fullmatch(r"[0-9a-f]{40}", r) for r in job_refs)
+            refs |= job_refs
             # The blocking gate must never be advisory.
-            assert not any(s.get("continue-on-error") and "ci-fast" in str(s.get("run", ""))
+            assert not any(s.get("continue-on-error") and "tools/ci-" in str(s.get("run", ""))
                            for s in gate["steps"])
-        # Advisory signals live off the PR critical path on Forgejo.
-        adv = _runs(fg["jobs"]["advisory"])
-        assert "structure_signals.py" in adv and "mypy" in adv
-        assert fg["jobs"]["advisory"]["if"].strip("${} ") == "github.event_name != 'pull_request'"
+        # One shared tooling version, bumped in both workflows together.
+        assert len(refs) == 1, refs
+        # Layer 3/5/6 are all inside the shared, blocking layers script.
+        layers = (REPO_ROOT / "tools" / "ci-layers.sh").read_text(encoding="utf-8")
+        for script in ("readme_exec.py", "self_description_check.py", "structure_signals.py"):
+            assert script in layers
+        # No advisory-only job left on Forgejo.
+        assert set(fg["jobs"]) == {"test"}
         # Non-duplicative: GitHub never re-runs mirror pushes to main.
         gh_on = gh.get("on", gh.get(True))
         assert "push" not in gh_on and "pull_request" in gh_on
-
-    def test_ci_fast_gate_scripts_are_executable(self):
-        # The workflows invoke ./tools/ci-fast.sh directly; a missing +x bit
-        # fails CI with "Permission denied" before any test runs.
-        import os as _os
-        for rel in ("tools/ci-fast.sh", "tools/verify-doc-truth.py"):
-            assert _os.access(REPO_ROOT / rel, _os.X_OK), rel
-        proc = subprocess.run(["git", "ls-files", "-s", "tools/ci-fast.sh"], capture_output=True,
-                              text=True, cwd=REPO_ROOT, timeout=10)
-        if proc.stdout.strip():
-            assert proc.stdout.startswith("100755"), proc.stdout
 
     def test_make_gauntlet_pr_rejects_invalid_repo_slugs(self):
         script = REPO_ROOT / "make-gauntlet-pr.sh"

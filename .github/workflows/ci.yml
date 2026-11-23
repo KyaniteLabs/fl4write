@@ -2,9 +2,11 @@
 # (.forgejo/workflows/ci.yml); this file is deliberately NON-duplicative:
 #   * no run on main pushes (those are mirror pushes Forgejo already gated);
 #   * `test` gates external pull requests with the same shared fast gate
-#     (tools/ci-fast.sh) plus Layer 3/5 checks at the same pinned tooling ref;
+#     (tools/ci-fast.sh) plus blocking Layer 3/5/6 (tools/ci-layers.sh) at the same pinned tooling ref;
 #   * `compat` runs weekly (and on dispatch) across Python 3.11-3.13 and
-#     verifies a clean wheel install outside the source tree.
+#     verifies a clean wheel install outside the source tree. A red scheduled
+#     run opens (or updates) a tracking issue; the next green one closes it.
+# Dependencies install from constraints/dev.txt (fully pinned tree).
 name: ci
 on:
   pull_request: {}
@@ -28,9 +30,9 @@ jobs:
         run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with: {persist-credentials: false}
-      - name: Install editable package and dev dependencies
-        run: pip install -e ".[dev]"
-      - name: Fast gate (ruff + parallel pytest + single-pass doc-truth)
+      - name: Install editable package and pinned dev dependencies
+        run: pip install -c constraints/dev.txt -e ".[dev]"
+      - name: Fast gate (ruff + mypy + parallel pytest + single-pass doc-truth)
         shell: bash
         run: ./tools/ci-fast.sh
       - name: Check out the shared CI tooling
@@ -40,37 +42,17 @@ jobs:
           ref: acc41fc663d5b1ef623a406fddff912823b29f93
           path: .l5-tools
           persist-credentials: false
-      - name: Layer 3 executable README blocks
+      - name: Layers 3/5/6 (README blocks, self-description, structure ratchet)
         shell: bash
-        run: |
-          set -uo pipefail
-          script=".l5-tools/scripts/readme_exec.py"
-          [ -f "$script" ] || { echo "readme-exec script missing" >&2; exit 1; }
-          rc=0
-          python3 "$script" . || rc=$?
-          if [ "$rc" -eq 2 ]; then
-            echo "gate evidence: executable README check not applicable here"
-          elif [ "$rc" -ne 0 ]; then
-            exit "$rc"
-          fi
-      - name: Layer 5 self-description consistency
-        shell: bash
-        run: |
-          set -uo pipefail
-          script=".l5-tools/scripts/self_description_check.py"
-          [ -f "$script" ] || { echo "self-description check script missing" >&2; exit 1; }
-          rc=0
-          python3 "$script" . || rc=$?
-          if [ "$rc" -eq 2 ]; then
-            echo "gate evidence: self-description check not applicable here"
-          elif [ "$rc" -ne 0 ]; then
-            exit "$rc"
-          fi
+        run: ./tools/ci-layers.sh .l5-tools
 
   compat:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
     strategy:
       fail-fast: false
       matrix:
@@ -83,7 +65,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Build wheel
         run: |
-          python -m pip install -q build
+          python -m pip install -q build==1.6.1
           python -m build --wheel --outdir dist/
       - name: Clean wheel install smoke (outside the source tree)
         shell: bash
@@ -98,5 +80,25 @@ jobs:
         # nested re-run here so per-interpreter skips cannot flap the count.
         env: {FL4WRITE_DOC_TRUTH_NESTED: "1"}
         run: |
-          python -m pip install -q -e ".[dev]"
+          python -m pip install -q -c constraints/dev.txt -e ".[dev]"
           python -m pytest tests/ -n auto --dist worksteal -q
+      - name: Open/update tracking issue (red weekly compat)
+        if: ${{ failure() && github.event_name == 'schedule' }}
+        env:
+          CI_ISSUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PY: ${{ matrix.python }}
+        run: |
+          python3 tools/ci-failure-issue.py fail --api "$API" --repo "$REPO" --title "Weekly compat red: Python $PY" --body "Weekly compat (Python $PY) failed: $RUN_URL"
+      - name: Resolve tracking issue (green weekly compat)
+        if: ${{ success() && github.event_name == 'schedule' }}
+        env:
+          CI_ISSUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PY: ${{ matrix.python }}
+        run: |
+          python3 tools/ci-failure-issue.py resolve --api "$API" --repo "$REPO" --title "Weekly compat red: Python $PY" --body "Weekly compat (Python $PY) is green again: $RUN_URL"

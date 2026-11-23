@@ -152,7 +152,18 @@ def _review_pr(
     ):
         from . import executor as _ex
 
-        failing = _ex.verify_diff_tests(pr, config, test_like, deadline=deadline)
+        verify_outcome: dict[str, str] = {}
+        failing = _ex.verify_diff_tests(pr, config, test_like, deadline=deadline,
+                                        outcome=verify_outcome)
+        if verify_outcome.get("status") == "unverified":
+            if verify_outcome.get("kind") == "policy":
+                report.verify_unverified_policy += 1
+            else:
+                report.verify_unverified_infra += 1
+                report.alerts.append(
+                    f"#{pr.number}: diff's own tests UNVERIFIED (infra: "
+                    f"{verify_outcome.get('reason') or 'unknown'}) — deterministic check did not run"
+                )
         if failing is not None:
             findings.append(failing)
             report.alerts.append(

@@ -730,7 +730,7 @@ class TestVerifyWiring:
             lambda pr, files, text, config, mode="pr": ReviewDoc(pr=pr, findings=[]))
         monkeypatch.setattr(
             "fl4write.executor.verify_diff_tests",
-            lambda pr, config, test_files, deadline=None: Finding(
+            lambda pr, config, test_files, deadline=None, outcome=None: Finding(
                 rule_id="tests", severity="Critical", path=test_files[0], line=1,
                 category="CI", message="the diff's own tests FAIL (wired)"))
         rc(c, tmp_path / "s.json", get_diff=lambda pr: (

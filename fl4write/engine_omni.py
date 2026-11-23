@@ -743,12 +743,14 @@ def _retro_sweep(
     from .timestamps import parse_iso
 
     upper = state.merged_watermark(st)
-    if parse_iso(upper) is None:
-        upper = datetime.now(timezone.utc).isoformat()
+    upper_instant = parse_iso(upper)
+    if upper_instant is None:
+        upper_instant = datetime.now(timezone.utc)
+        upper = upper_instant.isoformat()
     cursor = st.get("retro_cursor")
-    if parse_iso(cursor) is None:
-        cursor = upper
     cursor_instant = parse_iso(cursor)
+    if cursor_instant is None:
+        cursor, cursor_instant = upper, upper_instant
 
     try:
         listed = primary.list_merged_prs(config.repo, boundary)
@@ -784,7 +786,10 @@ def _retro_sweep(
         report.alerts.append(
             f"retro listing: {_dropped_rows} malformed merged rows \u2014 "
             "completion BLOCKED (retry next cycle)")
-    listed = [p for p in listed if isinstance(p, PullRequest) and parse_iso(p.merged_at) is not None]
+    dated_listed = [(merged, p) for p in listed
+                    if isinstance(p, PullRequest)
+                    and (merged := parse_iso(p.merged_at)) is not None]
+    listed = [p for _, p in dated_listed]
 
     # MECE round-2 (terra F2-002): JSON persistence turns int keys into
     # strings — the seen-set belt was comparing int numbers against str keys
@@ -813,14 +818,14 @@ def _retro_sweep(
     # reset needed
     active_park = {int(k) for k, v in parked.items() if v > now_i}
     expired_park = {int(k) for k, v in parked.items() if v <= now_i}
-    pending = sorted(
-        (p for p in listed
-         if (parse_iso(p.merged_at) <= cursor_instant or p.number in expired_park) and p.number not in seen
+    pending = [p for _, p in sorted(
+        ((merged, p) for merged, p in dated_listed
+         if (merged <= cursor_instant or p.number in expired_park) and p.number not in seen
          and p.number not in active_park
          and (not config.shadow or shadow_belt.get(str(p.number)) != p.head_sha)),
-        key=lambda p: parse_iso(p.merged_at),
+        key=lambda row: row[0],
         reverse=True,  # newest unprocessed first: recent mistakes matter most
-    )[: config.retro_audit.max_per_cycle]
+    )][: config.retro_audit.max_per_cycle]
 
     # A listed parked PR remains unresolved even when the work cap or deadline
     # postpones its retry. Preserve its identity through end-of-cycle pruning.
@@ -908,7 +913,11 @@ def _retro_sweep(
     elif not config.shadow and isinstance(st.get("retro_shadow_seen"), dict):
         st.pop("retro_shadow_seen", None)  # live runs stop honoring the belt
     if oldest_processed:
-        st["retro_cursor"] = min(cursor, oldest_processed, key=parse_iso)
+        # min(cursor, oldest_processed) by instant; ties keep the cursor
+        oldest_instant = parse_iso(oldest_processed)
+        st["retro_cursor"] = (oldest_processed
+                              if oldest_instant is not None and oldest_instant < cursor_instant
+                              else cursor)
     if oldest_processed is None and not pending and not active_park and not config.shadow:
         # window exhausted between boundary and cursor — nothing left to audit
         # (also fires for repos with no merges in the window: stop re-listing).
@@ -1109,7 +1118,11 @@ def _ci_watch_step(
         # the analyzer, so the scrub that protects posted findings doesn't run)
         summaries.append(f"- **{scrub.inline(name, 60)}** — {scrub.inline(conclusion, 20)}"
                          + (f": {scrub.inline(summary, 300)}" if summary else ""))
-        _anns_raw = primary.check_annotations(config.repo, run.get("id"))
+        # run ids were validated (non-bool str|int) when `failing` was built
+        run_id = run.get("id")
+        _anns_raw = (primary.check_annotations(config.repo, run_id)
+                     if isinstance(run_id, (str, int)) and not isinstance(run_id, bool)
+                     else None)
         # MECE round-6 (luna-max F6-C012): adapter envelopes are forge-
         # external — a truthy non-list (dict/None) used to crash the slice
         anns = _anns_raw if isinstance(_anns_raw, list) else []

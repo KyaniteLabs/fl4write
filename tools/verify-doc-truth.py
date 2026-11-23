@@ -12,11 +12,14 @@ TestMECERound9Pins.test_readme_and_gh_wrap_laws during CI runs:
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 GH_WRAP_LAW = "gh {' '.join(args[:2])} unavailable"
+# The one stamped count in README.md (bold). --write rewrites exactly this.
+STAMP = re.compile(r"\*\*(\d+) passing \+ (\d+) skipped\*\*")
 
 
 def parse_junit_counts(junit_path: Path) -> tuple[int, int, int, int]:
@@ -73,13 +76,39 @@ def verify(junit_path: Path, readme_path: Path, cli_path: Path) -> str:
     return f"doc-truth ok: {claim} verified against {readme_path.name}"
 
 
+def stamp(junit_path: Path, readme_path: Path) -> str:
+    """Rewrite README's single bold count stamp from a GREEN JUnit receipt.
+
+    Replaces hand-editing the figure (a merge-conflict magnet and a false-receipt
+    risk): run the suite with --junitxml, then `--write`. Refuses a red or empty
+    receipt, and refuses unless there is exactly ONE stamp to rewrite.
+    """
+    passed, skipped, failures, errors = parse_junit_counts(junit_path)
+    if failures > 0 or errors > 0 or passed <= 0:
+        raise ValueError(
+            f"refusing to stamp a non-green receipt: passed={passed} skipped={skipped} "
+            f"failures={failures} errors={errors}"
+        )
+    text = readme_path.read_text(encoding="utf-8")
+    hits = STAMP.findall(text)
+    if len(hits) != 1:
+        raise ValueError(f"expected exactly one '**N passing + M skipped**' stamp in {readme_path}, found {len(hits)}")
+    claim = f"{passed} passing + {skipped} skipped"
+    readme_path.write_text(STAMP.sub(f"**{claim}**", text, count=1), encoding="utf-8")
+    return f"doc-truth stamped: {claim} -> {readme_path.name}"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify README test-count truth from JUnit XML.")
     parser.add_argument("--junit", type=Path, required=True, help="Path to pytest JUnit XML output")
     parser.add_argument("--readme", type=Path, default=Path("README.md"))
     parser.add_argument("--cli", type=Path, default=Path("fl4write/cli.py"))
+    parser.add_argument("--write", action="store_true",
+                        help="restamp README's count from the (green) JUnit report, then verify")
     args = parser.parse_args(argv)
     try:
+        if args.write:
+            print(stamp(args.junit, args.readme))
         msg = verify(args.junit, args.readme, args.cli)
     except (OSError, ValueError) as exc:
         print(f"doc-truth FAIL: {exc}", file=sys.stderr)

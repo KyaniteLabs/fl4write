@@ -144,7 +144,7 @@ def filter_findings(findings: list[Finding], config: RepoConfig) -> tuple[list[F
     # F20-001: presentation scrubbing is lossy. Use collision-free prompt
     # identities when it changes a path; retain the original Finding objects.
     reserved_paths = {f.path for f in findings}
-    prompt_paths = {}
+    prompt_paths: dict[str, str] = {}
     for f in findings:
         if f.path in prompt_paths:
             continue

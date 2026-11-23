@@ -7,8 +7,11 @@ import json
 import re
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
+from .config import ForgeBinding
 from .exhaustive_publication import PublicationError, inspect_owned, ledger_body, publish_owned
+from .forges import GitHubAdapter
 from .telemetry import TelemetryCustodyError
 from .writeguard import OutOfBoundsWrite
 
@@ -16,37 +19,55 @@ from .writeguard import OutOfBoundsWrite
 _SAFE_HEX_PREFIX = re.compile(r"^[0-9a-f]{12,64}$")
 
 
+class _AppTokenAdapter(GitHubAdapter):
+    """GitHub adapter that authenticates with a late-bound App installation
+    token while bound, and reverts to the ordinary env-token behavior once
+    unbound. The token never enters the process environment."""
+
+    def __init__(self, binding: ForgeBinding, bot_login: str, token: str) -> None:
+        super().__init__(binding)
+        self.bot_login = bot_login
+        self._bound_headers: dict[str, str] | None = {
+            **super()._headers(), "Authorization": "Bearer " + token}
+
+    def unbind(self) -> None:
+        if self._bound_headers is not None:
+            self._bound_headers.clear()
+        self._bound_headers = None
+
+    def _headers(self) -> dict[str, str]:
+        if self._bound_headers is None:
+            return super()._headers()
+        return dict(self._bound_headers)
+
+    def _call(self, method: str, path: str, payload: dict[str, Any] | None = None,
+              _retry: bool = True) -> Any:
+        if self._bound_headers is not None and method == "GET" and path == "/user":
+            # Installation tokens have no user endpoint. The signing App is
+            # verified live, and this token was minted for that exact App.
+            from .appauth import verified_app_login
+
+            return {"login": verified_app_login()}
+        return super()._call(method, path, payload, _retry)
+
+
 @contextmanager
 def _publication_adapter(adapter, config):
     """Bind a late, repository-scoped App token without changing process env."""
     from .forge_urls import is_github_base as _is_github_base
-    from .forges import adapter_for
 
     binding = next(b for b in config.forges.values() if b.role == "primary")
     if not _is_github_base(binding.api_base):
         yield adapter
         return
-    from .appauth import get_repository_token, verified_app_login
+    from .appauth import get_repository_token
 
-    token = get_repository_token(config.repo, config.bot_login)
-    bound = adapter_for(binding)
-    bound.bot_login = config.bot_login
-    headers = {**bound._headers(), "Authorization": "Bearer " + token}
-    original_call, original_headers = bound._call, bound._headers
-    bound._headers = lambda: dict(headers)
-    def call(method, path, payload=None, **kwargs):
-        if method == "GET" and path == "/user":
-            # Installation tokens have no user endpoint. The signing App is
-            # verified live, and this token was minted for that exact App.
-            return {"login": verified_app_login()}
-        return original_call(method, path, payload, **kwargs)
-    bound._call = call
+    bound = _AppTokenAdapter(binding, config.bot_login,
+                             get_repository_token(config.repo, config.bot_login))
     try:
         yield bound
     finally:
-        headers.clear()
-        token = ""
-        bound._headers, bound._call = original_headers, original_call
+        bound.unbind()
 
 
 def _digest(value) -> str:
@@ -73,8 +94,12 @@ def publish_round(repo: Path, state_path: Path, adapter, config, issue: int,
     replay_publication(repo, state_path, adapter, config, issue)
 
 
-def replay_publication(repo: Path, state_path: Path, adapter, config, issue: int) -> bool:
-    """Retry precisely the staged write; advance canonical state only after proof."""
+def replay_publication(repo: Path, state_path: Path, adapter, config, issue: int | None) -> bool:
+    """Retry precisely the staged write; advance canonical state only after proof.
+
+    ``issue`` is None when no ledger issue is selected for this invocation: an
+    orphaned transaction is still archived, but a live staged write is never
+    replayed without its target issue — it defers with the write retained."""
     from .exhaustive_core import Deferred, _atomic_json, _git, _load_state
 
     pending = state_path.parent / "publication-pending.json"
@@ -95,6 +120,9 @@ def replay_publication(repo: Path, state_path: Path, adapter, config, issue: int
             _atomic_json(state_path.parent / f"publication-orphaned-{safe_prefix}.json", request)
             pending.unlink()
             return False
+        if issue is None:
+            raise Deferred("a staged ledger publication is pending but no ledger issue is "
+                           "selected; rerun with the issue it was staged for")
         state = _load_state(candidate, _identity(repo)[1])
         expected = {
             "version", "repo", "issue", "config_sha256", "candidate_sha256",

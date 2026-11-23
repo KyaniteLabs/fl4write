@@ -104,6 +104,11 @@ class CycleReport:
     omni_scanned: int = 0
     omni_findings: int = 0
     gatekeeper_failed: int = 0
+    # verify_diff_tests returned UNVERIFIED: "policy" = the repo's test setup
+    # cannot be isolated (expected); "infra" = the deterministic layer did not
+    # run for an operational reason (alerted — it used to fail silently)
+    verify_unverified_policy: int = 0
+    verify_unverified_infra: int = 0
     fix_attempts: int = 0
     fix_failures: int = 0
     _fix_failure_notes: list = field(default_factory=list)

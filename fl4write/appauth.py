@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from typing import Any
+from typing import Any, TypeGuard
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -115,7 +115,7 @@ def _make_jwt() -> str:
     return token
 
 
-def _valid_token(token: object) -> bool:
+def _valid_token(token: object) -> TypeGuard[str]:
     return (isinstance(token, str) and bool(token)
             and all(0x20 < ord(c) < 0x7F for c in token))
 

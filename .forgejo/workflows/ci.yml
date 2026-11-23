@@ -1,11 +1,14 @@
 # Authoritative Forgejo CI for KyaniteLabs/fl4write.
-# Fast blocking PR gate (`ci / test`): pip download cache (written only by main),
-# shared tools/ci-fast.sh (ruff + single-pass parallel pytest-xdist + JUnit doc-truth),
-# and Layer 3/5 consistency checks. Advisory checks (`mypy`, Layer 6 signals) run
-# off the PR critical path on main pushes and manual dispatches.
+# One blocking gate (`ci / test`), no advisory-only steps:
+#   tools/ci-fast.sh   ruff + mypy + single-pass parallel pytest-xdist + JUnit doc-truth
+#   tools/ci-layers.sh Layer 3 README blocks + Layer 5 self-description + Layer 6 structure ratchet
+# Dependencies install from constraints/dev.txt (fully pinned tree). The pip
+# download cache is written only by main; PRs only read it.
+# A red main push opens (or updates) a tracking issue; the next green main push
+# closes it, so an unattended failure is never silent.
 # Public GitHub Actions (.github/workflows/ci.yml) is non-duplicative: it does NOT
 # run on main mirror pushes and instead covers external PRs + weekly Python 3.11-3.13
-# matrix and clean wheel-install verification.
+# compat with clean wheel-install verification.
 name: ci
 on:
   push: {branches: [main]}
@@ -21,6 +24,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
     container:
       image: python@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
     steps:
@@ -29,21 +35,23 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with: {persist-credentials: false}
       # Download cache only (never installed site-packages); PRs only read, main writes.
+      # A cache outage only costs time, so restore/save may not fail the gate.
       - name: Restore pip download cache
         id: pip-cache
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/pip
-          key: fl4write-pip-v1-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
+          key: fl4write-pip-v2-${{ runner.arch }}-${{ hashFiles('pyproject.toml', 'constraints/dev.txt') }}
           restore-keys: |
-            fl4write-pip-v1-${{ runner.arch }}-
-      - name: Install editable package and dev dependencies
-        run: pip install -e ".[dev]"
-      - name: Fast gate (ruff + parallel pytest + single-pass doc-truth)
+            fl4write-pip-v2-${{ runner.arch }}-
+      - name: Report pip cache result
+        run: 'echo "gate evidence: pip cache restore outcome=${{ steps.pip-cache.outcome }} hit=${{ steps.pip-cache.outputs.cache-hit }} key=${{ steps.pip-cache.outputs.cache-matched-key }}"'
+      - name: Install editable package and pinned dev dependencies
+        run: pip install -c constraints/dev.txt -e ".[dev]"
+      - name: Fast gate (ruff + mypy + parallel pytest + single-pass doc-truth)
         shell: bash
         run: ./tools/ci-fast.sh
-      # Layer 3 + Layer 5 shared CI tooling checks.
       - name: Check out the shared CI tooling
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -51,32 +59,9 @@ jobs:
           ref: acc41fc663d5b1ef623a406fddff912823b29f93
           path: .l5-tools
           persist-credentials: false
-      - name: Layer 3 executable README blocks
+      - name: Layers 3/5/6 (README blocks, self-description, structure ratchet)
         shell: bash
-        run: |
-          set -uo pipefail
-          script=".l5-tools/scripts/readme_exec.py"
-          [ -f "$script" ] || { echo "readme-exec script missing" >&2; exit 1; }
-          rc=0
-          python3 "$script" . || rc=$?
-          if [ "$rc" -eq 2 ]; then
-            echo "gate evidence: executable README check not applicable here"
-          elif [ "$rc" -ne 0 ]; then
-            exit "$rc"
-          fi
-      - name: Layer 5 self-description consistency
-        shell: bash
-        run: |
-          set -uo pipefail
-          script=".l5-tools/scripts/self_description_check.py"
-          [ -f "$script" ] || { echo "self-description check script missing" >&2; exit 1; }
-          rc=0
-          python3 "$script" . || rc=$?
-          if [ "$rc" -eq 2 ]; then
-            echo "gate evidence: self-description check not applicable here"
-          elif [ "$rc" -ne 0 ]; then
-            exit "$rc"
-          fi
+        run: ./tools/ci-layers.sh .l5-tools
       - name: Save pip download cache (main only)
         if: ${{ github.ref == 'refs/heads/main' && steps.pip-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
@@ -84,45 +69,32 @@ jobs:
         with:
           path: ~/.cache/pip
           key: ${{ steps.pip-cache.outputs.cache-primary-key }}
-
-  # Non-blocking advisory checks kept off the PR critical path.
-  advisory:
-    if: ${{ github.event_name != 'pull_request' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    container:
-      image: python@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
-    steps:
-      - name: Install checkout runtime
-        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with: {persist-credentials: false}
-      - name: Restore pip download cache
-        continue-on-error: true
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/.cache/pip
-          key: fl4write-pip-v1-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
-          restore-keys: |
-            fl4write-pip-v1-${{ runner.arch }}-
-      - run: pip install -e ".[dev]"
-      # Advisory type check: mypy is pinned in the dev extra and configured by
-      # [tool.mypy]. Never fails the job until full typing lands.
-      - name: mypy (advisory)
-        continue-on-error: true
-        run: python3 -m mypy
-      - name: Check out the shared CI tooling
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          repository: KyaniteLabs/.github
-          ref: acc41fc663d5b1ef623a406fddff912823b29f93
-          path: .l5-tools
-          persist-credentials: false
-      # Layer 6: structure signals (duplication, large files, complex Python
-      # functions). Advisory: a snapshot for this run that never fails the job.
-      - name: Layer 6 structure signals (advisory)
-        shell: bash
+      - name: Open/update tracking issue (red main)
+        if: ${{ failure() && github.event_name == 'push' }}
+        env:
+          CI_ISSUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+          SHA: ${{ github.sha }}
         run: |
-          if ! python3 .l5-tools/scripts/structure_signals.py .; then
-            echo "structure signals: not measured on this run (advisory)"
-          fi
+          python3 tools/ci-failure-issue.py fail --api "$API" --repo "$REPO" --title "CI red on main: ci / test" --body "ci / test failed on main at $SHA: $RUN_URL"
+      - name: Resolve tracking issue (green main)
+        if: ${{ success() && github.event_name == 'push' }}
+        env:
+          CI_ISSUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+          SHA: ${{ github.sha }}
+        run: |
+          python3 tools/ci-failure-issue.py resolve --api "$API" --repo "$REPO" --title "CI red on main: ci / test" --body "ci / test is green again on main at $SHA: $RUN_URL"
+      - name: Notifier self-test (manual dispatch only)
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          CI_ISSUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          python3 tools/ci-failure-issue.py selftest --api "$API" --repo "$REPO" --title "[ci-selftest] failure notifier can write issues" --body "Automatic self-test from $RUN_URL; closed immediately."

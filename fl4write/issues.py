@@ -113,8 +113,9 @@ def triage_issue(issue: dict[str, Any], config: RepoConfig) -> dict[str, Any] | 
     # F11-B003 (round 11, luna DOM-B): title/body are forge content — a
     # non-string value (numeric body etc.) crashed the slice/scrub before the
     # lane's error boundary, aborting the whole cycle's issues intake
-    _title = issue.get("title") if isinstance(issue.get("title"), str) else ""
-    _body = issue.get("body") if isinstance(issue.get("body"), str) else ""
+    _title_raw, _body_raw = issue.get("title"), issue.get("body")
+    _title = _title_raw if isinstance(_title_raw, str) else ""
+    _body = _body_raw if isinstance(_body_raw, str) else ""
     # Cycle-3: issue text rides a model prompt that may terminate at a
     # third-party endpoint — credential-shape strings are redacted here
     # (triage needs the shape of the report, never the literal secret).

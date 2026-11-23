@@ -2537,7 +2537,7 @@ class TestMECERound6LunaMaxPins:
         monkeypatch.setattr("fl4write.analyzer.analyze", boom)
         monkeypatch.setattr(
             "fl4write.executor.verify_diff_tests",
-            lambda pr, config, test_like, deadline=None: Finding(
+            lambda pr, config, test_like, deadline=None, outcome=None: Finding(
                 rule_id="tests", severity="Critical", path="tests/test_x.py",
                 line=1, category="CI", message="diff tests FAIL (test)"))
         sp = tmp_path / "s.json"
@@ -3445,7 +3445,12 @@ class TestMECERound8SolB:
         # F8-006/F10-B001/E002: arity is modeled explicitly and anything
         # outside the model fails closed to UNVERIFIED (no hand table rot)
         assert "_pytest_verify_argv" in src and "_LONG_VALUE" in src
-        assert "setup/infrastructure failure" in src  # F8-008 infra class
+        # F8-008 infra class: an install/setup failure must never mint a
+        # deterministic Critical. Since F10-E003 chained (install+suite) and
+        # non-pytest test_cmds are refused as policy-UNVERIFIED before any run,
+        # and the run step fails closed if that invariant ever breaks.
+        assert "chained test_cmd cannot isolate the diff's tests\", \"policy\"" in src
+        assert "internal: unisolated runner reached the run step" in src
         assert "_tag = _hl.blake2b" in src  # F8-003 branch identity
 
 

@@ -125,9 +125,6 @@ def _rule_display(rule: str) -> str:
     return encoded
 
 
-_CONTROL_ESCAPES = {}
-
-
 def _escape_path(path: str) -> str:
     """F13-A12 (reopened F9-A09/F12-A6): the display transform is an
     INJECTIVE encoding of the raw path — backslash, newline, CR and every

@@ -420,6 +420,7 @@ def format_cycle_line(report, config) -> str:
         f"model_parked={report.model_parked} "
         f"mirror_degraded={report.mirror_degraded} listing_failures={report.listing_failures} "
         f"gate_dropped={report.gatekeeper_dropped} gate_fail={report.gatekeeper_failed} "
+        f"verify_unv={report.verify_unverified_infra}i/{report.verify_unverified_policy}p "
         f"fix_attempts={report.fix_attempts} fix_fail={report.fix_failures} fix_prs={report.fix_prs_opened} "
         f"fix_merged={report.fix_prs_merged} issues_triaged={report.issues_triaged} "
         f"acceptance={report.acceptance.get('rate', 'n/a')}"

@@ -484,7 +484,7 @@ def _extract_json(content: str, envelope_key: str | None = None) -> dict:
             # F9-A03: a nested draft envelope is DOMINATED by the top-level
             # object that contains it — keep only outer-most decodes; two
             # DISTINCT top-level envelopes remain ambiguous (refuse)
-            outermost = []
+            outermost: list[tuple[int, int, dict]] = []
             for start, end, parsed in sorted(found, key=lambda t: t[0]):
                 if any(o_start < start < o_end for o_start, o_end, _ in outermost):
                     continue  # nested inside an outer candidate
@@ -931,10 +931,10 @@ def _analyze_once(
     # Major-floor fix lanes.
     for f in findings:
         if f.severity in ("Critical", "Major") and f.rule_id in ("testing-quality", "tests"):
-            raw = f.message.lower()
+            msg_low = f.message.lower()
             low = _COVERAGE_VERB_RE.sub(" ", _REFUTATION_SPAN_RE.sub(
-                " ", _normalize_negations(raw)))
-            if _COVERAGE_GAP_RE.search(raw) and not (
+                " ", _normalize_negations(msg_low)))
+            if _COVERAGE_GAP_RE.search(msg_low) and not (
                     _failure_claimed(low) or re.search(r"\bred\b", low)):
                 f.severity = "Minor"
                 log.info("demoted testing-family finding->Minor (coverage note): %s:%s",

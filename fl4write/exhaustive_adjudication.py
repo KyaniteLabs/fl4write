@@ -140,7 +140,8 @@ def apply_endpoint_carveout(findings: list[dict]) -> tuple[list[dict], list[dict
     """Split recon findings into (actionable, carved). Carved rows are the
     standing-policy invalids above; they stay recorded in the round artifact
     (log-what-you-dropped) — suppressed from repair, never silently erased."""
-    actionable_rows, carved_rows = [], []
+    actionable_rows: list[dict] = []
+    carved_rows: list[dict] = []
     for row in findings:
         (carved_rows if accepted_lan_endpoint(row) else actionable_rows).append(row)
     return actionable_rows, carved_rows

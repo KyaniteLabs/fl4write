@@ -225,6 +225,11 @@ def _binding_is_github(binding: ForgeBinding | None) -> bool:
     return binding is None or forge_urls.is_github_base(binding.api_base)
 
 
+def _forgejo_binding(binding: ForgeBinding | None) -> ForgeBinding | None:
+    """The binding when it routes to a non-GitHub forge; None means GitHub."""
+    return None if _binding_is_github(binding) else binding
+
+
 def _forge_api(binding: ForgeBinding, method: str, path: str,
                data: dict | None = None) -> Any:
     """One Forgejo/Gitea v1 API call with the binding's own token.
@@ -260,16 +265,18 @@ def _call_api(binding: ForgeBinding | None, method: str, path: str,
               data: dict | None = None) -> Any:
     """Route one call to the binding's forge. GitHub keeps the legacy
     `_gh_api(method, path[, data])` arity (monkeypatch seam)."""
-    if _binding_is_github(binding):
+    forgejo = _forgejo_binding(binding)
+    if forgejo is None:
         return _gh_api(method, path) if data is None else _gh_api(method, path, data)
-    return _forge_api(binding, method, path, data)
+    return _forge_api(forgejo, method, path, data)
 
 
 def _remote_url(binding: ForgeBinding | None, repo: str) -> str:
     """Git clone/fetch/push URL for the primary forge."""
-    if _binding_is_github(binding):
+    forgejo = _forgejo_binding(binding)
+    if forgejo is None:
         return f"https://github.com/{repo}.git"
-    parsed = urllib.parse.urlsplit(binding.api_base)
+    parsed = urllib.parse.urlsplit(forgejo.api_base)
     path = parsed.path.rstrip("/")
     if path.endswith("/api/v1"):
         path = path[:-7]
@@ -278,9 +285,10 @@ def _remote_url(binding: ForgeBinding | None, repo: str) -> str:
 
 def _forge_token(binding: ForgeBinding | None) -> str:
     """Credential for git over the primary forge (never logged, never argv)."""
-    if _binding_is_github(binding):
+    forgejo = _forgejo_binding(binding)
+    if forgejo is None:
         return os.environ.get("CODESITTER_GITHUB_TOKEN", "")
-    return os.environ.get(binding.token_env, "")
+    return os.environ.get(forgejo.token_env, "")
 
 
 def _list_page_params(binding: ForgeBinding | None) -> tuple[str, int]:
@@ -944,7 +952,8 @@ def _pytest_verify_argv(parts: list[str]) -> list[str] | None:
 
 
 def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str],
-                        deadline: float | None = None) -> "Finding | None":
+                        deadline: float | None = None,
+                        outcome: dict[str, str] | None = None) -> "Finding | None":
     """Deterministic spec check: check out the PR head in a sandbox worktree
     and run the repo's test command. If the diff's own tests FAIL, return a
     Critical Finding carrying the failure tail — no model in the loop for
@@ -952,8 +961,19 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
     clean review twice each; live-caught on the first-real-fix E2E).
     Returns None on any infrastructure trouble (never a false finding).
     Cycle-6: deadline-aware — the engine reserves budget at entry, but the
-    fetch (180s) plus suite (test_timeout) never observed expiry mid-run."""
+    fetch (180s) plus suite (test_timeout) never observed expiry mid-run.
+
+    ``outcome`` (optional, filled in place) tells the caller WHY a None came
+    back: status "passed" / "failed" / "unverified", and for unverified a
+    ``kind`` — "policy" (the repo's test_cmd/test files cannot be isolated:
+    expected, permanent) or "infra" (fetch/checkout/env/junit/deadline
+    trouble: the deterministic layer silently did not run and must alert)."""
     from .models import Finding as _Finding
+
+    def _set_outcome(status: str, kind: str = "", reason: str = "") -> None:
+        if outcome is not None:
+            outcome.clear()
+            outcome.update({"status": status, "kind": kind, "reason": reason[:120]})
 
     token = _forge_token(_primary_forge_binding(config))
     workdir = Path(tempfile.mkdtemp(prefix="fl4write-verify-"))
@@ -963,13 +983,17 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
         return deadline is not None and _clock.monotonic() >= deadline
 
     try:
-        def _v_unverified(reason: str) -> None:
-            # F13-B006 (reopened F12-B012): every early exit emits its outcome
+        def _v_unverified(reason: str, kind: str = "infra", cmd: str = "setup",
+                          **extra: object) -> None:
+            # F13-B006 (reopened F12-B012): EVERY unverified exit emits its
+            # outcome with a reason and kind — policy exits used to only log,
+            # so a repo whose verifier never ran was invisible in telemetry
+            _set_outcome("unverified", kind, str(reason))
             try:
                 from . import telemetry as _tel
                 _tel.emit("verify_tests", repo=pr.repo, head=pr.head_sha[:10],
-                          cmd="setup", files=test_files, ok=False,
-                          unverified=True, reason=str(reason)[:80])
+                          cmd=cmd, files=test_files, ok=False,
+                          unverified=True, unverified_kind=kind, reason=str(reason)[:80], **extra)
             except Exception:  # noqa: BLE001 - telemetry never blocks
                 pass
 
@@ -1013,6 +1037,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
             log.warning("verify_diff_tests: test_cmd %r cannot isolate the "
                         "diff's own tests — UNVERIFIED (no run, no finding)",
                         config.test_cmd)
+            _v_unverified("test_cmd is not pytest and cannot isolate the diff's tests", "policy")
             return None
         if chain:
             # reached only when test_cmd mentions pytest in a chain word
@@ -1020,6 +1045,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
             log.warning("verify_diff_tests: chained test_cmd %r cannot isolate "
                         "the diff's own tests — UNVERIFIED (no run, no finding)",
                         config.test_cmd)
+            _v_unverified("chained test_cmd cannot isolate the diff's tests", "policy")
             return None
         else:
             # MECE round-6 (sol F6-E02/E03): the verify gate runs THE DIFF'S
@@ -1042,10 +1068,13 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
                                     "option grammar outside the modeled "
                                     "allowlist — UNVERIFIED (no run, no finding)",
                                     config.test_cmd)
+                        _v_unverified("pytest test_cmd option grammar outside the modeled allowlist",
+                                      "policy")
                         return None
                 else:
                     log.warning("verify_diff_tests: test_cmd %r is not pytest — "
                                 "UNVERIFIED (no run, no finding)", config.test_cmd)
+                    _v_unverified("test_cmd is not pytest", "policy")
                     return None
             else:
                 argv = ["python3", "-m", "pytest"]
@@ -1059,6 +1088,7 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
                 # deterministic Critical
                 log.warning("verify_diff_tests: changed tests are not python "
                             "under a pytest runner — UNVERIFIED")
+                _v_unverified("changed tests are not python under a pytest runner", "policy")
                 return None
             else:
                 argv += ["tests/"]  # no changed python tests: repo default
@@ -1092,91 +1122,66 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
             _v_unverified('cycle deadline reached before test run — UNVERIFIED')
             return None
         from . import telemetry as _tel
-        if "pytest" in cmd and not chain:
-            # host-controlled evidence (UltraQA P4/Sol): junit is written only
-            # by a suite that genuinely completed; os._exit(0) at import can
-            # fake rc and text, never the junit artifact.
-            junit_dir = Path(tempfile.mkdtemp(prefix="fl4write-verify-junit-"))
-            junit = junit_dir / "results.xml"
-            try:
-                green, result = _pytest_evidence(argv, workdir, config.test_timeout, env, junit)
-                if not green:
-                    # F11-B005 (round 11, luna DOM-B, reopened F8-008): a
-                    # non-green junit run is a REAL test failure only when the
-                    # suite COMPLETED and wrote failures. Missing evidence with
-                    # a NONZERO exit (import/collection/env failures) and
-                    # errors-only junit are infrastructure trouble = UNVERIFIED,
-                    # never a deterministic Critical. A zero-exit with NO junit
-                    # stays the hostile killed-suite class (a finding).
-                    import xml.etree.ElementTree as _ET
-                    if not junit.exists() and result.returncode != 0:
-                        log.warning("verify_diff_tests: pytest exited %s with no "
-                                    "junit evidence — infra UNVERIFIED, no finding",
-                                    result.returncode)
-                        # F12-B012: infra paths emit their terminal outcome too
-                        _tel.emit("verify_tests", repo=pr.repo, head=pr.head_sha[:10],
-                                  cmd=cmd, files=test_files, ok=False, unverified=True,
-                                  latency_s=round(time.monotonic() - _t0, 1))
-                        return None
-                    if junit.exists():
-                        try:
-                            _root = _ET.parse(junit).getroot()
-                            _suites = [_root] if _root.tag == "testsuite" \
-                                else _root.findall("testsuite")
-                            _fails = sum(int(s.get("failures", "0") or 0) for s in _suites)
-                            _errs = sum(int(s.get("errors", "0") or 0) for s in _suites)
-                            if _fails == 0 and _errs > 0:
-                                log.warning("verify_diff_tests: junit shows errors-only "
-                                            "(%s) — infra UNVERIFIED, no finding", _errs)
-                                _tel.emit("verify_tests", repo=pr.repo,
-                                          head=pr.head_sha[:10], cmd=cmd,
-                                          files=test_files, ok=False, unverified=True,
-                                          latency_s=round(time.monotonic() - _t0, 1))
-                                return None
-                        except Exception as exc:  # noqa: BLE001
-                            log.warning("verify_diff_tests: junit unreadable (%s) — "
-                                        "infra UNVERIFIED, no finding", exc)
-                            _tel.emit("verify_tests", repo=pr.repo,
-                                      head=pr.head_sha[:10], cmd=cmd,
-                                      files=test_files, ok=False, unverified=True,
-                                      latency_s=round(time.monotonic() - _t0, 1))
-                            return None
-            finally:
-                shutil.rmtree(junit_dir, ignore_errors=True)
-        else:
-            # chained or non-pytest runner: no host-controlled evidence yet —
-            # rc is the only signal; a zero-exit with NO output is treated as
-            # UNPROVEN (never a clean claim, never a false "did not run")
-            result = _run(argv, cwd=workdir, timeout=config.test_timeout, env=env,
-                          new_session=True)
-            green = result.returncode == 0
-            if green and not f"{result.stdout}\n{result.stderr}".strip():
-                green = False
-        _tel.emit("verify_tests", repo=pr.repo, head=pr.head_sha[:10], cmd=cmd,
-                  files=test_files, ok=green, latency_s=round(time.monotonic() - _t0, 1))
-        if green:
+        # Every non-pytest or chained test_cmd returned policy-UNVERIFIED above,
+        # so only junit-gated pytest runs reach here. Fail closed (and loud) if
+        # that invariant is ever broken instead of running an unevidenced suite.
+        if "pytest" not in cmd or chain:
+            _v_unverified("internal: unisolated runner reached the run step", "infra", cmd)
             return None
-        if not green and "pytest" in cmd and not chain:
-            pass  # junit-gated pytest failures ARE test failures
-        elif not green:
-            # F8-008: distinguish setup/infrastructure failure (install,
-            # missing deps, env) from a COMPLETED failing test run — the
-            # DialectOS chain begins with 'corepack pnpm install', and an
-            # install error used to mint a deterministic Critical
-            text_all = f"{result.stdout}\n{result.stderr}"
-            setup_err = bool(re.search(
-                r"(npm|pnpm|corepack|yarn|pip|poetry|go (?:mod|build|install)|"
-                r"EACCES|ENOENT|Cannot find module|command not found|Install failed|"
-                r"Could not resolve|Network (?:error|timeout))",
-                text_all, re.IGNORECASE))
-            test_signal = bool(re.search(
-                r"(collected \d+|\d+ (?:passed|failed)|passed|FAILED|failed|"
-                r"All tests passed|Tests:|\bOK\b|not ok)",
-                text_all, re.IGNORECASE))
-            if setup_err and not test_signal:
-                log.warning("verify_diff_tests: setup/infrastructure failure \u2014 "
-                            "UNVERIFIED, no finding (rc=%s)", result.returncode)
-                return None
+        # host-controlled evidence (UltraQA P4/Sol): junit is written only
+        # by a suite that genuinely completed; os._exit(0) at import can
+        # fake rc and text, never the junit artifact.
+        junit_dir = Path(tempfile.mkdtemp(prefix="fl4write-verify-junit-"))
+        junit = junit_dir / "results.xml"
+        try:
+            green, result = _pytest_evidence(argv, workdir, config.test_timeout, env, junit)
+            if not green:
+                # F11-B005 (round 11, luna DOM-B, reopened F8-008): a
+                # non-green junit run is a REAL test failure only when the
+                # suite COMPLETED and wrote failures. Missing evidence with
+                # a NONZERO exit (import/collection/env failures) and
+                # errors-only junit are infrastructure trouble = UNVERIFIED,
+                # never a deterministic Critical. A zero-exit with NO junit
+                # stays the hostile killed-suite class (a finding).
+                import xml.etree.ElementTree as _ET
+                if not junit.exists() and result.returncode != 0:
+                    log.warning("verify_diff_tests: pytest exited %s with no "
+                                "junit evidence — infra UNVERIFIED, no finding",
+                                result.returncode)
+                    # F12-B012: infra paths emit their terminal outcome too
+                    _v_unverified(f"pytest exited {result.returncode} with no junit evidence",
+                                  "infra", cmd, latency_s=round(time.monotonic() - _t0, 1))
+                    return None
+                if junit.exists():
+                    try:
+                        _root = _ET.parse(junit).getroot()
+                        _suites = [_root] if _root.tag == "testsuite" \
+                            else _root.findall("testsuite")
+                        _fails = sum(int(s.get("failures", "0") or 0) for s in _suites)
+                        _errs = sum(int(s.get("errors", "0") or 0) for s in _suites)
+                        if _fails == 0 and _errs > 0:
+                            log.warning("verify_diff_tests: junit shows errors-only "
+                                        "(%s) — infra UNVERIFIED, no finding", _errs)
+                            _v_unverified(f"junit shows errors only ({_errs})", "infra", cmd,
+                                          latency_s=round(time.monotonic() - _t0, 1))
+                            return None
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("verify_diff_tests: junit unreadable (%s) — "
+                                    "infra UNVERIFIED, no finding", exc)
+                        _v_unverified(f"junit unreadable: {type(exc).__name__}", "infra", cmd,
+                                      latency_s=round(time.monotonic() - _t0, 1))
+                        return None
+        finally:
+            shutil.rmtree(junit_dir, ignore_errors=True)
+        if green:
+            _tel.emit("verify_tests", repo=pr.repo, head=pr.head_sha[:10], cmd=cmd,
+                      files=test_files, ok=True, latency_s=round(time.monotonic() - _t0, 1))
+            _set_outcome("passed")
+            return None
+        # junit-gated pytest failures ARE test failures
+        _tel.emit("verify_tests", repo=pr.repo, head=pr.head_sha[:10], cmd=cmd,
+                  files=test_files, ok=False, latency_s=round(time.monotonic() - _t0, 1))
+        _set_outcome("failed")
         tail = (result.stdout + "\n" + result.stderr).strip().splitlines()
         # Sol-B2: the verifier records the EXACT evidence it ran — command,
         # files, head SHA — so the claim is auditable, not asserted
@@ -1237,9 +1242,9 @@ def _commit_ci_green(config: RepoConfig, sha: str, number: int,
     failures propagate to the row-level containment belt (skip)."""
     import time as _time
 
-    binding = _primary_forge_binding(config)
-    if not _binding_is_github(binding):
-        return _forgejo_ci_green(config, binding, sha, number, deadline)
+    forgejo = _forgejo_binding(_primary_forge_binding(config))
+    if forgejo is not None:
+        return _forgejo_ci_green(config, forgejo, sha, number, deadline)
     page = 1
     check_runs: list[dict] = []
     while True:
@@ -1405,7 +1410,8 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
     merged: list[dict] = []
     owner = config.repo.split("/")[0]
     binding = _primary_forge_binding(config)
-    is_github = _binding_is_github(binding)
+    forgejo = _forgejo_binding(binding)
+    is_github = forgejo is None
     page_param, page_size = _list_page_params(binding)
     prs: list = []
     try:
@@ -1514,13 +1520,13 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
                 gate_policy=config.gate)
             merge_own_pr(author=author, bot_identity=bot_identity, ci_green=ci_green,
                          config=config, merge_decision=merge_decision)
-            if is_github:
+            if forgejo is None:
                 _resp = _gh_api("PUT", f"/repos/{config.repo}/pulls/{number}/merge", {
                     "merge_method": "squash",
                     "sha": pr_data["head"]["sha"],  # F8-004: precondition
                 })
             else:
-                _resp = _forgejo_merge(binding, config.repo, number, head_sha)
+                _resp = _forgejo_merge(forgejo, config.repo, number, head_sha)
             # F13-B007: a merge is real only when the API PROVES it — the
             # response used to be discarded and every non-exception outcome
             # reported as merged

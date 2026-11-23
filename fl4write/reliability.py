@@ -118,6 +118,10 @@ class ResponseCache:
 
     def __init__(self, dirpath: Path | None):
         self.dir = dirpath
+        # call accounting; reset by install_cached_call for each run
+        self.real_calls = 0
+        self.hits = 0
+        self.misses = 0
         if self.dir is not None:
             self.dir.mkdir(parents=True, exist_ok=True)
 
@@ -844,24 +848,27 @@ class TransportCollector:
         print(len(collector.records))  # one per actual HTTP exchange
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.records: list[dict] = []
         self._seq: int = 0
         self._lock = threading.Lock()
-        self._original_urlopen = None
+        self._original_urlopen: Callable[..., Any] | None = None
 
-    def __enter__(self):
+    def __enter__(self) -> TransportCollector:
         self._original_urlopen = urllib.request.urlopen
         urllib.request.urlopen = self._intercept
         return self
 
-    def __exit__(self, *exc_info):
+    def __exit__(self, *exc_info: object) -> None:
         if self._original_urlopen is not None:
             urllib.request.urlopen = self._original_urlopen
             self._original_urlopen = None
 
-    def _intercept(self, req, *args, **kwargs):
-        """Intercept urllib.request.urlopen to capture transport evidence."""
+    def _intercept(self, url: str | urllib.request.Request, *args: Any, **kwargs: Any) -> Any:
+        """Intercept urllib.request.urlopen to capture transport evidence.
+
+        The first parameter is named ``url`` like urlopen's own, so a caller
+        passing ``urlopen(url=...)`` by keyword still reaches the original."""
         import uuid
 
         with self._lock:
@@ -871,7 +878,7 @@ class TransportCollector:
         request_ts = (datetime.datetime.now(datetime.timezone.utc)
                       .isoformat())
         t0 = time.monotonic()
-        endpoint = getattr(req, 'full_url', str(req))
+        endpoint = getattr(url, 'full_url', str(url))
 
         record: dict[str, Any] = {
             "trace_id": trace_id,
@@ -884,7 +891,7 @@ class TransportCollector:
             original = self._original_urlopen
             if original is None:
                 raise RuntimeError("TransportCollector not entered")
-            resp = original(req, *args, **kwargs)
+            resp = original(url, *args, **kwargs)
             record["http_status"] = resp.status
             # Capture a small set of response headers for evidence.
             # Date proves server-observed time; others are useful context.

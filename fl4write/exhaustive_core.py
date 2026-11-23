@@ -178,9 +178,9 @@ def _load_state(path: Path, identity: str) -> dict[str, Any]:
         or not isinstance(data.get("green_baseline"), list)
         or any(not isinstance(item, str) or not item.strip() for item in data.get("green_baseline", []))
         or len(set(data.get("green_baseline", []))) != len(data.get("green_baseline", []))
-        or (data.get("green_baseline_head") is not None
-            and (not isinstance(data.get("green_baseline_head"), str)
-                 or not data.get("green_baseline_head").strip()))
+        or ((baseline_head := data.get("green_baseline_head")) is not None
+            and (not isinstance(baseline_head, str)
+                 or not baseline_head.strip()))
         or data.get("green_sha") is not None
         and not _valid_sha(data.get("green_sha"))
         or not _valid_pending(data.get("pending_round"))
@@ -324,20 +324,21 @@ def _validated(value: Any, path: str, start: int, end: int, source: str):
         # self-corrected to the line that actually carries the quote. Fabricated
         # content still fails everywhere and stays fatal.
         ev = evidence.strip() if isinstance(evidence, str) else ""
+        claimed: int = line  # validated positive int above; fixed for _ground
 
         def _ground(lo: int, hi: int) -> int | None:
             hi = min(hi, len(lines))
             lo = max(1, lo)
-            if ev and (ev in lines[line - 1] or ev in lines[line - 1].strip()):
-                return line
-            for probe in range(max(lo, line - 2), min(hi, line + 3)):
+            if ev and (ev in lines[claimed - 1] or ev in lines[claimed - 1].strip()):
+                return claimed
+            for probe in range(max(lo, claimed - 2), min(hi, claimed + 3)):
                 if ev and (ev in lines[probe - 1] or ev in lines[probe - 1].strip()):
                     return probe
             for k in range(1, 4):
-                top = min(hi, line + k)
-                window = "\n".join(source_line.strip() for source_line in lines[line - 1:top])
+                top = min(hi, claimed + k)
+                window = "\n".join(source_line.strip() for source_line in lines[claimed - 1:top])
                 if ev and ev in window:
-                    return line
+                    return claimed
             return None
 
         grounded_line = _ground(start, end)
@@ -361,7 +362,8 @@ def _validated(value: Any, path: str, start: int, end: int, source: str):
                 f"actual={redact_credentials(lines[line - 1])[:70]!r}"
             )
         line = grounded_line
-        clean = {str(k): scrub.redact_credentials(scrub.scrub(str(v))) for k, v in row.items()}
+        clean: dict[str, str | int] = {
+            str(k): scrub.redact_credentials(scrub.scrub(str(v))) for k, v in row.items()}
         # This is the already-grounded internal file identity, used by repair
         # and evidence replay. Presentation text remains sanitized; the public
         # ledger's allowlisted DTO excludes findings and source paths.
