@@ -148,3 +148,16 @@ def test_no_fleet_config_hardcodes_a_lan_host_address() -> None:
             f"hostname/placeholder wrongly flagged by the pin: {snippet!r}"
         )
 
+
+def test_migrated_forgejo_and_parked_archived_configs() -> None:
+    for slug in ("cerafica-api", "cerafica-client", "personal-llm"):
+        assert not (ROOT / f"{slug}.fl4write.yaml").exists()
+        fj_path = ROOT / f"{slug}.fj.fl4write.yaml"
+        assert fj_path.exists()
+        data = yaml.safe_load(fj_path.read_text())
+        assert data["repo"] == f"simon/{slug}"
+        assert "forgejo" in data["forges"]
+    for slug in ("research-pipeline-prod", "reverse-engineering", "small-business-skills", "vocal-layer-studio"):
+        assert not (ROOT / f"{slug}.fl4write.yaml").exists()
+        assert (ROOT / "parked-archived" / f"{slug}.fl4write.yaml").exists()
+
