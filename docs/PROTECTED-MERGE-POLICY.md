@@ -25,22 +25,37 @@ required behaviour, not a regression.
 ```json
 {
   "protected_paths": [
-    "fl4write/appauth.py",
-    "fl4write/forges.py",
-    "fl4write/executor.py",
-    "fl4write/gatekeeper.py",
-    "fl4write/telemetry.py",
-    "fl4write/scrub.py",
-    "fl4write/writeguard.py",
+    "fl4write/appauth*.py",
+    "fl4write/forges*.py",
+    "fl4write/executor*.py",
+    "fl4write/gatekeeper*.py",
+    "fl4write/telemetry*.py",
+    "fl4write/scrub*.py",
+    "fl4write/writeguard*.py",
+    "fl4write/config_trust*.py",
     ".github/workflows/**",
     ".forgejo/workflows/**",
-    "fl4write/mergepolicy.py",
-    "fl4write/fixlane.py",
-    "fl4write/exhaustive_fix.py",
+    "tools/ci-*",
+    "tools/verify-doc-truth.py",
+    "tools/structure-*",
+    "constraints/**",
+    "fl4write/mergepolicy*.py",
+    "fl4write/fixlane*.py",
+    "fl4write/exhaustive_fix*.py",
     ".fl4write.yaml"
   ]
 }
 ```
+
+Module patterns are PREFIX globs (`fl4write/executor*.py`, not
+`fl4write/executor.py`): a protected module that is split into sibling modules
+(`executor_verify.py`, `exhaustive_fix_patch.py`, ...) for size/complexity stays
+protected without a policy edit, so a structure refactor can never silently
+move a guard outside the policy. The CI tooling the workflows execute
+(`tools/ci-*`, the doc-truth verifier, the structure ratchet and its baseline,
+and the pinned `constraints/`) is protected for the same reason the workflow
+files are: editing it can weaken the merge gate. `tests/test_protected_policy_coverage.py`
+pins both properties against this document.
 
 Patterns are POSIX globs matched case-sensitively against each changed file
 name (`fnmatch`; `*` spans `/`). The first eight entries are the Product-fixed

@@ -1,0 +1,107 @@
+"""The protected-merge policy must keep covering the code it exists to protect.
+
+Structure refactors split protected modules into siblings; a policy that names
+exact files silently drops the moved guards out of protection (found in the
+2026-11-23 structure pass: exhaustive_fix_patch.py). These pins locate each
+security-critical function by DEFINITION (AST), wherever it lives now, and
+require the documented policy to cover that file; they also require every CI
+script the workflows execute to be covered, and the mergepolicy docstring to
+match the documented policy exactly."""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+from fl4write import mergepolicy
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# Functions whose weakening must never auto-merge. Located by definition.
+CRITICAL = {
+    "merge_own_pr": "own-PR merge gate",
+    "merge_precheck": "merge rails",
+    "decide": "protected-path classifier",
+    "load_protected_paths": "policy loader (fail closed)",
+    "verify_diff_tests": "deterministic test verifier",
+    "_sandbox_env_for": "verifier sandbox env",
+    "_drop_askpass": "token helper removal before untrusted code",
+    "attempt_fix": "fix lane patch application",
+    "check_and_merge_own_prs": "own-PR merge client",
+    "attempt_fix_with_regression_pin": "exhaustive fix client",
+    "_validate_patch": "exhaustive patch validation",
+    "_safe_path": "exhaustive patch path guard",
+    "_checked_tree_path": "exhaustive tree path guard",
+    "checks_green": "exhaustive required-checks gate",
+    "_recover_merge": "exhaustive merge recovery",
+    "filter_findings": "gatekeeper filter",
+    "credential_endpoint_trusted": "credential egress trust",
+    "list_tree_files": "forge tree listing (fail-closed completeness)",
+}
+
+
+def _documented_patterns() -> list[str]:
+    text = (ROOT / "docs" / "PROTECTED-MERGE-POLICY.md").read_text(encoding="utf-8")
+    block = re.search(r"## Document shape\s+```json\n(.*?)```", text, re.S)
+    assert block, "policy document shape block missing"
+    pats = json.loads(block.group(1))["protected_paths"]
+    assert pats and all(isinstance(p, str) for p in pats)
+    return pats
+
+
+def _covered(path: str, patterns: list[str]) -> bool:
+    return any(mergepolicy._matches(path, p) for p in patterns)
+
+
+def _definitions() -> dict[str, list[str]]:
+    found: dict[str, list[str]] = {}
+    for f in sorted((ROOT / "fl4write").glob("*.py")):
+        tree = ast.parse(f.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in CRITICAL:
+                found.setdefault(node.name, []).append(f"fl4write/{f.name}")
+    return found
+
+
+@pytest.mark.parametrize("name", sorted(CRITICAL))
+def test_every_critical_function_lives_in_a_protected_file(name):
+    defs = _definitions().get(name)
+    assert defs, f"critical function {name} ({CRITICAL[name]}) not found — update CRITICAL"
+    pats = _documented_patterns()
+    for path in defs:
+        assert _covered(path, pats), (
+            f"{name} ({CRITICAL[name]}) is defined in {path}, which the protected-merge "
+            f"policy does not cover; extend docs/PROTECTED-MERGE-POLICY.md + the deployed policy")
+
+
+def test_ci_scripts_the_workflows_run_are_protected():
+    pats = _documented_patterns()
+    run_text = ""
+    for wf in sorted((ROOT / ".forgejo" / "workflows").glob("*.yml")) + \
+            sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        for job in yaml.safe_load(wf.read_text(encoding="utf-8"))["jobs"].values():
+            run_text += "\n".join(str(s.get("run", "")) for s in job["steps"])
+    scripts = set(re.findall(r"(?:\./)?(tools/[\w./-]+)", run_text))
+    assert scripts, "no tools/ scripts found in workflows"
+    for script in sorted(scripts):
+        assert _covered(script, pats), f"workflow-executed {script} is not protected"
+    for extra in ("tools/structure-baseline.json", "constraints/dev.txt"):
+        assert _covered(extra, pats), extra
+
+
+def test_module_patterns_are_prefix_globs():
+    for p in _documented_patterns():
+        if p.startswith("fl4write/") and p.endswith(".py"):
+            assert p.endswith("*.py"), f"{p}: protected modules must use a prefix glob (split-safe)"
+
+
+def test_mergepolicy_docstring_matches_documented_policy():
+    doc = mergepolicy.__doc__ or ""
+    block = doc[doc.index('{"protected_paths": ['):doc.index("]}") + 2]
+    in_doc = re.findall(r'"([^"]+)"', block)[1:]  # drop the "protected_paths" key
+    assert in_doc == _documented_patterns()
