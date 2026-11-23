@@ -313,7 +313,9 @@ def test_plan_contains_zero_non_allowlisted_repos(tel, seams, monkeypatch, capsy
     parked = sorted(n for n, ok in allowed.items() if not ok)
     # Measured at this commit: the personal-account PRODUCT configs (not forks)
     # that the guard parks out of the plan. A new one must show up here.
-    assert len(parked) == 33, parked
+    # (33 -> 26: 3 active repos migrated to Forgejo simon/*, 4 dormant archived
+    # repos moved to parked-archived/.)
+    assert len(parked) == 26, parked
     assert f"{len(parked)} parked (non-allowlisted)" in plan["summary"]
     assert not set(plan["due"]) & set(parked), "the plan scheduled a refused target"
 

@@ -77,7 +77,7 @@ record-only: they can never produce a fix that touches guard/auth/merge code.
 `--no-push` is the local and test path. See
 [`docs/FAILURE-LOOP.md`](docs/FAILURE-LOOP.md).
 
-## Status — v0.4+ production (fleet of 86 central configs + 44 parked personal-fork configs; see PILOT.md)
+## Status — v0.4+ production (fleet of 82 central configs + 44 parked personal-fork configs + 4 parked archived configs; see PILOT.md)
 
 All five review modes live (open-PR, post-merge, retro audit, ci_watch,
 omnisweep) plus gatekeeper, verify-tests and acceptance metrics. The issues
@@ -86,11 +86,11 @@ no fleet repo has enabled it yet — luna F3-004 doc truth).
 **Usage:** `python3 -m fl4write.cli <config> [--live] [--fixes] [--issues] [--omni]`
 (mode flag typos are refused — unknown flags exit 2).
 
-Current fleet state (2026-09-05; recovered [audit ledger](docs/pm-recovery/ROUND-LEDGER.md)): **86 central configs** (+44 personal-account fork configs in `parked-forks/`, outside the `*.fl4write.yaml` planner glob — FL4WRITE writes only to KyaniteLabs)
+Current fleet state (2026-11-23; recovered [audit ledger](docs/pm-recovery/ROUND-LEDGER.md)): **82 central configs** (+44 personal-account fork configs in `parked-forks/` and +4 dormant archived GitHub configs in `parked-archived/`, outside the `*.fl4write.yaml` planner glob — FL4WRITE writes only to KyaniteLabs)
 across GitHub + Forgejo in hourly cycles; the tier scheduler selects due repos
 (`run-cycle.sh`, hourly crontab, single-host law — LEARNINGS #17).
 
-The merged suite (exhaustive-loop candidate + main) is **2468 passing + 4 skipped** — count stamped by the doc-truth verifier run on a clean tree; hand-editing this figure is a false receipt (REVIEW LAWS 2026-09-19). (2026-11-23 restamp: +792 tests from UltraQA Waves 1–6 (`+120`), Lane 1 transports/Forgejo/Docker (`+94`), Lane 2 `screen_model`/`gate` v3/capabilities/perf (`+92`), Lane 3 fuzzing/conftest/scrub (`+33`), merge-client `gate` wiring (`+1`), GitHub-audit backports Lanes A/B/C covering PRs #20/#21/#23/#28/#29/#31/#33/#35/#41 (`+408`), Security #291 ASCII-linebreak comorbidities + high-history merged-PR pagination + `ag4te` rename (`+39`), and exhaustive per-repo policy + `Critical` fix floor ported from PR #61 (`+5`); historical restamps archived in [ROUND-LEDGER.md](docs/pm-recovery/ROUND-LEDGER.md).)
+The merged suite (exhaustive-loop candidate + main) is **2465 passing + 4 skipped** — count stamped by the doc-truth verifier run on a clean tree; hand-editing this figure is a false receipt (REVIEW LAWS 2026-09-19). (2026-11-23 restamp: +789 net tests from UltraQA Waves 1–6 (`+120`), Lane 1 transports/Forgejo/Docker (`+94`), Lane 2 `screen_model`/`gate` v3/capabilities/perf (`+92`), Lane 3 fuzzing/conftest/scrub (`+33`), merge-client `gate` wiring (`+1`), GitHub-audit backports Lanes A/B/C covering PRs #20/#21/#23/#28/#29/#31/#33/#35/#41 (`+408`), Security #291 ASCII-linebreak comorbidities + high-history merged-PR pagination + `ag4te` rename (`+39`), exhaustive per-repo policy + `Critical` fix floor ported from PR #61 (`+5`), and active Forgejo config migration + 4 archived configs parked (`+1` pin, `-4` per-config parametrized cases); historical restamps archived in [ROUND-LEDGER.md](docs/pm-recovery/ROUND-LEDGER.md).)
 
 Older candidate and round counts (round 13 through the 2026-09-16
 integration pass) are history; they live in the
