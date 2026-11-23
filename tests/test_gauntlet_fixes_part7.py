@@ -8,6 +8,7 @@ import json
 from fl4write.analyzer import analyze
 from fl4write.models import Finding, PullRequest
 from test_gauntlet_fixes import (
+    _executor_family_src,
     REPO_ROOT,
     make_config,
     _sol_config,
@@ -51,7 +52,7 @@ class TestMECERound12AnalyzerProbes:
         assert _self_contradicting("The code doesn\u2019t fail or crash. Tests pass.") is True
 
     def test_attempt_fix_git_hardening_laws(self):
-        src = (REPO_ROOT / "fl4write/executor.py").read_text()
+        src = _executor_family_src()
         assert "_git_hardened_env" in src and "GIT_CONFIG_GLOBAL" in src
         assert "fl4write-test-home-" in src  # per-run disposable test HOME
         assert "write-tree" in src and "HEAD^{tree}" in src

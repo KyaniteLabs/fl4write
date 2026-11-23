@@ -14,6 +14,7 @@ from fl4write.engine import run_cycle
 from fl4write.forges import ForgeAdapter, ForgeError, GitHubAdapter
 from fl4write.models import Finding, PullRequest, ReviewDoc
 from test_gauntlet_fixes import (
+    _executor_family_src,
     REPO_ROOT,
     make_config,
     _R4Forge,
@@ -298,7 +299,7 @@ class TestMECERound8SolB:
         assert "m1" in out  # model calls beyond the 3N raw-line window survive
 
     def test_merge_gate_source_laws(self):
-        src = (REPO_ROOT / "fl4write/executor.py").read_text()
+        src = _executor_family_src()
         assert '"sha": pr_data["head"]["sha"]' in src  # F8-004 precondition
         assert "/status" in src and "_combined_status" in src  # F8-005
         assert "fl4write-fix-test-" in src  # F8-002 isolation copy

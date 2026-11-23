@@ -13,6 +13,7 @@ from fl4write.engine import run_cycle
 from fl4write.forges import ForgeAdapter, ForgeError, GitHubAdapter, ForgejoAdapter
 from fl4write.models import Finding, PullRequest, ReviewDoc
 from test_gauntlet_fixes import (
+    _executor_family_src,
     REPO_ROOT,
     RAW,
     make_config,
@@ -821,7 +822,7 @@ class TestMECERound6SolPins:
         assert green is False  # no junit evidence written -> gate failure
 
     def test_verify_argv_source_laws(self):
-        src = (REPO_ROOT / "fl4write/executor.py").read_text()
+        src = _executor_family_src()
         assert "argv += [\"--\"] + py_tests" in src  # paths ride behind '--'
         assert '" ".join(py_tests)' not in src  # never joined-then-split
         assert "shlex.split(config.test_cmd)" in src  # quoted cmds survive

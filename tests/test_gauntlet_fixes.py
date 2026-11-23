@@ -19,6 +19,13 @@ from fl4write.models import Finding, PullRequest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+
+def _executor_family_src() -> str:
+    """executor.py plus its split modules (executor_fix / executor_verify /
+    executor_merge): source laws pinned on the fix, verify and merge lanes
+    must hold wherever the code now lives."""
+    return "".join(p.read_text() for p in sorted((REPO_ROOT / "fl4write").glob("executor*.py")))
+
 RAW = {
     "repo": "KyaniteLabs/fl4write",
     "forges": {

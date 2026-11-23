@@ -717,7 +717,7 @@ class TestForgejoExecutor:
         assert calls[0][1].endswith("pulls?state=open&per_page=100&page=1")
 
     def test_pinned_source_string_survives(self):
-        src = (REPO_ROOT / "fl4write/executor.py").read_text()
+        src = "".join(p.read_text() for p in sorted((REPO_ROOT / "fl4write").glob("executor*.py")))
         assert '"sha": pr_data["head"]["sha"]' in src
         assert "_primary_forge_binding" in src
 

@@ -13,6 +13,7 @@ from fl4write.engine import run_cycle
 from fl4write.forges import ForgeError, GitHubAdapter, ForgejoAdapter
 from fl4write.models import Finding, PullRequest
 from test_gauntlet_fixes import (
+    _executor_family_src,
     REPO_ROOT,
     make_config,
     _R4Forge,
@@ -293,7 +294,7 @@ class TestMECERound11Exec:
         assert out.get("m1", "").startswith("1/2"), out  # malformed quarantined
 
     def test_pagination_loops_have_liveness_caps(self):
-        src = (REPO_ROOT / "fl4write/executor.py").read_text()
+        src = _executor_family_src()
         assert src.count(">20 full pages") >= 2  # own-PR scan + check-runs
 
 

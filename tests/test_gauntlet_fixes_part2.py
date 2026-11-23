@@ -557,9 +557,12 @@ class TestMECERound3SolPins:
         assert "\\## spoof" in body  # the spoof survives only as literal text
 
     def test_verify_drop_before_tests(self):
-        src = (REPO_ROOT / "fl4write/executor.py").read_text()
-        i = src.find("def verify_diff_tests")
-        j = src.find("def open_issue")
+        # verify_diff_tests moved to executor_verify.py; its fetch → drop →
+        # checkout sequence lives in _verify_checkout
+        src = (REPO_ROOT / "fl4write/executor_verify.py").read_text()
+        i = src.find("def _verify_checkout")
+        j = src.find("\ndef ", i + 1)
+        assert 0 <= i < j
         seg = src[i:j]
         assert "_drop_askpass(pull_env)" in seg
         drop_at = seg.find("_drop_askpass(pull_env)")
