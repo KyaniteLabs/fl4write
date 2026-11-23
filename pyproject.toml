@@ -58,5 +58,7 @@ only_mutate = ["*gatekeeper.py"]
 pytest_add_cli_args_test_selection = [
     "tests/test_gatekeeper_behavior.py",
     "tests/test_gatekeeper_path_identity.py",
+    "tests/test_lane_a_coverage_secrets.py",
+    "tests/test_mutation_pins_gatekeeper.py",
 ]
 also_copy = ["tests"]

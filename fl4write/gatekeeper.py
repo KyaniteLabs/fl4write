@@ -133,8 +133,8 @@ def filter_findings(findings: list[Finding], config: RepoConfig) -> tuple[list[F
     protected = [f for f in findings if f.category == VERIFIED_SECRET_CATEGORY]
     if protected:
         rest = [f for f in findings if f.category != VERIFIED_SECRET_CATEGORY]
-        kept_rest, dropped, failed_open = filter_findings(rest, config) if rest \
-            else (rest, 0, False)
+        # an empty rest returns ([], 0, False) via the early exit above
+        kept_rest, dropped, failed_open = filter_findings(rest, config)
         keep_ids = {id(f) for f in protected} | {id(f) for f in kept_rest}
         return [f for f in findings if id(f) in keep_ids], dropped, failed_open
 
@@ -167,8 +167,9 @@ def _prompt_paths(findings: list[Finding]) -> dict[str, str]:
             key = f"__fl4write_path_{len(prompt_paths)}__"
             while key in reserved_paths:
                 key = "_" + key
+        # generated keys are unique by construction (the index grows with
+        # every entry), so only the real paths need reserving
         prompt_paths[f.path] = key
-        reserved_paths.add(key)
     return prompt_paths
 
 
@@ -241,9 +242,10 @@ def _select_kept(findings: list[Finding], prompt_paths: dict[str, str],
     findings; a (path,line) row keeps the whole line; when every row at
     a line carries a rule that matches NO finding, the single finding on
     that line is kept (mirror of the demote-side ambiguity fallback)."""
-    at_line: dict[tuple[str, int], list[Finding]] = {}
+    findings_at_line: dict[tuple[str, int], int] = {}
     for f in findings:
-        at_line.setdefault((prompt_paths[f.path], f.line), []).append(f)
+        pl = (prompt_paths[f.path], f.line)
+        findings_at_line[pl] = findings_at_line.get(pl, 0) + 1
 
     def _kept(f: Finding) -> bool:
         pl = (prompt_paths[f.path], f.line)
@@ -254,10 +256,10 @@ def _select_kept(findings: list[Finding], prompt_paths: dict[str, str],
             return False
         if f.rule_id in rules:
             return True
-        same_line = at_line.get(pl, [])
         # single finding at the line but the model's rule copy doesn't
-        # match it: ambiguous, treat as a keep (no sibling to protect)
-        return len(same_line) == 1
+        # match it: ambiguous, treat as a keep (no sibling to protect).
+        # pl always counts at least f itself.
+        return findings_at_line[pl] == 1
 
     return [f for f in findings if _kept(f)]
 
