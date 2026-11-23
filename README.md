@@ -90,7 +90,7 @@ Current fleet state (2026-09-05; recovered [audit ledger](docs/pm-recovery/ROUND
 across GitHub + Forgejo in hourly cycles; the tier scheduler selects due repos
 (`run-cycle.sh`, hourly crontab, single-host law — LEARNINGS #17).
 
-The merged suite (exhaustive-loop candidate + main) is **2016 passing + 4 skipped** — count stamped by the doc-truth verifier run on a clean tree; hand-editing this figure is a false receipt (REVIEW LAWS 2026-09-19). (2026-11-23 restamp: +340 tests from the UltraQA audit and parallel completion lanes — Waves 1–6 hardening (`+120`), Lane 1 shared transports / Forgejo fix parity / opt-in Docker isolation (`+94`), Lane 2 `screen_model` cascade / `gate` v3 union / `capabilities` & `law` wiring / `tiers` & `scrub` perf (`+92`), Lane 3 parser fuzzing & `conftest` (`+33`), plus live merge-client `gate` wiring (`+1`); historical restamps archived in [ROUND-LEDGER.md](docs/pm-recovery/ROUND-LEDGER.md).)
+The merged suite (exhaustive-loop candidate + main) is **2424 passing + 4 skipped** — count stamped by the doc-truth verifier run on a clean tree; hand-editing this figure is a false receipt (REVIEW LAWS 2026-09-19). (2026-11-23 restamp: +748 tests from UltraQA Waves 1–6 (`+120`), Lane 1 transports/Forgejo/Docker (`+94`), Lane 2 `screen_model`/`gate` v3/capabilities/perf (`+92`), Lane 3 fuzzing/conftest/scrub (`+33`), merge-client `gate` wiring (`+1`), and GitHub-audit backports Lanes A/B/C covering PRs #20/#21/#23/#28/#29/#31/#33/#35/#41 (`+408`); historical restamps archived in [ROUND-LEDGER.md](docs/pm-recovery/ROUND-LEDGER.md).)
 
 Older candidate and round counts (round 13 through the 2026-09-16
 integration pass) are history; they live in the
