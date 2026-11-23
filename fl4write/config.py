@@ -257,6 +257,22 @@ class OmniSweepConfig(_StrictModel):
     ])
 
 
+class ExhaustiveConfig(_StrictModel):
+    """Per-repo exhaustive-loop policy, requested by the repository owner.
+
+    Defaults are the Product ruling of 2026-11-10: 12 rounds, 64 model calls
+    and 100k reserved output tokens per round, a Critical fix floor. The CLI
+    may override any value for one invocation; the config is the durable
+    per-repo record. No automatic trigger reads this section.
+    """
+
+    round_cap: int = Field(default=12, ge=1, le=100)
+    max_model_calls: int = Field(default=64, ge=1, le=10_000)
+    max_output_tokens: int = Field(default=100_000, ge=1, le=100_000_000)
+    severity_floor: typing.Literal["Critical", "Major"] = "Critical"
+    audit_issue: int | None = Field(default=None, ge=1)
+
+
 # ---------------------------------------------------------------- gate (v3)
 # The `gate:` policy section (fleet t_6a5c0ffe, schema v3 @ 19d74a6; PR #79).
 # AUTHORITY BOUNDARY: this is a LOADER surface, not a policy engine. The fleet's
@@ -486,6 +502,7 @@ class RepoConfig(_StrictModel):
     ci_watch: CIWatchConfig = Field(default_factory=CIWatchConfig)
     retro_audit: RetroAuditConfig = Field(default_factory=RetroAuditConfig)
     omnisweep: OmniSweepConfig = Field(default_factory=OmniSweepConfig)
+    exhaustive: ExhaustiveConfig = Field(default_factory=ExhaustiveConfig)
     # v3 gate policy (fleet t_6a5c0ffe schema @ 19d74a6; installed by PR #79):
     # load-only — the fleet shadow census owns policy semantics; the loader
     # just refuses what it cannot ratify (unknown keys, wrong version, bad

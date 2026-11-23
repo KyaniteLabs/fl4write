@@ -434,6 +434,31 @@ def _recon_prompts(source: str, limit: int, ledger: dict, path: str, route: Mode
     for start, end, body in _chunks(source, limit):
         yield from fit(start, end, body)
 
+
+def _severity_split(findings: list[dict], vocab: list[str], floor: str):
+    """Split grounded findings by the configured auto-repair floor.
+
+    A finding at or above the floor (the same or a more severe label) is
+    repairable. A label the model omitted or renamed is kept repairable:
+    the floor must never silently drop a finding it cannot classify.
+    Returns ``(repairable, below_floor)``.
+    """
+    labels = [str(label).strip().lower() for label in vocab]
+    try:
+        limit = labels.index(str(floor).strip().lower())
+    except ValueError:
+        return list(findings), []
+    repairable: list[dict] = []
+    below: list[dict] = []
+    for row in findings:
+        label = str(row.get("severity", "")).strip().lower()
+        if label not in labels or labels.index(label) <= limit:
+            repairable.append(row)
+        else:
+            below.append(row)
+    return repairable, below
+
+
 _MAX_JUNIT_BYTES = 16 * 1024 * 1024
 
 

@@ -33,7 +33,7 @@ from .exhaustive_core import (  # noqa: F401
     DEFAULT_CHUNK_CHARS, GREEN_REQUIRED, VERSION, Deferred, NonGreen, _run, _git, _identity, _atomic_json, _valid_sha,
     _fresh_state, _valid_ledger, _valid_pending, _load_state, _text_sources,
     _chunks, _validated, _RECON_SYSTEM, _SCREEN_SYSTEM, _recon_prompts,
-    _number, _junit,
+    _number, _junit, _severity_split,
 )
 
 log = logging.getLogger("fl4write.exhaustive")
@@ -402,6 +402,14 @@ def run(args: argparse.Namespace) -> int:
                 config = load_config(config_path, expand_env=not repo_supplied)
             except (UntrustedConfigError, ValueError, OSError) as exc:
                 raise Deferred(str(exc)) from exc
+            # Per-repo policy is the durable record; the CLI overrides it for a
+            # single invocation. Parser defaults stay None so a config value
+            # is not silently replaced by an argparse default.
+            for _name in ("round_cap", "max_model_calls", "max_output_tokens"):
+                if getattr(args, _name, None) is None:
+                    setattr(args, _name, getattr(config.exhaustive, _name))
+            if getattr(args, "ledger_issue", None) is None:
+                args.ledger_issue = config.exhaustive.audit_issue
             if repo_supplied:
                 try:
                     assert_credential_endpoints_trusted(config, source=str(config_path))
@@ -577,7 +585,24 @@ def run(args: argparse.Namespace) -> int:
                     try:
                         if not getattr(args, "enable_fixes", False):
                             raise Deferred("findings recorded; authenticated owned-PR exhaustive fixes are disabled")
-                        fix = _request_owned_fixes(repo, config, head, active_findings, args,
+                        repairable, below_floor = _severity_split(
+                            active_findings, config.severity_vocab,
+                            config.exhaustive.severity_floor)
+                        common["repairable_finding_count"] = len(repairable)
+                        common["below_floor_finding_count"] = len(below_floor)
+                        if below_floor:
+                            reason = (
+                                f"valid findings below the {config.exhaustive.severity_floor} "
+                                "fix floor; human disposition required")
+                            _non_green(
+                                state, state_path, head, reason,
+                                {**common, "below_floor": [
+                                    {key: row.get(key) for key in ("path", "line", "severity")}
+                                    for row in below_floor]})
+                            if ledger_issue is not None:
+                                publish_round(repo, state_path, forge, config, ledger_issue, state)
+                            raise Deferred(reason)
+                        fix = _request_owned_fixes(repo, config, head, repairable, args,
                                                    state_dir / "fixes" / head)
                         if _git(repo, "rev-parse", "HEAD") != head or _git(repo, "status", "--porcelain"):
                             raise Deferred("local checkout changed during atomic fix")
@@ -700,9 +725,12 @@ def _parser():
     p.add_argument("--config", type=Path)
     p.add_argument("--test-command", type=_split_command, required=True)
     p.add_argument("--max-rounds", type=int, default=1)
-    p.add_argument("--round-cap", type=int, default=12)
-    p.add_argument("--max-model-calls", type=int, default=64)
-    p.add_argument("--max-output-tokens", type=int, default=100_000)
+    p.add_argument("--round-cap", type=int,
+                   help="hard per-repo round cap; default: exhaustive.round_cap (12)")
+    p.add_argument("--max-model-calls", type=int,
+                   help="per-round model-call bound; default: exhaustive.max_model_calls (64)")
+    p.add_argument("--max-output-tokens", type=int,
+                   help="per-round reserved output-token bound; default: exhaustive.max_output_tokens (100000)")
     p.add_argument("--chunk-chars", type=int, default=DEFAULT_CHUNK_CHARS)
     p.add_argument("--process-timeout", type=int, default=1800)
     p.add_argument("--test-timeout", type=int, default=3600)
@@ -737,7 +765,8 @@ def main() -> int:
         "process_timeout",
         "test_timeout",
     ):
-        if getattr(args, name) <= 0:
+        value = getattr(args, name)
+        if value is not None and value <= 0:
             p.error(f"--{name.replace('_', '-')} must be positive")
     if args.ledger_issue is not None and args.ledger_issue <= 0:
         p.error("--ledger-issue must be positive")
