@@ -427,7 +427,7 @@ def test_list_merged_prs_window_order_and_paths(monkeypatch, adapter):
     assert {p.number for p in prs} == {1, 2, 4} and prs[-1].number == 1
     assert prs[-1].merged_at == "2026-01-01T00:00:05Z"
     expect = ("/repos/o/r/pulls?state=closed&sort=updated&direction=desc"
-              if adapter.name == "github" else "/repos/o/r/pulls?state=closed")
+              if adapter.name == "github" else "/repos/o/r/pulls?state=closed&sort=recentupdate")
     param = "per_page" if adapter.name == "github" else "limit"
     assert calls.seen[0][1] == f"{expect}&page=1&{param}=50"
 

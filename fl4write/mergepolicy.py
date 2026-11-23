@@ -69,6 +69,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import telemetry
+from .diff_texts import _split_lines
 
 log = logging.getLogger("fl4write.mergepolicy")
 
@@ -123,6 +124,11 @@ _GATE_KEY_RE = re.compile(
 _YAML_COMPLEX_RE = re.compile(
     r"(?:^\s*\?(?:\s|$)|^\s*<<\s*:|[{}]|\\[xXuU][0-9a-fA-F]{2,}|(?:^|[\s:])[&*][A-Za-z0-9_.-]+)"
 )
+# Non-ASCII/vertical line separators that Python str.splitlines() and/or PyYAML
+# treat as line breaks (U+2028/U+2029/U+0085/VT/FF/FS/GS/RS). A YAML patch
+# carrying any of these can hide a gate key after a harmless line prefix (e.g.
+# `gate:\u2028  token_env: X` or `+\u2028token_env: X`), so fail closed.
+_NON_ASCII_LINEBREAK_RE = re.compile(r"[\x0b\x0c\x1c-\x1e\u0085\u2028\u2029]")
 _MAX_POLICY_BYTES = 1024 * 1024
 
 # Reasons carried by a refusal. ``protected_path`` is the card's required
@@ -275,13 +281,15 @@ def _changes_gate_config(record: dict) -> bool:
     if not isinstance(patch, str) or not patch:
         return True
     in_gate_block: int | None = None
-    for line in patch.splitlines():
+    for line in _split_lines(patch):
         if line.startswith(("+++", "---", "@@")):
             in_gate_block = None
             continue
         if not line:
             continue
         prefix, body = line[0], line[1:]
+        if prefix in " +-" and _NON_ASCII_LINEBREAK_RE.search(body):
+            return True
         indent = len(body) - len(body.lstrip(" "))
         stripped = body.strip()
         if prefix == " ":
