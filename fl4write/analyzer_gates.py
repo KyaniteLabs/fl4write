@@ -1,0 +1,343 @@
+"""Semantic severity gates for grounded findings (split from analyzer.py).
+
+Pure text gates (self-contradiction, failure-claim and coverage-gap scans)
+plus the deterministic post-grounding severity ceilings: the testing-quality
+Critical ceiling (L1-B5), the coverage-note ceiling, the secrets literal
+gate (L1-B3) and the no-scenario Critical demotion (L1-B1). They log on the
+analyzer's logger so the audit trail is unchanged; ``fl4write.analyzer``
+re-exports the names tests and siblings import.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+
+from . import scrub
+from .config import RepoConfig
+from .models import VERIFIED_SECRET_CATEGORY, Finding
+
+log = logging.getLogger("fl4write.analyzer")
+
+
+# L1-B4 severity-integrity gate (adjudicated 2026-09-03, council consult CTO+CS;
+# Sol delegate-audit fix + UltraQA round-1 escape pass): pass/no-failure
+# phrases only refute the finding when they are the message's TERMINAL
+# conclusion AND the body asserts no concrete breakage anywhere — a finding
+# that ends "the test passes. No issue." refutes itself, while "…the retry
+# loop has no backoff and hammers the API; the rest of the diff is clean"
+# states a real defect with a clean tail and must survive.
+_CONTRADICT_TERMINAL = (
+    r"\bno (failing test( found)?|issue|problems?|failure|defect|change needed|bug|problem)\b[^.!?\n]*[.!;]*$",
+    r"\b(tests?|checks?|everything)(\s+all)?\s+(pass|passes|passed)\b[^.!?\n]*[.!;]*$",
+    # F13-A6-follow-on: 'would pass' refutes only as a SHORT terminal clause —
+    # an unbounded tail swallowed continuing real defects ("…would pass
+    # locally, but CI never runs it: … failure.")
+    r"\b(would|should|will) pass\b[^.!?\n]{0,60}[.!;]*$",
+    r"\bassertion is correct\b[^.!?\n]*[.!;]*$",
+    r"\b(is|are) consistent\b[^.!?\n]*[.!;]*$",
+    r"\bnot a (failure|bug|defect)\b[^.!?\n]*[.!;]*$",
+    r"\b(could not|cannot) reproduce\b[^.!?\n]*[.!;]*$",
+    r"\bthis is fine\b[^.!?\n]*[.!;]*$",
+    r"\bnothing (wrong|bad|broken|suspicious)\b[^.!?\n]*[.!;]*$",
+    r"\beverything checks? out\b[^.!?\n]*[.!;]*$",
+    r"\b(diff|code|change|patch|implementation) (is|looks) (clean|fine|safe|correct|good)\b[^.!?\n]*[.!;]*$",
+)
+# Concrete-breakage assertions that make a clean-looking tail legitimate.
+# (UltraQA round 2, Sol audit: bare "missing" is not concrete — "missing test
+# is not a bug… This is fine." must still drop.)
+_DEFECT_ASSERT_RE = re.compile(
+    r"\b(fail(s|ed|ing|ure)?|break(s|ing)?|broke(n)?|crash(es|ed)?|corrupt(s|ed|ion)?|"
+    r"vulnerab\w*|exploit\w*|inject\w*|leak(s|ed|ing)?|bypass\w*|unauthor\w*|deadlock|"
+    r"regress\w*|unsafe|XSS|SSRF|RCE|traversal|exfiltr\w*|refus\w*|wrong(ly)?|"
+    r"incorrect\w*|backdoor|unbounded|TOCTOU|silently|race condition|"
+    r"no (validation|auth|backoff|limit|rate limit|timeout|bounds?|cap)\b)",
+    re.IGNORECASE)
+# All-clear clauses in "no X" form; stripped before the defect scan so a
+# refutation's own words ("No failure found", "no change needed") cannot count
+# as concrete-breakage evidence. MECE round-5 (glm F5-A01 follow-on): plural
+# "issues", "bugs", and "nothing IS wrong" forms are refutations too — leaving
+# "wrong" in the remainder made the bounded head guard keep vacuous messages.
+_REFUTATION_SPAN_RE = re.compile(
+    r"\b(?:no (?:failing test(?: found)?|issues?|problems?|failure|defect|change needed|bugs?|problem)"
+    r"|not a (?:failure|bug|defect)|nothing (?:is |looks |seems )?(?:wrong|bad|broken|suspicious))"
+    r"\b[^.!?\n]*[.!;]?")
+# F9-A07: NEGATED defect clauses are refutations too — "does not fail or
+# crash", "no credible scenario ... remote exploitation" must not count as
+# positive breakage evidence in contradiction or scenario gates
+_NEGATED_DEFECT_SPAN_RE = re.compile(
+    r"(?:\b(?:does|do|did|will|would|can|could|should|must|need(?:s)?|is|are) not\b"
+    r"|\bnever\b)"
+    r"[^.!?\n]{0,80}?\b(?:fail\w*|crash\w*|exploit\w*|leak\w*|bypass\w*|"
+    r"throw\w*|vulnerab\w*|break\w*|corrupt\w*|error\w*|remote|unauthor\w*)\b"
+    r"(?:(?!\b(?:but|yet|however|though)\b)[^.!?\n])*[.!;]?"
+    r"|\bno (?:(?:credible|real|actual|known|possible|realistic) )?"
+    r"(?:scenario|way|path|means|route|possibility|risk|chance|vector)"
+    r"[^.!?\n]{0,120}?\b(?:exploit\w*|execution|leak\w*|bypass\w*|access|crash\w*|"
+    r"fail\w*|remote|risk)\b"
+    r"(?:(?!\b(?:but|yet|however|though)\b)[^.!?\n])*[.!;]?")
+# F11-A4: the tempered tails stop a negated clause from swallowing a later
+# POSITIVE conjunction — "does not fail, but can crash under malformed
+# input." must keep "can crash" as concrete-breakage evidence
+
+
+_CONTRACTIONS = {
+    "doesn\'t": "does not", "don\'t": "do not", "can\'t": "can not",
+    "cannot": "can not", "won\'t": "will not", "couldn\'t": "could not",
+    "shouldn\'t": "should not", "isn\'t": "is not", "aren\'t": "are not",
+    "didn\'t": "did not", "wouldn\'t": "would not", "mustn\'t": "must not",
+    "needn\'t": "need not", "hasn\'t": "has not", "haven\'t": "have not",
+}
+
+
+def _normalize_negations(text: str) -> str:
+    """F10-A02: fused negations ('doesn\'t fail', 'cannot crash') must join
+    the clause-level refutation scan. F12-A7: typographic apostrophes
+    (U+2019) are the same quote — normalize them first or "doesn’t fail"
+    bypassed every gate."""
+    low = text.lower().replace("\u2019", "'").replace("\u2018", "'")
+    for k, v in _CONTRACTIONS.items():
+        low = low.replace(k, v)
+    return low
+
+
+_FAILURE_VERB_RE = re.compile(
+    r"\b(fail(s|ed|ing|ure)?s?|break(s|ing)?|broke(n)?)\b")
+
+
+# Coverage-verb constructions ("the tests fail to COVER/exercise the new
+# branch") are NOT failure claims (UltraQA round 1, ADV-02; round-2 qualifier
+# variants per Sol audit: "fails to adequately cover", "failed to fully
+# exercise"); genuine failure verbs ("failed to compile/run/start") stay claims.
+_COVERAGE_VERB_RE = re.compile(
+    r"\bfail(s|ed|ing)? to (adequately |fully |properly |actually |really )?"
+    r"(cover|exercise|assert|test|reach|hit|touch|catch|detect|verify)\b")
+
+
+# Positive coverage-GAP wording: what a "no tests ship with this" reminder says.
+# The coverage-note ceiling needs this AND no failure claim, so a real failing
+# assertion phrased without a failure verb ("expects 2, receives 0") keeps its
+# severity.
+_COVERAGE_GAP_RE = re.compile(
+    r"\b(?:no|missing|lacks?|lacking|without)\b[^.;!?\n]{0,30}\btests?\b"
+    r"|\buntested\b|\bnot (?:covered|tested|accompanied)\b|\bcoverage gap\b"
+    r"|\bfail(?:s|ed|ing)? to (?:adequately |fully |properly |actually |really )?"
+    r"(?:cover|exercise)\b")
+
+
+def _failure_claimed(text: str) -> bool:
+    """F13-A6-follow-on: a failure verb is a CLAIM unless a negation ends
+    within ~a clause of it — 'never fail' refutes; 'never runs it: skip
+    marker hides the failure' still claims a real missed failure."""
+    for _m in _FAILURE_VERB_RE.finditer(text):
+        _prev = text[max(0, _m.start() - 30):_m.start()]
+        if re.search(r"\b(?:not|never|no|without)\b[^.!?\n]{0,25}$", _prev):
+            continue  # verb directly negated
+        return True
+    return False
+
+
+def _self_contradicting(message: str) -> bool:
+    low = _normalize_negations(message.rstrip().lower())
+    # terminal scan on the RAW tail ("…but not a failure." refutes even though
+    # the span stripper would remove its words) …
+    terminal_refutes = any(re.search(p, low) for p in _CONTRADICT_TERMINAL)
+    # … while the defect scan runs on the refutation-stripped text so a
+    # refutation's own words ("no failure found") are not breakage evidence.
+    remainder = _NEGATED_DEFECT_SPAN_RE.sub(
+        " ", _REFUTATION_SPAN_RE.sub(" ", low)).strip()
+    if terminal_refutes and not _DEFECT_ASSERT_RE.search(remainder):
+        return True
+    # legacy head guard, bounded by the SAME adjudicated condition as the
+    # terminal scan (MECE round-5, glm F5-A01): an all-clear phrase in the
+    # head only drops the finding when NO concrete breakage is asserted
+    # anywhere in the refutation-stripped remainder — "No issues with X.
+    # However … no backoff … failure." opens all-clear but IS a defect
+    head = message[:120].lower()
+    if any(w in head for w in ("no issue", "is consistent", "no problems")):
+        return not _DEFECT_ASSERT_RE.search(remainder)
+    return False
+
+
+_TESTING_FAMILY = ("testing-quality", "tests")
+# F9-A06: the canonical capability rule installed into every config is
+# 'secrets-config' (legacy alias 'secrets' still honored)
+_SECRET_FAMILY = ("secrets", "secrets-config")
+# L1-B1 demotion (deterministic, post-grounding): a Critical that cites
+# neither a failing test nor a concrete-scenario marker is a Major — the
+# 259-Critical sweep where docs-token-MENTIONS landed Critical dies here.
+_SCENARIO_MARKERS = ("fail", "exploit", "corrupt", "inject", "traversal",
+                     "crash", "leak", "unauthorized", "bypass",
+                     "execut", "arbitrary", "rce", "ssrf", "privilege",
+                     "denial", "remote", "overwrite", "destruct")
+
+
+def apply_severity_ceilings(
+    findings: list[Finding], config: RepoConfig, mode: str,
+    path_texts: dict[str, str], diff_text: str,
+) -> None:
+    """The deterministic post-grounding severity passes, in their fixed
+    order (each mutates ``findings`` in place; later passes see earlier
+    demotions)."""
+    _apply_testing_critical_ceiling(findings, config)
+    _apply_coverage_note_ceiling(findings)
+    verified_secrets = _apply_secrets_gate(findings, mode, path_texts, diff_text)
+    _apply_scenario_gate(findings, verified_secrets)
+
+
+def _apply_testing_critical_ceiling(findings: list[Finding], config: RepoConfig) -> None:
+    """L1-B5 testing-quality severity ceiling (same adjudication sample; Sol
+    audit fix: anchored failure wording only — "tests only assert a fixture
+    loads" is coverage noise, not a failure claim): the rubric's Critical bar
+    is a VERIFIABLE failing diff test. A testing-quality Critical needs an
+    explicit failure/regression claim AND a runnable per-repo test_cmd (the
+    engine can actually prove it); anything else is a coverage note -> Major."""
+    for f in findings:
+        if f.severity == "Critical" and f.rule_id in _TESTING_FAMILY:
+            low = _COVERAGE_VERB_RE.sub(" ", f.message.lower())
+            claims_failure = _failure_claimed(low)
+            if not claims_failure or not (config.test_cmd or "").strip():
+                f.severity = "Major"
+                log.info("demoted testing-quality Critical->Major (unverifiable/no-failure claim): %s:%s",
+                         scrub.inline(f.path, 200), f.line)
+
+
+def _apply_coverage_note_ceiling(findings: list[Finding]) -> None:
+    """Coverage-note ceiling (2026-09-17 reliability baseline: both clean-case
+    false positives were "the new function is not accompanied by any tests"
+    at Major): a testing-family finding that names a coverage gap and claims
+    no failing or red test is a reminder, not a defect -> Minor. It still
+    renders; it no longer counts as actionable (Critical/Major) or feeds
+    Major-floor fix lanes."""
+    for f in findings:
+        if f.severity in ("Critical", "Major") and f.rule_id in _TESTING_FAMILY:
+            msg_low = f.message.lower()
+            low = _COVERAGE_VERB_RE.sub(" ", _REFUTATION_SPAN_RE.sub(
+                " ", _normalize_negations(msg_low)))
+            if _COVERAGE_GAP_RE.search(msg_low) and not (
+                    _failure_claimed(low) or re.search(r"\bred\b", low)):
+                f.severity = "Minor"
+                log.info("demoted testing-family finding->Minor (coverage note): %s:%s",
+                         scrub.inline(f.path, 200), f.line)
+
+
+def _entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    freq = {c: s.count(c) for c in set(s)}
+    return -sum((n / len(s)) * math.log2(n / len(s)) for n in freq.values())
+
+
+def _has_credential(text: str) -> bool:
+    # MECE round-4 (sol F4-003): a BARE prefix ("ghp_") is documentation,
+    # not a credential — require a real tail after the prefix
+    if re.search(r"(?:ghp_|gho_|github_pat_|sk-|sk_|AKIA|xoxb-|xoxp-|glpat-|AIza)"
+                 r"[A-Za-z0-9_\-]{8,}", text):
+        return True
+    # M3 leg-2 catch: >=4.3 bits is UNSATISFIABLE for 16-char literals
+    # (max Shannon entropy of 16 unique chars is exactly 4.0) — short real
+    # secrets were structurally undetectable. 3.5 separates random-looking
+    # strings (16-char all-unique hex = 4.0) from prose (~3.1-3.4).
+    if any(_entropy(s) >= 3.5 for s in re.findall(r"[A-Za-z0-9_\-]{16,}", text)):
+        return True
+    # F13-A1: assignment-context values are literals even at zero entropy
+    # — 'password=aaaaaaaaaaaaaaaa' is a real credential, not prose
+    return bool(re.search(
+        r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
+        r"client[_-]?secret|auth(?:orization)?|private[_-]?key)\b\s*[:=]\s*"
+        r"['\"]?[A-Za-z0-9_\-./+]{4,}", text, re.IGNORECASE))
+
+
+def _apply_secrets_gate(findings: list[Finding], mode: str,
+                        path_texts: dict[str, str], diff_text: str) -> set[int]:
+    """L1-B3: a secrets-family Critical must carry a LITERAL credential in the
+    message — a token PREFIX (ghp_/sk-/AKIA/xoxb/glpat-) or a high-entropy
+    quoted string. "README mentions env-var names" dies here (259-Critical
+    sweep: most Criticals were mention-noise). Returns the ids of findings
+    whose credential the SOURCE proves.
+
+    Sol#1: verify the ANCHORED SOURCE (the diff), never the model's echo —
+    a real credential the model described without quoting stayed Critical
+    in the diff but the old message-only check demoted it to Nit.
+    MECE round-1 (terra F1-06): anchoring is PER-PATH — a credential in an
+    unrelated file of the same diff must not keep a different finding
+    Critical (previously one whole-diff scan anchored every secrets finding).
+    """
+    verified_secrets: set[int] = set()  # findings whose credential the SOURCE proves
+    for f in findings:
+        # the protected category is the analyzer's to grant: a model that
+        # writes it itself must not shield a finding from the gatekeeper
+        if f.category == VERIFIED_SECRET_CATEGORY:
+            f.category = "General"
+    for f in findings:
+        if f.severity == "Critical" and f.rule_id in _SECRET_FAMILY:
+            chunk = path_texts.get(f.path, "")
+            if mode == "file" and not chunk:
+                # F9-A05: whole-file mode has no hunks — the FILE ITSELF is
+                # the anchored source for credential evidence (message text is
+                # redacted pre-render, so it can never be the evidence)
+                chunk = diff_text or ""
+            if _has_credential(chunk):
+                verified_secrets.add(id(f))
+                f.category = VERIFIED_SECRET_CATEGORY
+            has_literal = _has_credential(chunk) or _has_credential(f.message)
+            if not has_literal:
+                f.severity = "Nit"
+                log.info("demoted secrets-Critical->Nit (no literal in diff or message): %s:%s",
+                         scrub.inline(f.path, 200), f.line)
+    return verified_secrets
+
+
+def _claims_failing_test(f: Finding) -> bool:
+    """MECE round-1 (terra F1-05): "test" as a bare substring (attestation,
+    template) is NOT failing-test evidence. Only the testing rule families
+    citing actual failure wording qualify.
+
+    F13-A6-follow-on: has_test uses the NARROW claim scan on the
+    refutation-stripped text — the wide negation strip used for scenario
+    markers erased real claims that followed a negated clause (recompute
+    from the message)."""
+    if f.rule_id not in ("tests", "testing-quality"):
+        return False
+    plain = _REFUTATION_SPAN_RE.sub(" ", _normalize_negations(f.message.lower()))
+    return _failure_claimed(plain) or bool(re.search(r"\bred\b", plain))
+
+
+def _has_positive_scenario(low: str) -> bool:
+    """MECE round-7 (luna F7-002): scenario markers must be POSITIVE —
+    "unexecuted"/"non-executing"/"no exploit" wording is not
+    concrete-breakage evidence and must not retain Critical."""
+    for m in _SCENARIO_MARKERS:
+        # F12-A3: short acronym markers (rce/xss/ssrf) match ONLY as
+        # whole words — the old contains-scan matched 'source' via
+        # 'rce' and retained Critical without any concrete breakage
+        _pat = rf"\b{re.escape(m)}\b" if m in ("rce", "xss", "ssrf") \
+            else rf"\b[a-z]*{re.escape(m)}[a-z]*\b"
+        for mt in re.finditer(_pat, low):
+            word = mt.group(0)
+            if word.startswith(("un", "non", "not")):
+                continue  # unexecuted / non-executing / not-executed
+            prev = low[max(0, mt.start() - 12):mt.start()]
+            if re.search(r"\b(no|not|without|never)\b[^.!?]*$", prev):
+                continue  # "no exploit" / "without bypass"
+            return True
+    return False
+
+
+def _apply_scenario_gate(findings: list[Finding], verified_secrets: set[int]) -> None:
+    """L1-B1: a Critical with neither a failing-test claim nor a positive
+    concrete-scenario marker is demoted to Major."""
+    for f in findings:
+        # a credential proven in the anchored source IS the concrete scenario:
+        # its severity must not hinge on the model's wording
+        if f.severity == "Critical" and id(f) not in verified_secrets:
+            low = _normalize_negations(f.message.lower())
+            # F9-A07/F10-A02: negated risk clauses ("no credible scenario ...",
+            # "cannot crash") are refutations, not scenario evidence
+            low = _NEGATED_DEFECT_SPAN_RE.sub(" ", low)
+            if not (_claims_failing_test(f) or _has_positive_scenario(low)):
+                f.severity = "Major"
+                log.info("demoted Critical->Major (no test/scenario): %s:%s (%s)",
+                         scrub.inline(f.path, 200), f.line,
+                         scrub.inline(f.rule_id, 60))

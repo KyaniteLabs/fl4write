@@ -28,7 +28,8 @@ class TestMECERound12AnalyzerProbes:
 
     def test_rce_marker_needs_whole_word(self):
         import re as _re
-        src = (REPO_ROOT / "fl4write/analyzer.py").read_text()
+        # the scenario gate moved to analyzer_gates.py (structure split)
+        src = (REPO_ROOT / "fl4write/analyzer_gates.py").read_text()
         # the analyzer word-scan is bounded for acronym markers...
         assert '"rce", "xss", "ssrf")' in src
         # ...and a word-boundary scan never matches 'source' via 'rce'
