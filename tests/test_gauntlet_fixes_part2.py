@@ -464,7 +464,7 @@ class TestMECERound3GlmPins:
     def test_retro_loop_contained(self):
         # the retro loop carries a ForgeError except now
         src = ((REPO_ROOT / "fl4write/engine.py").read_text()
-               + (REPO_ROOT / "fl4write/engine_omni.py").read_text())
+               + "".join(f.read_text() for f in sorted((REPO_ROOT / "fl4write").glob("engine_omni*.py"))))
         assert "retro #" in src and "forge error contained" in src
 
 
