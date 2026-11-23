@@ -11,6 +11,7 @@ merge client, so it classifies before it merges).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -21,7 +22,6 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -29,6 +29,28 @@ from .config import ForgeBinding, RepoConfig
 from . import forge_urls, git_client, http_client, mergepolicy, writeguard
 from .fixlane import FixLaneBlocked, merge_own_pr
 from .telemetry import TelemetryCustodyError
+# The local half (patch -> proved commit) lives in exhaustive_fix_patch; its
+# names are re-exported here so callers, tests and monkeypatch seams keep
+# resolving through this module.
+from .exhaustive_fix_patch import (  # noqa: F401 — re-exports
+    FixError as FixError,
+    _assert_index_matches_worktree as _assert_index_matches_worktree,
+    _changed_paths as _changed_paths,
+    _checked_tree_path as _checked_tree_path,
+    _clone_at as _clone_at,
+    _commit_tested_patch as _commit_tested_patch,
+    _git_paths as _git_paths,
+    _model_patch as _model_patch,
+    _parse_patch as _parse_patch,
+    _prepared_patch as _prepared_patch,
+    _prove_patch as _prove_patch,
+    _safe_path as _safe_path,
+    _source_hashes as _source_hashes,
+    _tree_hash as _tree_hash,
+    _validate_patch as _validate_patch,
+    _verify_unchanged as _verify_unchanged,
+    _write_file as _write_file,
+)
 
 
 _NoRedirect = http_client.NoRedirectHandler  # back-compat alias
@@ -58,10 +80,6 @@ def _same_name(a: Any, b: Any) -> bool:
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _BRANCH = "fl4write/exhaustive-fix-"
 _RECEIPT = "exhaustive-fix.json"
-
-
-class FixError(RuntimeError):
-    """A contained fix failure."""
 
 
 def _result(status: str, reason: str, reviewed_head: str, **extra: Any) -> dict:
@@ -102,274 +120,6 @@ def _git(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = 
     output = os.fsdecode(p.stdout)
     return output if "-z" in args else output.strip()
 
-
-def _git_paths(args: list[str], tree: Path) -> set[str]:
-    """Read literal Git paths without display quoting or line/space loss."""
-    return {path for path in _git([args[0], "-z", *args[1:]], tree).split("\0") if path}
-
-
-def _changed_paths(tree: Path) -> set[str]:
-    return (_git_paths(["diff", "--name-only", "HEAD", "--"], tree)
-            | _git_paths(["ls-files", "--others", "--exclude-standard"], tree))
-
-
-def _safe_path(raw: object) -> str:
-    if not isinstance(raw, str) or not raw or raw.startswith(("/", "\\")) \
-            or "\\" in raw or ".." in Path(raw).parts \
-            or any(ord(c) < 0x20 for c in raw):
-        raise FixError("model returned an unsafe patch path")
-    if any(part.casefold().rstrip(" .") == ".git" for part in Path(raw).parts):
-        raise FixError("repository metadata cannot be patched")
-    return raw
-
-
-def _checked_tree_path(tree: Path, rel: str, *, require_safe_path: bool = True) -> Path:
-    """Resolve `rel` inside `tree`, rejecting any symlink component or `.git` target."""
-    if require_safe_path:
-        _safe_path(rel)
-    elif not isinstance(rel, str) or not rel or rel.startswith(("/", "\\")) or ".." in Path(rel).parts:
-        raise FixError(f"unsafe tree path: {rel!r}")
-    root = tree.resolve()
-    cur = tree
-    for part in Path(rel).parts:
-        cur = cur / part
-        if cur.is_symlink():
-            raise FixError(f"refusing symlink path component in {rel!r}")
-    resolved = cur.resolve()
-    try:
-        rel_resolved = resolved.relative_to(root)
-    except ValueError as exc:
-        raise FixError(f"patch path escapes tree: {rel!r}") from exc
-    if any(part.casefold().rstrip(" .") == ".git" for part in rel_resolved.parts):
-        raise FixError(f"repository metadata cannot be accessed: {rel!r}")
-    return resolved
-
-
-def _write_file(tree: Path, rel: str, content: str) -> None:
-    resolved = _checked_tree_path(tree, rel)
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    resolved.write_text(content, encoding="utf-8")
-
-
-def _parse_patch(raw: str, sources: dict[str, str] | None = None) -> tuple[dict[str, str], set[str]]:
-    def unique_keys(pairs):
-        obj = {}
-        for key, value in pairs:
-            if key in obj:
-                raise ValueError(f"duplicate JSON key {key!r}")
-            obj[key] = value
-        return obj
-
-    # Remove only explicit OUTER wrappers. Searching the entire response for
-    # reasoning tags also edits literal source strings inside valid JSON.
-    text = raw.strip()
-    preamble = re.match(r"<think\b[^>]*>.*?</think\s*>", text, flags=re.DOTALL | re.IGNORECASE)
-    if preamble:
-        text = text[preamble.end():].strip()
-    fence = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*)\r?\n```[ \t]*",
-                         text, flags=re.DOTALL | re.IGNORECASE)
-    if fence:
-        text = fence.group(1)
-    # Complete decoding rejects trailing/multiple envelopes, incomplete
-    # wrappers and arbitrary prose instead of guessing at embedded objects.
-    obj = json.loads(text, object_pairs_hook=unique_keys)
-    return _validate_patch(obj, sources)
-
-
-def _validate_patch(obj: object, sources: dict[str, str] | None = None) -> tuple[dict[str, str], set[str]]:
-    """Validate parsed patch data without treating source strings as model prose."""
-    if not isinstance(obj, dict):
-        raise FixError("model patch must be an object")
-    rows = obj.get("files")
-    if not isinstance(rows, list) or len(rows) < 2 or len(rows) > 24:
-        raise FixError("model patch must contain 2-24 files")
-    files: dict[str, str] = {}
-    regressions: set[str] = set()
-    for row in rows:
-        if not isinstance(row, dict) or set(row) not in (
-                {"path", "content", "regression"}, {"path", "edits", "regression"}):
-            raise FixError("model patch row has an invalid shape")
-        path = _safe_path(row["path"])
-        if "edits" in row:
-            edits = row["edits"]
-            if (sources is None or path not in sources or not isinstance(edits, list)
-                    or not 1 <= len(edits) <= 64):
-                raise FixError("model edits require a supplied source and 1-64 replacements")
-            content = sources[path]
-            for edit in edits:
-                if (not isinstance(edit, dict) or set(edit) != {"old", "new"}
-                        or not isinstance(edit["old"], str) or not edit["old"]
-                        or not isinstance(edit["new"], str)
-                        or content.find(edit["old"]) < 0
-                        or content.find(edit["old"]) != content.rfind(edit["old"])):
-                    raise FixError("model edit must match exactly one current source fragment")
-                content = content.replace(edit["old"], edit["new"], 1)
-                if len(content.encode()) > 1_000_000:
-                    raise FixError(f"model patch file is too large: {path}")
-        else:
-            content = row["content"]
-        regression = row["regression"]
-        if path in files or not isinstance(content, str) or not isinstance(regression, bool):
-            raise FixError("model patch contains a duplicate or malformed file")
-        if len(content.encode()) > 1_000_000:
-            raise FixError(f"model patch file is too large: {path}")
-        files[path] = content
-        if regression:
-            regressions.add(path)
-    if not regressions or regressions == set(files):
-        raise FixError("patch must contain regression and implementation files")
-    return files, regressions
-
-
-def _model_patch(config: RepoConfig, reviewed_head: str,
-                 findings: list[dict], tree: Path) -> tuple[dict[str, str], set[str]]:
-    from .analyzer import _call_model
-    from .law import SYSTEM_PROMPT_ADDENDUM
-
-    bounded = json.dumps(findings, sort_keys=True)
-    if len(bounded.encode()) > 256_000:
-        raise FixError("findings exceed the bounded model prompt")
-    sources: dict[str, str] = {}
-    source_bytes = 0
-    paths = set()
-    for finding in findings:
-        if not isinstance(finding, dict) or "path" not in finding:
-            raise FixError("every finding must name a source path")
-        paths.add(_safe_path(finding["path"]))
-    # README may contain machine-checked suite counts or execution instructions.
-    readme = tree / "README.md"
-    if readme.is_file() and not readme.is_symlink():
-        paths.add("README.md")
-    # Cycle-6: the model must see exactly the reviewed bytes — uncommitted
-    # edits in a finding file at the reviewed HEAD used to flow into the
-    # prompt while proofs ran against clean clones. Fail closed. Non-repo
-    # trees (fixture dirs, tarball extractions) have no baseline to compare
-    # against and keep the old behavior.
-    try:
-        dirty = _git(["status", "--porcelain", "--", *sorted(paths)], tree)
-    except FixError as exc:
-        if "not a git repository" not in str(exc):
-            raise
-        dirty = ""
-    if dirty.strip():
-        raise FixError("finding sources have uncommitted changes at the reviewed head")
-    for path in sorted(paths):
-        resolved = _checked_tree_path(tree, path)
-        if not resolved.is_file():
-            raise FixError(f"finding source is not a regular file: {path}")
-        try:
-            content = resolved.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise FixError(f"finding source is unreadable text: {path}") from exc
-        source_bytes += len(content.encode())
-        if source_bytes > 512_000:
-            raise FixError("finding sources exceed the bounded model prompt")
-        sources[path] = content
-    prompt = json.dumps({
-        "repo": config.repo,
-        "reviewed_head": reviewed_head,
-        "findings": findings,
-        "sources": sources,
-        "repository_laws": config.review,
-        "instruction": "Use exact old/new replacements for supplied existing files; complete contents for new regression files.",
-        "verification": "Preserve existing tests and their assertions. If adding tests changes machine-checked README counts, update those counts as part of the repair.",
-    }, sort_keys=True)
-    system = (
-        "You are a bounded code repairer. Return JSON only: "
-        '{"files":[{"path":"existing.py","edits":[{"old":"exact unique source fragment",'
-        '"new":"replacement"}],"regression":false},'
-        '{"path":"tests/test_fix.py","content":"complete new test file contents",'
-        '"regression":true}]}. Each row has exactly three keys: path, regression, '
-        'and either edits or content. Never add other keys or combine edits and content. '
-        'Use edits for ALL supplied existing files, including README; use content only '
-        'for new files. The regression value must be a JSON boolean. '
-        'Edits apply sequentially and each old fragment must match exactly once. '
-        'Include multiple files, at least one regression '
-        "test and at least one implementation file. Never return commands, diffs, "
-        "symlinks, binary data, deletions, or paths outside the repository.\n\n"
-        + SYSTEM_PROMPT_ADDENDUM
-    )
-    return _parse_patch(_call_model(config.model, prompt, system=system), sources)
-
-
-def _clone_at(source: Path, destination: Path, sha: str) -> None:
-    _git(["clone", "--no-local", "--no-checkout", "--", str(source.resolve()),
-          str(destination)])
-    _git(["checkout", "--detach", sha], destination)
-    if _git(["rev-parse", "HEAD"], destination) != sha:
-        raise FixError("hardened clone did not resolve the reviewed SHA")
-
-
-def _tree_hash(tree: Path) -> str:
-    return _git(["write-tree"], tree)
-
-
-def _assert_index_matches_worktree(tree: Path, paths: set[str]) -> None:
-    for path in sorted(paths):
-        raw_blob = _git(["hash-object", "--no-filters", "--", path], tree)
-        staged_blob = _git(["rev-parse", ":" + path], tree)
-        if raw_blob != staged_blob:
-            raise FixError("staged source bytes differ from the tested worktree")
-
-
-def _source_hashes(tree: Path, paths: set[str]) -> dict[str, str]:
-    result = {}
-    for path in sorted(paths):
-        resolved = _checked_tree_path(tree, path, require_safe_path=False)
-        if not resolved.is_file():
-            raise FixError("tested source is missing or is a symlink")
-        result[path] = hashlib.sha256(resolved.read_bytes()).hexdigest()
-    return result
-
-
-def _verify_unchanged(command, tree, junit, timeout, verify_suite, paths):
-    before = _source_hashes(tree, paths)
-    try:
-        return verify_suite(command, tree, junit, timeout)
-    finally:
-        if _source_hashes(tree, paths) != before:
-            raise FixError("test execution mutated source or regression files")
-
-
-def _prove_patch(source: Path, reviewed_head: str, files: dict[str, str],
-                 regressions: set[str], test_command: list[str], evidence_dir: Path,
-                 verify_suite: Callable, test_timeout: int = 1800, *,
-                 work_root: Path) -> tuple[Path, set[str], str, set[str]]:
-    # The caller owns this workspace through publication and always removes it.
-    baseline, pin_only, fixed = (work_root / n for n in ("baseline", "pin-only", "fixed"))
-    for tree in (baseline, pin_only, fixed):
-        _clone_at(source, tree, reviewed_head)
-    tracked = _git_paths(["ls-files"], baseline)
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-    baseline_ids, _ = _verify_unchanged(test_command, baseline,
-                                       evidence_dir / "baseline.xml", test_timeout, verify_suite, tracked)
-    for path in regressions:
-        _write_file(pin_only, path, files[path])
-    try:
-        _verify_unchanged(test_command, pin_only, evidence_dir / "regression-red.xml", test_timeout,
-                          verify_suite, tracked | regressions)
-    except Exception as exc:
-        from .exhaustive_core import NonGreen, _junit
-
-        if not isinstance(exc, NonGreen):
-            raise FixError("regression proof unavailable; runner failure is not a red pin") from exc
-        red_path = evidence_dir / "regression-red.xml"
-        red_ids, green, _ = _junit(red_path)
-        root = ET.fromstring(red_path.read_bytes())
-        if green or not root.findall(".//testcase/failure") or root.findall(".//testcase/error") \
-                or root.findall(".//testcase/skipped") or not set(baseline_ids).issubset(red_ids):
-            raise FixError("regression proof needs assertion failures and the complete baseline")
-    else:
-        raise FixError("regression pins did not fail on the original source")
-    for path, content in files.items():
-        _write_file(fixed, path, content)
-    test_ids, junit_hash = _verify_unchanged(test_command, fixed,
-                                           evidence_dir / "fixed-green.xml", test_timeout,
-                                           verify_suite, tracked | set(files))
-    baseline_ids, test_ids = set(baseline_ids), set(test_ids)
-    if not baseline_ids or not baseline_ids.issubset(test_ids):
-        raise FixError("full test baseline was not preserved")
-    return fixed, test_ids, junit_hash, baseline_ids
 
 
 def _primary(config: RepoConfig) -> tuple[str, ForgeBinding]:
@@ -502,29 +252,7 @@ class _Forge:
             return set()
         contexts: object
         if self.github:
-            policy = self.call("GET", f"/repos/{repo}/branches/{quoted}/protection/required_status_checks")
-            if not isinstance(policy, dict) or not isinstance(policy.get("contexts"), list):
-                raise FixError("required status-check policy is unqueryable")
-            if any(not isinstance(c, dict) or c.get("app_id") not in (None, -1)
-                   for c in policy.get("checks", [])):
-                raise FixError("required App-bound checks need independently queryable check-run identity")
-            rules = self.call("GET", f"/repos/{repo}/rules/branches/{quoted}")
-            if not isinstance(rules, list):
-                raise FixError("branch rules are unqueryable")
-            contexts = list(policy["contexts"])
-            for rule in rules:
-                if not isinstance(rule, dict):
-                    raise FixError("branch rule is malformed")
-                if rule.get("type") == "required_workflows":
-                    raise FixError("required workflow policy cannot be established from status contexts")
-                if rule.get("type") == "required_status_checks":
-                    required = (rule.get("parameters") or {}).get("required_status_checks")
-                    if not isinstance(required, list):
-                        raise FixError("required branch rule is malformed")
-                    for check in required:
-                        if not isinstance(check, dict) or check.get("integration_id") is not None:
-                            raise FixError("required integration-bound check identity is unqueryable")
-                        contexts.append(check.get("context"))
+            contexts = self._github_required_contexts(repo, quoted)
         else:
             if type(info.get("enable_status_check")) is not bool:
                 raise FixError("Forgejo status-check policy is unqueryable")
@@ -533,48 +261,61 @@ class _Forge:
             raise FixError("required status contexts are malformed")
         return set(contexts)
 
+    def _github_required_contexts(self, repo: str, quoted: str) -> list[object]:
+        """Classic protection contexts plus every ruleset-required status context."""
+        policy = self.call("GET", f"/repos/{repo}/branches/{quoted}/protection/required_status_checks")
+        if not isinstance(policy, dict) or not isinstance(policy.get("contexts"), list):
+            raise FixError("required status-check policy is unqueryable")
+        if any(not isinstance(c, dict) or c.get("app_id") not in (None, -1)
+               for c in policy.get("checks", [])):
+            raise FixError("required App-bound checks need independently queryable check-run identity")
+        rules = self.call("GET", f"/repos/{repo}/rules/branches/{quoted}")
+        if not isinstance(rules, list):
+            raise FixError("branch rules are unqueryable")
+        contexts = list(policy["contexts"])
+        for rule in rules:
+            contexts.extend(_ruleset_contexts(rule))
+        return contexts
+
     def checks_green(self, repo: str, sha: str, required: set[str] | None = None) -> bool | None:
         required = required or set()
         if self.github:
-            runs = self.pages(f"/repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs")
-            status = self.call("GET", f"/repos/{repo}/commits/{sha}/status?per_page=100")
-            contexts = status.get("statuses") if isinstance(status, dict) else None
-            if not isinstance(contexts, list) or status.get("total_count") != len(contexts):
-                return None
-            if not runs and not contexts:
-                return None
-            if any(r.get("head_sha") != sha or r.get("status") != "completed" for r in runs):
-                return None
-            if contexts and status.get("state") == "pending":
-                return None
-            successful = {row.get("context") for row in contexts if isinstance(row, dict) and row.get("state") == "success"}
-            if required - successful:
-                for run in runs:
-                    if type(run.get("id")) is not int:
-                        return None
-                    jobs = self.pages(f"/repos/{repo}/actions/runs/{run['id']}/jobs", "jobs")
-                    successful.update(job.get("name") for job in jobs
-                                      if job.get("status") == "completed" and job.get("conclusion") == "success")
-            if required - successful:
-                return None
-            return ((not contexts or status.get("state") == "success")
-                    and all(r.get("conclusion") == "success" for r in runs))
-        rows = self.pages(f"/repos/{repo}/commits/{sha}/statuses")
-        if not rows:
+            return self._github_checks_green(repo, sha, required)
+        return _forgejo_checks_green(self.pages(f"/repos/{repo}/commits/{sha}/statuses"), required)
+
+    def _github_checks_green(self, repo: str, sha: str, required: set[str]) -> bool | None:
+        runs = self.pages(f"/repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs")
+        status = self.call("GET", f"/repos/{repo}/commits/{sha}/status?per_page=100")
+        contexts = status.get("statuses") if isinstance(status, dict) else None
+        if not isinstance(contexts, list) or status.get("total_count") != len(contexts):
             return None
-        latest: dict[str, dict] = {}
-        for row in rows:
-            context, identifier = row.get("context"), row.get("id")
-            if not isinstance(context, str) or not context or type(identifier) is not int:
+        if not runs and not contexts:
+            return None
+        if any(r.get("head_sha") != sha or r.get("status") != "completed" for r in runs):
+            return None
+        if contexts and status.get("state") == "pending":
+            return None
+        successful = {row.get("context") for row in contexts if isinstance(row, dict) and row.get("state") == "success"}
+        if required - successful:
+            jobs = self._successful_job_names(repo, runs)
+            if jobs is None:
                 return None
-            if context not in latest or identifier > latest[context]["id"]:
-                latest[context] = row
-        states = [row.get("status") for row in latest.values()]
-        if required - latest.keys():
+            successful.update(jobs)
+        if required - successful:
             return None
-        if any(s in ("pending", None) for s in states):
-            return None
-        return all(s == "success" for s in states)
+        return ((not contexts or status.get("state") == "success")
+                and all(r.get("conclusion") == "success" for r in runs))
+
+    def _successful_job_names(self, repo: str, runs: list[dict]) -> set[object] | None:
+        """Names of completed-successful jobs across `runs`; None if a run id is unusable."""
+        names: set[object] = set()
+        for run in runs:
+            if type(run.get("id")) is not int:
+                return None
+            jobs = self.pages(f"/repos/{repo}/actions/runs/{run['id']}/jobs", "jobs")
+            names.update(job.get("name") for job in jobs
+                         if job.get("status") == "completed" and job.get("conclusion") == "success")
+        return names
 
     def merge(self, repo: str, number: int, sha: str) -> dict:
         if self.github:
@@ -606,6 +347,44 @@ class _Forge:
             if not value or len(value) < short_page:
                 return rows
         return None
+
+
+def _ruleset_contexts(rule: object) -> list[object]:
+    """Status contexts one GitHub branch rule requires; refuse unprovable rule kinds."""
+    if not isinstance(rule, dict):
+        raise FixError("branch rule is malformed")
+    if rule.get("type") == "required_workflows":
+        raise FixError("required workflow policy cannot be established from status contexts")
+    if rule.get("type") != "required_status_checks":
+        return []
+    required = (rule.get("parameters") or {}).get("required_status_checks")
+    if not isinstance(required, list):
+        raise FixError("required branch rule is malformed")
+    contexts: list[object] = []
+    for check in required:
+        if not isinstance(check, dict) or check.get("integration_id") is not None:
+            raise FixError("required integration-bound check identity is unqueryable")
+        contexts.append(check.get("context"))
+    return contexts
+
+
+def _forgejo_checks_green(rows: list[dict], required: set[str]) -> bool | None:
+    """Judge the latest status per context; None while pending or incomplete."""
+    if not rows:
+        return None
+    latest: dict[str, dict] = {}
+    for row in rows:
+        context, identifier = row.get("context"), row.get("id")
+        if not isinstance(context, str) or not context or type(identifier) is not int:
+            return None
+        if context not in latest or identifier > latest[context]["id"]:
+            latest[context] = row
+    states = [row.get("status") for row in latest.values()]
+    if required - latest.keys():
+        return None
+    if any(s in ("pending", None) for s in states):
+        return None
+    return all(s == "success" for s in states)
 
 
 def _remote_url(binding: ForgeBinding, repo: str) -> str:
@@ -660,32 +439,6 @@ def _receipt(path: Path, result: dict) -> None:
         raise
 
 
-def _prepared_patch(config, reviewed_head, findings, repo, evidence_dir, test_command=None):
-    """Reuse the exact model patch on pending-PR retries."""
-    path = evidence_dir / "prepared-patch.json"
-    request = {"head": reviewed_head, "findings": findings,
-               "config": config.model_dump(mode="json"), "test_command": test_command or []}
-    request_sha = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
-    if path.exists():
-        saved = json.loads(path.read_bytes())
-        if saved.get("reviewed_head") != reviewed_head or saved.get("request_sha256") != request_sha:
-            raise FixError("prepared patch belongs to another repair request")
-        return _validate_patch(saved["patch"])
-    files, regressions = _model_patch(config, reviewed_head, findings, repo)
-    patch = {"files": [{"path": p, "content": text, "regression": p in regressions}
-                        for p, text in sorted(files.items())]}
-    _validate_patch(patch)
-    temporary = evidence_dir / ".prepared-patch.tmp"
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump({"reviewed_head": reviewed_head, "request_sha256": request_sha,
-                   "patch": patch}, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.chmod(0o400)
-    temporary.replace(path)
-    return files, regressions
-
-
 def _protected_decision(forge, config: RepoConfig, number: int, head: str):
     """Classify one PR the exhaustive lane is about to merge (SEC-E2-1).
 
@@ -705,6 +458,49 @@ def _protected_decision(forge, config: RepoConfig, number: int, head: str):
                               changed_files=files, gate_policy=config.gate)
 
 
+def _pr_rails_hold(pr: dict, *, author: str, commit_sha: str, default: str, repo: str,
+                   base_sha: str | None = None) -> bool:
+    """A bot-owned, same-repository PR from `commit_sha` onto `default` (and `base_sha`)."""
+    head, base = pr.get("head") or {}, pr.get("base") or {}
+    return (_same_name((pr.get("user") or {}).get("login"), author)
+            and head.get("sha") == commit_sha
+            and (base_sha is None or base.get("sha") == base_sha)
+            and base.get("ref") == default
+            and _same_name((base.get("repo") or {}).get("full_name"), repo)
+            and _same_name((head.get("repo") or {}).get("full_name"), repo))
+
+
+def _merge_phase_receipt(evidence_dir: Path) -> dict | None:
+    """The saved receipt when a previous attempt reached the merge request."""
+    receipt = evidence_dir / _RECEIPT
+    if not receipt.exists():
+        return None
+    saved = json.loads(receipt.read_bytes())
+    if saved.get("phase") not in {"merging", "merged"}:
+        return None
+    return saved
+
+
+def _receipt_matches(saved: dict, reviewed_head: str, commit_sha: str, author: str, default: str) -> bool:
+    return (saved.get("reviewed_head") == reviewed_head and saved.get("commit_sha") == commit_sha
+            and _same_name(saved.get("author"), author)
+            and saved.get("base_branch", saved.get("default_branch")) == default
+            and type(saved.get("pr_number")) is int and saved["pr_number"] > 0)
+
+
+def _default_contains(forge, repo: str, default: str, merged: str) -> str:
+    """The default branch head, proved to contain `merged` and stable across the check."""
+    current = forge.head(repo, default)
+    if current != merged:
+        comparison = forge.call("GET", f"/repos/{repo}/compare/{merged}...{current}")
+        if (not isinstance(comparison, dict) or comparison.get("status") != "ahead"
+                or ((comparison.get("merge_base_commit") or {}).get("sha") != merged)):
+            raise FixError("default branch no longer contains the proved merge")
+    if forge.head(repo, default) != current:
+        raise FixError("default branch changed during merge recovery")
+    return current
+
+
 def _recover_merge(forge, config, reviewed_head, commit_sha, author, default, evidence_dir):
     """Verify a merge a PREVIOUS attempt already requested — never initiate one.
 
@@ -713,23 +509,14 @@ def _recover_merge(forge, config, reviewed_head, commit_sha, author, default, ev
     branch; a receipt in the MERGING phase whose PR is still open returns None
     and the caller continues to the ordinary, classified merge path.
     """
-    receipt = evidence_dir / _RECEIPT
-    if not receipt.exists():
+    saved = _merge_phase_receipt(evidence_dir)
+    if saved is None:
         return None
-    saved = json.loads(receipt.read_bytes())
-    if saved.get("phase") not in {"merging", "merged"}:
-        return None
-    if (saved.get("reviewed_head") != reviewed_head or saved.get("commit_sha") != commit_sha
-            or not _same_name(saved.get("author"), author)
-            or saved.get("base_branch", saved.get("default_branch")) != default
-            or type(saved.get("pr_number")) is not int or saved["pr_number"] <= 0):
+    if not _receipt_matches(saved, reviewed_head, commit_sha, author, default):
         raise FixError("merge recovery receipt does not match the proved transaction")
     pr = forge.call("GET", f"/repos/{config.repo}/pulls/{saved['pr_number']}")
-    if (not isinstance(pr, dict) or not _same_name((pr.get("user") or {}).get("login"), author)
-            or ((pr.get("head") or {}).get("sha") != commit_sha)
-            or ((pr.get("base") or {}).get("ref") != default)
-            or not _same_name(((pr.get("base") or {}).get("repo") or {}).get("full_name"), config.repo)
-            or not _same_name(((pr.get("head") or {}).get("repo") or {}).get("full_name"), config.repo)):
+    if not isinstance(pr, dict) or not _pr_rails_hold(pr, author=author, commit_sha=commit_sha,
+                                                      default=default, repo=config.repo):
         raise FixError("merge recovery PR identity changed")
     if pr.get("merged") is not True:
         if pr.get("state") == "open":
@@ -738,14 +525,7 @@ def _recover_merge(forge, config, reviewed_head, commit_sha, author, default, ev
     merged = pr.get("merge_commit_sha")
     if not isinstance(merged, str) or not _SHA.fullmatch(merged):
         raise FixError("merge recovery has no verified merge commit")
-    current = forge.head(config.repo, default)
-    if current != merged:
-        comparison = forge.call("GET", f"/repos/{config.repo}/compare/{merged}...{current}")
-        if (not isinstance(comparison, dict) or comparison.get("status") != "ahead"
-                or ((comparison.get("merge_base_commit") or {}).get("sha") != merged)):
-            raise FixError("default branch no longer contains the proved merge")
-    if forge.head(config.repo, default) != current:
-        raise FixError("default branch changed during merge recovery")
+    current = _default_contains(forge, config.repo, default, merged)
     result = {**saved, "status": "merged", "phase": "merged",
               "reason": "recovered verified bot-owned merge", "merge_commit_sha": merged,
               "merged_head": current}
@@ -795,6 +575,233 @@ def _recover_prior_merge(config, binding, reviewed_head, evidence_dir, base_bran
                               author, base_branch or default, evidence_dir)
 
 
+class _Outcome:
+    """What the containment handler reports if a later step raises.
+
+    Every recorded receipt updates it first, so an exception after the
+    merging-phase receipt (e.g. from ``forge.merge``) still reports that phase.
+    """
+
+    def __init__(self, result: dict, evidence_dir: Path):
+        self.result, self.evidence_dir = result, evidence_dir
+
+    def record(self, result: dict) -> dict:
+        self.result = result
+        _receipt(self.evidence_dir, result)
+        return result
+
+
+@dataclasses.dataclass(frozen=True)
+class _Proved:
+    """A locally proved, committed repair ready for publication."""
+    config: RepoConfig
+    reviewed_head: str
+    fixed: Path
+    commit_sha: str
+    branch: str
+    evidence: dict[str, Any]  # changed/regression paths, test ids, junit hash
+
+
+@dataclasses.dataclass(frozen=True)
+class _Rails:
+    """The identity the merge must still match: who, onto which branch, from which base."""
+    author: str
+    default: str
+    base_sha: str
+
+
+def _prior_merge_receipt(evidence_dir: Path, reviewed_head: str) -> dict | None:
+    prior_path = evidence_dir / _RECEIPT
+    if not prior_path.exists():
+        return None
+    prior = json.loads(prior_path.read_bytes())
+    if (isinstance(prior, dict) and prior.get("reviewed_head") == reviewed_head
+            and prior.get("phase") in {"merging", "merged"}):
+        return prior
+    return None
+
+
+def _check_arguments(repo: Path, reviewed_head: str, max_model_calls: int, test_timeout: int,
+                     base_branch: str | None) -> None:
+    if not repo.is_dir() or not _SHA.fullmatch(reviewed_head):
+        raise FixError("repo or reviewed_head is invalid")
+    if max_model_calls != 1:
+        raise FixError("exactly one bounded model call is supported")
+    if type(test_timeout) is not int or test_timeout <= 0:
+        raise FixError("test timeout must be a positive integer")
+    if base_branch is not None:
+        if (not isinstance(base_branch, str) or not base_branch or base_branch.startswith("-")
+                or _git(["check-ref-format", "--branch", base_branch], repo) != base_branch):
+            raise FixError("selected base branch is invalid")
+
+
+def _preflight_refusal(repo: Path, config: RepoConfig, reviewed_head: str, findings: list[dict],
+                       test_command: list[str]) -> dict | None:
+    if config.shadow or not config.fix.enabled or not config.fix.merge_own_prs:
+        return _result("blocked", "fix and own-PR merge capabilities must be enabled", reviewed_head)
+    if not findings or not isinstance(test_command, list) or not test_command \
+            or any(not isinstance(x, str) or not x or "\x00" in x for x in test_command):
+        raise FixError("findings and fixed-argv test command are required")
+    if _git(["rev-parse", "HEAD"], repo) != reviewed_head:
+        return _result("pending", "local reviewed HEAD drifted", reviewed_head)
+    return None
+
+
+def _fix_branch(reviewed_head: str, base_branch: str | None) -> str:
+    branch = _BRANCH + reviewed_head[:12]
+    if base_branch is not None:
+        branch += "-" + hashlib.sha256(base_branch.encode()).hexdigest()[:8]
+    return branch
+
+
+def _push_branch(proved: _Proved, binding: ForgeBinding, token: str) -> None:
+    _git(["remote", "set-url", "origin", _remote_url(binding, proved.config.repo)], proved.fixed)
+    with _askpass(token) as push_env:
+        try:
+            _git(["push", "origin", f"{proved.commit_sha}:refs/heads/{proved.branch}"], proved.fixed,
+                 env=push_env)
+        finally:
+            push_env.clear()
+
+
+def _dict_field(row: object, key: str) -> dict | None:
+    value = row.get(key) if isinstance(row, dict) else None
+    return value if isinstance(value, dict) else None
+
+
+def _published_pr_refusal(pr: Any, proved: _Proved, rails: _Rails) -> dict | None:
+    """Block unless the PR found/created for the push is ours, at our head and base."""
+    repo = proved.config.repo
+    number = pr.get("number") if isinstance(pr, dict) else None
+    user, head, base = _dict_field(pr, "user"), _dict_field(pr, "head"), _dict_field(pr, "base")
+    pr_author = user.get("login") if user is not None else None
+    pr_head = head.get("sha") if head is not None else None
+    pr_base = base.get("sha") if base is not None else None
+    pr_url = pr.get("html_url") if isinstance(pr, dict) else None
+    head_repo_row = _dict_field(head, "repo")
+    head_repo = head_repo_row.get("full_name") if head_repo_row is not None else None
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0 \
+            or not _same_name(pr_author, rails.author) or pr_head != proved.commit_sha \
+            or pr_base != rails.base_sha or not _same_name(head_repo, repo) \
+            or ((pr.get("base") or {}).get("ref") != rails.default) \
+            or not _same_name(((pr.get("base") or {}).get("repo") or {}).get("full_name"), repo):
+        return _result("blocked", "PR ownership, head, or base rail failed", proved.reviewed_head,
+                       pr_number=number, pr_url=pr_url, author=pr_author, fork=False,
+                       base_sha=rails.base_sha, **proved.evidence)
+    return None
+
+
+def _check_evidence_refusal(forge: _Forge, proved: _Proved, rails: _Rails, required: set[str],
+                            proof: dict, outcome: _Outcome) -> dict | None:
+    """Required checks green, base unmoved and check evidence unchanged right before merge."""
+    repo, reviewed_head = proved.config.repo, proved.reviewed_head
+    ci = forge.checks_green(repo, proved.commit_sha, required)
+    if ci is None:
+        return outcome.record(_result("pending", "required checks are pending or unqueryable",
+                                      reviewed_head, **proof))
+    if ci is False:
+        return outcome.record(_result("blocked", "required checks failed", reviewed_head, **proof))
+    # Re-read every mutable authority field immediately before merge.
+    if forge.head(repo, rails.default) != rails.base_sha:
+        return outcome.record(_result("pending", "selected base branch drifted before merge",
+                                      reviewed_head, **proof))
+    if (forge.required_contexts(repo, rails.default) != required
+            or forge.checks_green(repo, proved.commit_sha, required) is not True):
+        return outcome.record(_result("pending", "required-check evidence changed before merge",
+                                      reviewed_head, **proof))
+    return None
+
+
+def _request_merge(forge: _Forge, proved: _Proved, rails: _Rails, number: int, proof: dict,
+                   outcome: _Outcome) -> dict:
+    """Record the merging phase, request the merge, then prove it on the default branch."""
+    repo, reviewed_head = proved.config.repo, proved.reviewed_head
+    proof["phase"] = "merging"
+    outcome.record(_result("pending", "merge requested; outcome requires verification", reviewed_head, **proof))
+    merged = forge.merge(repo, number, proved.commit_sha)
+    merge_sha = merged.get("sha") if isinstance(merged, dict) else None
+    if not isinstance(merged, dict) or merged.get("merged") is not True \
+            or not isinstance(merge_sha, str) or not _SHA.fullmatch(merge_sha):
+        return outcome.record(_result("pending", "merge outcome was not proven", reviewed_head, **proof))
+    merged_head = forge.head(repo, rails.default)
+    if merged_head != merge_sha or merged_head == rails.base_sha:
+        return outcome.record(_result("pending", "remote default did not prove the merge SHA",
+                                      reviewed_head, **proof))
+    result = _result("merged", "verified bot-owned PR merge", reviewed_head,
+                     merged_head=merged_head, **proof)
+    result["phase"] = "merged"
+    return outcome.record(result)
+
+
+def _gate_and_merge(forge: _Forge, proved: _Proved, rails: _Rails, number: int, proof: dict,
+                    outcome: _Outcome) -> dict:
+    config, reviewed_head = proved.config, proved.reviewed_head
+    required = forge.required_contexts(config.repo, rails.default)
+    proof["required_contexts"] = sorted(required)
+    refusal = _check_evidence_refusal(forge, proved, rails, required, proof, outcome)
+    if refusal is not None:
+        return refusal
+    current = forge.find_pr(config.repo, proved.branch)
+    if not current or not _pr_rails_hold(current, author=rails.author, commit_sha=proved.commit_sha,
+                                         default=rails.default, repo=config.repo, base_sha=rails.base_sha):
+        return _result("blocked", "PR changed before merge", reviewed_head, **proof)
+    # SEC-E2-1 (E2): the exhaustive lane is a live merge client too.
+    # Classify the PR's changed-file list with the SAME classifier the
+    # own-PR scan uses, then pass the decision through the SAME gate
+    # (fixlane.merge_own_pr), which emits the single merge_blocked
+    # event and refuses a protected / unevidenced decision. The refusal
+    # happens BEFORE the merge-request receipt, so no forge write
+    # follows it and a retry re-classifies from scratch.
+    merge_decision = _protected_decision(forge, config, number, proved.commit_sha)
+    try:
+        merge_own_pr(author=rails.author, bot_identity=config.bot_login,
+                     ci_green=True, config=config,
+                     merge_decision=merge_decision)
+    except FixLaneBlocked as exc:
+        return outcome.record(_result("blocked", f"protected-merge policy: {exc}", reviewed_head, **proof))
+    return _request_merge(forge, proved, rails, number, proof, outcome)
+
+
+def _publish_and_merge(forge: _Forge, token: str, binding: ForgeBinding, proved: _Proved,
+                       base_branch: str | None, outcome: _Outcome) -> dict:
+    """Identity rails, merge recovery, push and PR rails, then the gated merge."""
+    config, reviewed_head = proved.config, proved.reviewed_head
+    info = forge.repo(config.repo)
+    full_name = info.get("full_name")
+    default = info.get("default_branch")
+    fork = info.get("fork")
+    if not _same_name(full_name, config.repo) or fork is not False or not isinstance(default, str) or not default:
+        return _result("blocked", "canonical repository identity or non-fork rail failed", reviewed_head,
+                       fork=fork)
+    default = base_branch or default
+    author = forge.user()
+    if not _same_name(author, config.bot_login):
+        return _result("blocked", "authenticated identity is not the configured bot", reviewed_head,
+                       author=author, fork=False)
+    recovered = _recover_merge(forge, config, reviewed_head, proved.commit_sha, author, default,
+                               outcome.evidence_dir)
+    if recovered is not None:
+        return recovered
+    base_sha = forge.head(config.repo, default)
+    if base_sha != reviewed_head:
+        return _result("pending", "remote selected base HEAD drifted", reviewed_head,
+                       author=author, fork=False, base_sha=base_sha, **proved.evidence)
+    rails = _Rails(author=author, default=default, base_sha=base_sha)
+    _push_branch(proved, binding, token)
+    pr = forge.find_pr(config.repo, proved.branch)
+    if pr is None:
+        pr = forge.create_pr(config.repo, proved.branch, default,
+            f"fix: exhaustive findings at {reviewed_head[:12]}",
+            "Atomic fix with regression pins. Evidence is retained by the runner.")
+    refusal = _published_pr_refusal(pr, proved, rails)
+    if refusal is not None:
+        return refusal
+    proof = dict(pr_number=pr["number"], pr_url=pr.get("html_url"), author=author, fork=False,
+                 commit_sha=proved.commit_sha, default_branch=info["default_branch"], base_branch=default,
+                 base_sha=base_sha, **proved.evidence)
+    return _gate_and_merge(forge, proved, rails, pr["number"], proof, outcome)
+
+
 def attempt_fix_with_regression_pin(
     repo: Path,
     config: RepoConfig,
@@ -813,32 +820,16 @@ def attempt_fix_with_regression_pin(
     ``verify_suite(command, tree, junit_path, timeout)`` must return
     ``(set(test_ids), junit_sha256)`` for green or raise for red/unavailable.
     """
-    result = _result("error", "uninitialized", reviewed_head)
+    outcome = _Outcome(_result("error", "uninitialized", reviewed_head), evidence_dir)
     workspace = None
     try:
-        prior_path = evidence_dir / _RECEIPT
-        if prior_path.exists():
-            prior = json.loads(prior_path.read_bytes())
-            if (isinstance(prior, dict) and prior.get("reviewed_head") == reviewed_head
-                    and prior.get("phase") in {"merging", "merged"}):
-                result = prior
-        if not repo.is_dir() or not _SHA.fullmatch(reviewed_head):
-            raise FixError("repo or reviewed_head is invalid")
-        if max_model_calls != 1:
-            raise FixError("exactly one bounded model call is supported")
-        if type(test_timeout) is not int or test_timeout <= 0:
-            raise FixError("test timeout must be a positive integer")
-        if base_branch is not None:
-            if (not isinstance(base_branch, str) or not base_branch or base_branch.startswith("-")
-                    or _git(["check-ref-format", "--branch", base_branch], repo) != base_branch):
-                raise FixError("selected base branch is invalid")
-        if config.shadow or not config.fix.enabled or not config.fix.merge_own_prs:
-            return _result("blocked", "fix and own-PR merge capabilities must be enabled", reviewed_head)
-        if not findings or not isinstance(test_command, list) or not test_command \
-                or any(not isinstance(x, str) or not x or "\x00" in x for x in test_command):
-            raise FixError("findings and fixed-argv test command are required")
-        if _git(["rev-parse", "HEAD"], repo) != reviewed_head:
-            return _result("pending", "local reviewed HEAD drifted", reviewed_head)
+        prior = _prior_merge_receipt(evidence_dir, reviewed_head)
+        if prior is not None:
+            outcome.result = prior
+        _check_arguments(repo, reviewed_head, max_model_calls, test_timeout, base_branch)
+        refusal = _preflight_refusal(repo, config, reviewed_head, findings, test_command)
+        if refusal is not None:
+            return refusal
         _, binding = _primary(config)
         evidence_dir.mkdir(parents=True, exist_ok=True)
         # P2a: a retry for this head consults the recorded merge before
@@ -851,157 +842,16 @@ def attempt_fix_with_regression_pin(
         fixed, test_ids, junit_hash, _ = _prove_patch(
             repo, reviewed_head, files, regressions, test_command,
             evidence_dir, verify_suite, test_timeout, work_root=Path(workspace.name))
-        changed = _changed_paths(fixed)
-        if changed != set(files):
-            raise FixError(
-                "tested patch paths differ from the structured model patch: "
-                f"changed={sorted(changed)!r} expected={sorted(files)!r}")
-        _git(["add", "--", *sorted(files)], fixed)
-        _assert_index_matches_worktree(fixed, set(files))
-        tested_tree = _tree_hash(fixed)
-        commit_time = _git(["show", "-s", "--format=%ct", reviewed_head], fixed) + " +0000"
-        _git(["-c", "user.name=fl4write bot", "-c", "user.email=fl4write@invalid",
-              "commit", "-m", f"fix: exhaustive findings at {reviewed_head[:12]}"], fixed,
-             env={"GIT_AUTHOR_DATE": commit_time, "GIT_COMMITTER_DATE": commit_time})
-        commit_sha = _git(["rev-parse", "HEAD"], fixed)
-        if _git(["rev-parse", "HEAD^{tree}"], fixed) != tested_tree:
-            raise FixError("committed tree differs from the tested patch")
-        branch = _BRANCH + reviewed_head[:12]
-        if base_branch is not None:
-            branch += "-" + hashlib.sha256(base_branch.encode()).hexdigest()[:8]
+        changed, commit_sha = _commit_tested_patch(fixed, files, reviewed_head)
+        proved = _Proved(config, reviewed_head, fixed, commit_sha, _fix_branch(reviewed_head, base_branch),
+                         dict(changed_paths=sorted(changed), regression_paths=sorted(regressions),
+                              test_ids=sorted(test_ids), junit_sha256=junit_hash))
         with _credential(config, binding) as token:
-            forge = _Forge(binding, token)
-            info = forge.repo(config.repo)
-            full_name = info.get("full_name")
-            default = info.get("default_branch")
-            fork = info.get("fork")
-            if not _same_name(full_name, config.repo) or fork is not False or not isinstance(default, str) or not default:
-                return _result("blocked", "canonical repository identity or non-fork rail failed", reviewed_head,
-                               fork=fork)
-            default = base_branch or default
-            author = forge.user()
-            if not _same_name(author, config.bot_login):
-                return _result("blocked", "authenticated identity is not the configured bot", reviewed_head,
-                               author=author, fork=False)
-            recovered = _recover_merge(forge, config, reviewed_head, commit_sha, author, default, evidence_dir)
-            if recovered is not None:
-                return recovered
-            base_sha = forge.head(config.repo, default)
-            if base_sha != reviewed_head:
-                return _result("pending", "remote selected base HEAD drifted", reviewed_head,
-                               author=author, fork=False, base_sha=base_sha,
-                               changed_paths=sorted(changed), regression_paths=sorted(regressions),
-                               test_ids=sorted(test_ids), junit_sha256=junit_hash)
-            _git(["remote", "set-url", "origin", _remote_url(binding, config.repo)], fixed)
-            with _askpass(token) as push_env:
-                try:
-                    _git(["push", "origin", f"{commit_sha}:refs/heads/{branch}"], fixed,
-                         env=push_env)
-                finally:
-                    push_env.clear()
-            pr = forge.find_pr(config.repo, branch)
-            if pr is None:
-                pr = forge.create_pr(config.repo, branch, default,
-                    f"fix: exhaustive findings at {reviewed_head[:12]}",
-                    "Atomic fix with regression pins. Evidence is retained by the runner.")
-            number = pr.get("number") if isinstance(pr, dict) else None
-            pr_author = ((pr.get("user") or {}).get("login")
-                         if isinstance(pr, dict) and isinstance(pr.get("user"), dict) else None)
-            pr_head = ((pr.get("head") or {}).get("sha")
-                       if isinstance(pr, dict) and isinstance(pr.get("head"), dict) else None)
-            pr_base = ((pr.get("base") or {}).get("sha")
-                       if isinstance(pr, dict) and isinstance(pr.get("base"), dict) else None)
-            pr_url = pr.get("html_url") if isinstance(pr, dict) else None
-            head_repo = (((pr.get("head") or {}).get("repo") or {}).get("full_name")
-                         if isinstance(pr, dict) and isinstance(pr.get("head"), dict)
-                         and isinstance((pr.get("head") or {}).get("repo"), dict) else None)
-            if isinstance(number, bool) or not isinstance(number, int) or number <= 0 \
-                    or not _same_name(pr_author, author) or pr_head != commit_sha or pr_base != base_sha \
-                    or not _same_name(head_repo, config.repo) \
-                    or ((pr.get("base") or {}).get("ref") != default) \
-                    or not _same_name(((pr.get("base") or {}).get("repo") or {}).get("full_name"), config.repo):
-                return _result("blocked", "PR ownership, head, or base rail failed", reviewed_head,
-                               pr_number=number, pr_url=pr_url, author=pr_author, fork=False,
-                               base_sha=base_sha, changed_paths=sorted(changed),
-                               regression_paths=sorted(regressions), test_ids=sorted(test_ids),
-                               junit_sha256=junit_hash)
-            proof = dict(pr_number=number, pr_url=pr_url, author=author, fork=False,
-                         commit_sha=commit_sha, default_branch=info["default_branch"], base_branch=default,
-                         base_sha=base_sha, changed_paths=sorted(changed),
-                         regression_paths=sorted(regressions), test_ids=sorted(test_ids),
-                         junit_sha256=junit_hash)
-            required = forge.required_contexts(config.repo, default)
-            proof["required_contexts"] = sorted(required)
-            ci = forge.checks_green(config.repo, commit_sha, required)
-            if ci is None:
-                result = _result("pending", "required checks are pending or unqueryable",
-                                 reviewed_head, **proof)
-                _receipt(evidence_dir, result)
-                return result
-            if ci is False:
-                result = _result("blocked", "required checks failed", reviewed_head, **proof)
-                _receipt(evidence_dir, result)
-                return result
-            # Re-read every mutable authority field immediately before merge.
-            if forge.head(config.repo, default) != base_sha:
-                result = _result("pending", "selected base branch drifted before merge",
-                                 reviewed_head, **proof)
-                _receipt(evidence_dir, result)
-                return result
-            if (forge.required_contexts(config.repo, default) != required
-                    or forge.checks_green(config.repo, commit_sha, required) is not True):
-                result = _result("pending", "required-check evidence changed before merge", reviewed_head, **proof)
-                _receipt(evidence_dir, result)
-                return result
-            current = forge.find_pr(config.repo, branch)
-            if not current or not _same_name((current.get("user") or {}).get("login"), author) \
-                    or ((current.get("head") or {}).get("sha") != commit_sha) \
-                    or ((current.get("base") or {}).get("sha") != base_sha) \
-                    or ((current.get("base") or {}).get("ref") != default) \
-                    or not _same_name(((current.get("base") or {}).get("repo") or {}).get("full_name"), config.repo) \
-                    or not _same_name(((current.get("head") or {}).get("repo") or {}).get("full_name"), config.repo):
-                return _result("blocked", "PR changed before merge", reviewed_head, **proof)
-            # SEC-E2-1 (E2): the exhaustive lane is a live merge client too.
-            # Classify the PR's changed-file list with the SAME classifier the
-            # own-PR scan uses, then pass the decision through the SAME gate
-            # (fixlane.merge_own_pr), which emits the single merge_blocked
-            # event and refuses a protected / unevidenced decision. The refusal
-            # happens BEFORE the merge-request receipt, so no forge write
-            # follows it and a retry re-classifies from scratch.
-            merge_decision = _protected_decision(forge, config, number, commit_sha)
-            try:
-                merge_own_pr(author=author, bot_identity=config.bot_login,
-                             ci_green=True, config=config,
-                             merge_decision=merge_decision)
-            except FixLaneBlocked as exc:
-                result = _result("blocked",
-                                 f"protected-merge policy: {exc}", reviewed_head, **proof)
-                _receipt(evidence_dir, result)
-                return result
-            proof["phase"] = "merging"
-            result = _result("pending", "merge requested; outcome requires verification", reviewed_head, **proof)
-            _receipt(evidence_dir, result)
-            merged = forge.merge(config.repo, number, commit_sha)
-            merge_sha = merged.get("sha") if isinstance(merged, dict) else None
-            if not isinstance(merged, dict) or merged.get("merged") is not True \
-                    or not isinstance(merge_sha, str) or not _SHA.fullmatch(merge_sha):
-                result = _result("pending", "merge outcome was not proven", reviewed_head, **proof)
-                _receipt(evidence_dir, result)
-                return result
-            merged_head = forge.head(config.repo, default)
-            if merged_head != merge_sha or merged_head == base_sha:
-                result = _result("pending", "remote default did not prove the merge SHA",
-                                 reviewed_head, **proof)
-                _receipt(evidence_dir, result)
-                return result
-            result = _result("merged", "verified bot-owned PR merge", reviewed_head,
-                             merged_head=merged_head, **proof)
-            result["phase"] = "merged"
-            _receipt(evidence_dir, result)
-            return result
+            return _publish_and_merge(_Forge(binding, token), token, binding, proved, base_branch, outcome)
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
     except Exception as exc:  # containment: credentials are already unwound
+        result = outcome.result
         result = {**result, "status": "pending" if result.get("phase") == "merging" else "error",
                   "reason": str(exc)[:300]}
         try:
