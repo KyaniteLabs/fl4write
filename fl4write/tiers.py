@@ -240,6 +240,7 @@ def classify(repo: str, forge_github: bool, pushed_epoch: float | None,
         import calendar
         from datetime import datetime as _dt
 
+        wm_epoch: float | None
         try:
             wm_epoch = calendar.timegm(time.strptime(wm, "%Y-%m-%dT%H:%M:%SZ"))
         except ValueError:

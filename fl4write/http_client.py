@@ -50,9 +50,18 @@ def urlopen(req: urllib.request.Request, timeout: float = 30,
     the transport collector) replaced it and the replacement is called as-is.
     """
     original = module_urlopen if module_urlopen is not None else STDLIB_URLOPEN
-    if urllib.request.urlopen is original:
-        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
+    try:
+        if urllib.request.urlopen is original:
+            return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        # An HTTPError wraps the failed (or refused-redirect) response. No
+        # caller reads error bodies — they use .code/.headers, which survive
+        # close() — and many catch it as a plain URLError and chain it with
+        # `raise ... from exc`, which kept the socket open for the life of
+        # the chained error. Release it here, once, for every lane.
+        exc.close()
+        raise
 
 
 def bounded_read(resp: Any, limit: int = DEFAULT_MAX_BODY) -> bytes:

@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from typing import Any
+from typing import Any, TypeGuard
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -115,7 +115,7 @@ def _make_jwt() -> str:
     return token
 
 
-def _valid_token(token: object) -> bool:
+def _valid_token(token: object) -> TypeGuard[str]:
     return (isinstance(token, str) and bool(token)
             and all(0x20 < ord(c) < 0x7F for c in token))
 
@@ -146,6 +146,7 @@ def resolve_installation_id(repo: str) -> int:
     try:
         data = _api(f"https://api.github.com/repos/{repo}/installation")
     except urllib.error.HTTPError as exc:
+        exc.close()  # release the failed response's connection (chained cause keeps exc alive)
         if exc.code == 404:
             raise RuntimeError(
                 f"GitHub App is not installed on any account covering {repo} "

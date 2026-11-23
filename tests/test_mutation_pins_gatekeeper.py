@@ -216,3 +216,37 @@ def test_telemetry_records_kept_dropped_and_demotions(monkeypatch):
     _run([_f(), _f(path="b.py")])
     assert events == [("gatekeeper", {"repo": "KyaniteLabs/kinocut", "kept": 1, "dropped": 1,
                                       "demoted": ["a.py:1 (r1) Major->Minor"]})]
+
+
+# --- 2026-11-23: survivors found when restoring the 96.9% mutation baseline ---
+
+class _BadStr:
+    def __str__(self):
+        raise TypeError("unprintable path")
+
+
+def test_non_positive_line_rows_never_keep_or_demote():
+    from fl4write.gatekeeper import _demotions, _keep_sets
+
+    for ln in (0, -1):
+        assert _keep_sets({"keep": [{"path": "a.py", "line": ln}]}) == (set(), {})
+        assert _demotions({"demote": [{"path": "a.py", "line": ln, "rule_id": "r",
+                                       "severity": "Minor"}]}, ["Major", "Minor"]) == {}
+
+
+@pytest.mark.parametrize("bad", ["not-a-row", {"path": "a.py", "line": True},
+                                 {"path": _BadStr(), "line": 3}])
+def test_a_malformed_row_never_stops_later_rows(bad):
+    from fl4write.gatekeeper import _demotions, _keep_sets
+
+    line_only, by_rule = _keep_sets({"keep": [bad, {"path": "b.py", "line": 7}]})
+    assert line_only == {("b.py", 7)} and by_rule == {}
+    good = {"path": "b.py", "line": 7, "rule_id": "r", "severity": "Minor"}
+    assert _demotions({"demote": [bad, good]}, ["Major", "Minor"]) == {("b.py", 7, "r"): "Minor"}
+
+
+def test_missing_severity_never_demotes_even_to_odd_vocab_words():
+    from fl4write.gatekeeper import _demotions
+
+    row = {"path": "a.py", "line": 1, "rule_id": "r"}
+    assert _demotions({"demote": [row]}, ["None", "XXXX", "Minor"]) == {}

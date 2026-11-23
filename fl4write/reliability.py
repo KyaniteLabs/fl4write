@@ -49,10 +49,7 @@ import math
 import os
 import sys
 import tempfile
-import threading
 import time
-import urllib.error
-import urllib.request
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
@@ -62,6 +59,25 @@ from .analyzer import ModelUnavailable, _failure_claimed, _system_prompt, analyz
 from .analyzer import verdict_signature  # canonical home: analyzer (re-export)
 from .config import ModelRoute, RepoConfig, load_config
 from .models import PullRequest
+
+# Transport evidence, serving identity and receipt building live in sibling
+# modules; re-exported here so `from fl4write.reliability import ...` (tests,
+# tools/reliability-cadence.sh) keeps working.
+from .reliability_receipt import (  # noqa: F401  (re-export)
+    _save_artifact,
+    build_receipt_row,
+    check_identity_binding,
+)
+from .reliability_serving import (  # noqa: F401  (re-export)
+    _ROUTE_PATH,
+    _canonical_json_bytes,
+    _gather_local_serving_state,
+    _sha256_dict,
+    _sha256_file,
+    gather_remote_serving_state,
+    gather_serving_state,
+)
+from .reliability_transport import TransportCollector
 
 SEVERITY_ORDER = ["Critical", "Major", "Minor", "Nit"]
 ACTIONABLE = ("Critical", "Major")
@@ -118,6 +134,10 @@ class ResponseCache:
 
     def __init__(self, dirpath: Path | None):
         self.dir = dirpath
+        # call accounting; reset by install_cached_call for each run
+        self.real_calls = 0
+        self.hits = 0
+        self.misses = 0
         if self.dir is not None:
             self.dir.mkdir(parents=True, exist_ok=True)
 
@@ -429,6 +449,41 @@ def _actionable_defect_claim(runs: list[dict]) -> bool:
     return False
 
 
+def _measured_clean_runs(clean_records: list[dict]) -> tuple[dict[str, list[dict]], int]:
+    """Group clean records by case, dropping error runs (an outage is missing
+    data, not a clean review) and cases left with no measured run. Returns
+    (measured runs per case, excluded error-record count)."""
+    by_case: dict[str, list[dict]] = {}
+    for r in clean_records:
+        by_case.setdefault(r["case_id"], []).append(r)
+    errors = sum(1 for runs in by_case.values() for r in runs if r.get("error"))
+    measured = {cid: [r for r in runs if not r.get("error")]
+                for cid, runs in by_case.items()}
+    return {cid: runs for cid, runs in measured.items() if runs}, errors
+
+
+def _run_findings(runs: list[dict]) -> list[dict]:
+    """Every finding across a case's runs (records may lack the list)."""
+    return [f for r in runs for f in (r.get("findings") or [])]
+
+
+def _any_flagged(runs: list[dict]) -> bool:
+    return any(r["flag"] == "defect" for r in runs)
+
+
+def _rate(count: int, n: int) -> float:
+    return count / n if n else 0.0
+
+
+def _noise_by_rule(measured: dict[str, list[dict]]) -> dict[str, int]:
+    """Which rules generate the noise: clean cases flagged per rule_id (a case
+    counts once per rule however many runs/findings repeat it)."""
+    noise_by_rule: Counter = Counter()
+    for runs in measured.values():
+        noise_by_rule.update({f["rule_id"] for f in _run_findings(runs)})
+    return dict(sorted(noise_by_rule.items()))
+
+
 def fp_metrics(clean_records: list[dict]) -> dict:
     """Fail-closed like recall: error records are non-findings here, and
     tainted runs never reach the trend renderer (CLI gate + ``set -e``).
@@ -442,32 +497,21 @@ def fp_metrics(clean_records: list[dict]) -> dict:
     ACTIONABLE DEFECT CLAIMS on clean fixtures — the defect-finding error;
     coverage-only testing-law notes are counted on ``law_note_rate``
     instead. ``noise_fp_rate`` keeps its original any-finding meaning."""
-    by_case: dict[str, list[dict]] = {}
-    for r in clean_records:
-        by_case.setdefault(r["case_id"], []).append(r)
-    errors = sum(1 for runs in by_case.values() for r in runs if r.get("error"))
-    measured = {cid: [r for r in runs if not r.get("error")]
-                for cid, runs in by_case.items()}
-    measured = {cid: runs for cid, runs in measured.items() if runs}
+    measured, errors = _measured_clean_runs(clean_records)
     n = len(measured)
-    noise = sum(any(r["flag"] == "defect" for r in runs) for runs in measured.values())
+    noise = sum(_any_flagged(runs) for runs in measured.values())
     actionable = sum(_actionable_defect_claim(runs) for runs in measured.values())
-    law_note = sum(any(_is_law_note(f) for r in runs for f in (r.get("findings") or []))
+    law_note = sum(any(_is_law_note(f) for f in _run_findings(runs))
                    for runs in measured.values())
-    # which rules generate the noise: clean cases flagged per rule_id (a case
-    # counts once per rule however many runs/findings repeat it)
-    noise_by_rule: Counter = Counter()
-    for runs in measured.values():
-        noise_by_rule.update({f["rule_id"] for r in runs for f in (r.get("findings") or [])})
     return {
         "clean_cases": n,
         "errors": errors,
-        "noise_fp_rate": noise / n if n else 0.0,
-        "actionable_fp_rate": actionable / n if n else 0.0,
-        "law_note_rate": law_note / n if n else 0.0,
+        "noise_fp_rate": _rate(noise, n),
+        "actionable_fp_rate": _rate(actionable, n),
+        "law_note_rate": _rate(law_note, n),
         "flagged_case_ids": sorted(cid for cid, runs in measured.items()
-                                   if any(r["flag"] == "defect" for r in runs)),
-        "noise_by_rule": dict(sorted(noise_by_rule.items())),
+                                   if _any_flagged(runs)),
+        "noise_by_rule": _noise_by_rule(measured),
     }
 
 
@@ -739,7 +783,7 @@ def format_summary(report: dict) -> str:
     return "\n".join(lines)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="fl4write.reliability",
                                  description="measure review reliability "
                                  "(determinism / recall / FP / calibration)")
@@ -768,7 +812,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-ece", type=float, default=None,
                     help="regression gate: fail exit 1 above this confidence ECE "
                     "(fail-closed: no confidence data = gate fails)")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def _validate_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Reject out-of-range CLI values (argparse exit 2) before any model call."""
     if args.runs < 2:
         ap.error("--runs must be >= 2 (stability needs repeats)")
     for flag, val in (
@@ -780,24 +828,22 @@ def main(argv: list[str] | None = None) -> int:
         if val is not None and (not math.isfinite(val) or not (0.0 <= val <= 1.0)):
             ap.error(f"{flag} must be a finite number in [0.0, 1.0], got {val!r}")
 
-    config = build_config(args.config, _route_overrides(args))
-    if args.vote_n is not None:
-        config = config.model_copy(
-            update={"signature_vote_n": max(1, min(9, args.vote_n))})
-    out_dir = Path(args.out) if args.out else Path.home() / ".fl4write" / "reliability"
-    cache_dir = None if (args.cache_dir == "none") else (
-        Path(args.cache_dir) if args.cache_dir else Path.home() / ".fl4write" / "rel-cache")
-    report = run_measurement(config, runs=args.runs, cache_dir=cache_dir,
-                             out_dir=out_dir)
-    print(format_summary(report))
-    print(f"\nreport: {out_dir / 'reliability-report.json'}")
 
+def _measurement_error_gates(report: dict) -> list[str]:
+    """One failed gate per lane holding error records (fail-closed: an
+    outage is never a passing measurement)."""
     failed_gates = []
     for lane, records in report["records"].items():
         errors = sum(1 for record in records
                      if record.get("error") or record.get("flag") == "error")
         if errors:
             failed_gates.append(f"{lane} measurement errors: {errors}/{len(records)}")
+    return failed_gates
+
+
+def _threshold_gates(report: dict, args: argparse.Namespace) -> list[str]:
+    """Optional regression gates set from a recorded baseline."""
+    failed_gates: list[str] = []
     if args.min_determinism is not None \
             and report["determinism"]["mean_agreement"] < args.min_determinism:
         failed_gates.append(f"determinism {report['determinism']['mean_agreement']:.1%} "
@@ -817,756 +863,31 @@ def main(argv: list[str] | None = None) -> int:
                                 f"(gate {args.max_ece} cannot pass fail-closed)")
         elif _ece > args.max_ece:
             failed_gates.append(f"confidence ECE {_ece} > {args.max_ece}")
+    return failed_gates
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_parser()
+    args = ap.parse_args(argv)
+    _validate_args(ap, args)
+
+    config = build_config(args.config, _route_overrides(args))
+    if args.vote_n is not None:
+        config = config.model_copy(
+            update={"signature_vote_n": max(1, min(9, args.vote_n))})
+    out_dir = Path(args.out) if args.out else Path.home() / ".fl4write" / "reliability"
+    cache_dir = None if (args.cache_dir == "none") else (
+        Path(args.cache_dir) if args.cache_dir else Path.home() / ".fl4write" / "rel-cache")
+    report = run_measurement(config, runs=args.runs, cache_dir=cache_dir,
+                             out_dir=out_dir)
+    print(format_summary(report))
+    print(f"\nreport: {out_dir / 'reliability-report.json'}")
+
+    failed_gates = _measurement_error_gates(report) + _threshold_gates(report, args)
     if failed_gates:
         print("RELIABILITY GATES FAILED: " + "; ".join(failed_gates), file=sys.stderr)
         return 1
     return 0
-
-
-# ---------------------------------------------------------------------------
-# transport observation — per-request evidence from actual HTTP calls
-# ---------------------------------------------------------------------------
-
-class TransportCollector:
-    """Collects per-request transport observations from actual HTTP calls.
-
-    Each record represents one real HTTP exchange that actually happened
-    during the measurement run.  Records are never fabricated or
-    synthesized post-hoc.  The collector intercepts urllib.request.urlopen
-    to capture HTTP-level observables (status code, response Date header)
-    alongside timing data.
-
-    Usage::
-
-        collector = TransportCollector()
-        with collector:
-            # ... run measurement (any urllib HTTP calls are captured) ...
-        print(len(collector.records))  # one per actual HTTP exchange
-    """
-
-    def __init__(self):
-        self.records: list[dict] = []
-        self._seq: int = 0
-        self._lock = threading.Lock()
-        self._original_urlopen = None
-
-    def __enter__(self):
-        self._original_urlopen = urllib.request.urlopen
-        urllib.request.urlopen = self._intercept
-        return self
-
-    def __exit__(self, *exc_info):
-        if self._original_urlopen is not None:
-            urllib.request.urlopen = self._original_urlopen
-            self._original_urlopen = None
-
-    def _intercept(self, req, *args, **kwargs):
-        """Intercept urllib.request.urlopen to capture transport evidence."""
-        import uuid
-
-        with self._lock:
-            self._seq += 1
-            call_seq = self._seq
-        trace_id = str(uuid.uuid4())
-        request_ts = (datetime.datetime.now(datetime.timezone.utc)
-                      .isoformat())
-        t0 = time.monotonic()
-        endpoint = getattr(req, 'full_url', str(req))
-
-        record: dict[str, Any] = {
-            "trace_id": trace_id,
-            "call_seq": call_seq,
-            "request_ts": request_ts,
-            "endpoint": endpoint,
-        }
-
-        try:
-            original = self._original_urlopen
-            if original is None:
-                raise RuntimeError("TransportCollector not entered")
-            resp = original(req, *args, **kwargs)
-            record["http_status"] = resp.status
-            # Capture a small set of response headers for evidence.
-            # Date proves server-observed time; others are useful context.
-            _EVIDENCE_HEADERS = {'date', 'server', 'content-type',
-                                 'x-request-id', 'x-trace-id'}
-            record["response_headers"] = {
-                k: v for k, v in resp.headers.items()
-                if k.lower() in _EVIDENCE_HEADERS
-            }
-            record["success"] = True
-            record["error"] = ""
-            return resp
-        except Exception as exc:
-            if isinstance(exc, urllib.error.HTTPError):
-                record["http_status"] = exc.code
-            record["success"] = False
-            record["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
-            raise
-        finally:
-            record["response_ts"] = (datetime.datetime.now(
-                datetime.timezone.utc).isoformat())
-            record["latency_s"] = round(time.monotonic() - t0, 4)
-            with self._lock:
-                self.records.append(record)
-
-
-# ---------------------------------------------------------------------------
-# watchtower-route-receipt/v1 row builder (CS binding contract)
-# ---------------------------------------------------------------------------
-
-def _canonical_json_bytes(value):
-    """watchtower-effective/v1 canonical JSON bytes (sorted keys, compact, UTF-8)."""
-    return json.dumps(value, sort_keys=True, separators=(',', ':'),
-                      ensure_ascii=False, allow_nan=False).encode('utf-8')
-
-
-def _sha256_dict(value):
-    """SHA-256 of canonical JSON of a value."""
-    return hashlib.sha256(_canonical_json_bytes(value)).hexdigest()
-
-
-def _sha256_file(path):
-    """SHA-256 of a file (streamed, 1 MiB blocks)."""
-    h = hashlib.sha256()
-    with open(path, 'rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
-            h.update(block)
-    return h.hexdigest()
-
-
-def _save_artifact(content, path):
-    """Write canonical JSON artifact to path; return its sha256 hex digest."""
-    data = _canonical_json_bytes(content)
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(data)
-    return hashlib.sha256(data).hexdigest()
-
-
-_ROUTE_PATH = Path('/home/simon/exp/CHAMPION-ROUTE-HASH')
-
-
-def _gather_local_serving_state():
-    """Gather live serving state from the local machine.
-
-    Reads systemd unit files, /proc, and the CHAMPION-ROUTE-HASH to
-    produce the fields the watchtower detector requires.  Linux/systemd
-    only.
-
-    Fail-closed per the receipt contract: any probe failure returns
-    ``{'unavailable': True, 'reason': ...}`` instead of raising — same
-    stage reasons as the remote probe (route read / systemctl / /proc),
-    and the same lenient weight resolution (unresolvable identities are
-    skipped, matching gather_remote_serving_state).
-
-    Returns dict with: runtime, manifest, manifest_sha256, endpoint,
-    route_hash — or the unavailable dict.
-    """
-    import re
-    import shlex
-    import subprocess
-
-    _CANON = 'watchtower-effective/v1'
-    _UNIT = 'qwen27.service'
-
-    try:
-        route_text = _ROUTE_PATH.read_text().strip()
-        if not route_text:
-            raise ValueError("empty route file")
-        route_hash = route_text.split()[0]
-    except Exception as exc:
-        return {'unavailable': True,
-                'reason': f'route read failed: {exc}',
-                'collected_from': 'local'}
-    fields = dict(re.findall(r'(\w+)=([^\s]+)', route_text))
-    endpoint = fields.get('route', 'unknown')
-
-    try:
-        props_raw = subprocess.check_output(
-            ['systemctl', 'show', _UNIT, '-p', 'FragmentPath',
-             '-p', 'DropInPaths', '-p', 'MainPID'], text=True)
-        props = dict(line.split('=', 1) for line in props_raw.splitlines() if '=' in line)
-        pid = int(props['MainPID'])
-    except Exception as exc:
-        return {'unavailable': True,
-                'reason': f'systemctl failed: {exc}',
-                'collected_from': 'local'}
-    if pid <= 0:
-        return {'unavailable': True,
-                'reason': 'unit not running (MainPID=0)',
-                'collected_from': 'local'}
-    paths = [props.get('FragmentPath', '')] + shlex.split(props.get('DropInPaths', ''))
-    files = []
-    for p in paths:
-        if not p:
-            continue
-        try:
-            files.append((p, Path(p).read_text()))
-        except Exception:
-            pass
-
-    proc = Path('/proc') / str(pid)
-    try:
-        live = (proc.joinpath('cmdline').read_bytes()
-                .rstrip(b'\x00').decode(errors='replace').split('\x00'))
-        if not live or not live[0]:
-            raise ValueError("empty /proc cmdline")
-        stat = proc.joinpath('stat').read_text().rsplit(')', 1)[1].split()
-        boot_id = (Path('/proc/sys/kernel/random/boot_id')
-                   .read_text().strip())
-        live_env = dict(
-            x.split('=', 1)
-            for x in proc.joinpath('environ').read_bytes()
-                   .decode(errors='replace').split('\x00') if '=' in x)
-        exe_sha = _sha256_file(proc / 'exe')
-        start_ticks = int(stat[19])
-    except Exception as exc:
-        return {'unavailable': True,
-                'reason': f'/proc read failed: {exc}',
-                'collected_from': 'local'}
-    env_keys = ['HOME', 'HSA_ENABLE_SDMA', 'HSA_XNACK',
-                'LD_LIBRARY_PATH']
-    env = {k: live_env.get(k) for k in env_keys}
-
-    runtime = {
-        'boot_id': boot_id,
-        'pid': pid,
-        'start_ticks': start_ticks,
-        'argv_sha256': _sha256_dict(live),
-        'executable_sha256': exe_sha,
-        'environment_sha256': _sha256_dict(env),
-    }
-
-    def _model_identity(path):
-        p = Path(path)
-        match = re.search(
-            r'/models--([^/]+)/snapshots/([0-9a-f]{40})/([^/]+)$',
-            str(p))
-        if not match or not p.is_file() or p.stat().st_size <= 0:
-            return None
-        return {'repository': match[1], 'revision': match[2],
-                'file': match[3], 'size': p.stat().st_size}
-
-    weights = []
-    for flag in ('-m', '--mmproj'):
-        try:
-            weight = _model_identity(live[live.index(flag) + 1])
-        except (IndexError, OSError, ValueError):
-            weight = None
-        if weight:
-            weights.append(weight)
-
-    try:
-        manifest = {
-            'canonicalization': _CANON, 'unit': _UNIT,
-            'files': [{'path': p, 'sha256': hashlib.sha256(
-                text.encode()).hexdigest()} for p, text in files],
-            'argv': live, 'environment': env, 'weights': weights,
-            'binary': {'path': live[0],
-                        'sha256': _sha256_file(live[0])},
-        }
-        manifest_sha256 = _sha256_dict(manifest)
-    except Exception as exc:
-        return {'unavailable': True,
-                'reason': f'manifest build failed: {exc}',
-                'collected_from': 'local'}
-
-    return {
-        'runtime': runtime,
-        'manifest': manifest,
-        'manifest_sha256': manifest_sha256,
-        'endpoint': endpoint,
-        'route_hash': route_hash,
-    }
-
-
-def gather_remote_serving_state(host: str) -> dict:
-    """Gather serving state from a remote host via SSH.
-
-    Connects to *host* (must be reachable via ssh with no passphrase),
-    executes the same /proc + systemctl probes that the local path uses,
-    and returns an equivalent dict.  The remote host must be Linux/systemd.
-
-    If the SSH connection fails or the remote probes fail, returns a
-    dict with ``unavailable: True`` and ``reason`` — the receipt contract
-    requires fail-closed on unavailable state.
-
-    Returns dict with the same shape as _gather_local_serving_state(),
-    or ``{'unavailable': True, 'reason': ..., 'host': host}``.
-    """
-    import subprocess
-
-    _CANON = 'watchtower-effective/v1'
-    _UNIT = 'qwen27.service'
-    _ROUTE = str(_ROUTE_PATH)
-
-    # Remote probe script — runs on the serving host, outputs JSON.
-    # Collects boot_id, PID, start_ticks, cmdline, exe SHA, env SHA,
-    # route hash/endpoint, and unit file paths + content.
-    _PROBE = r'''
-import hashlib, json, os, re, shlex, subprocess, sys
-from pathlib import Path
-
-try:
-    route_text = Path("''' + _ROUTE + r'''").read_text().strip()
-except Exception as e:
-    json.dump({"unavailable": True, "reason": f"route read failed: {e}"}, sys.stdout)
-    sys.exit(0)
-
-route_hash = route_text.split()[0]
-fields = dict(re.findall(r'(\w+)=([^\s]+)', route_text))
-endpoint = fields.get("route", "unknown")
-
-try:
-    props = subprocess.check_output(
-        ["systemctl", "show", "''' + _UNIT + r'''", "-p", "FragmentPath",
-         "-p", "DropInPaths", "-p", "MainPID"], text=True)
-except Exception as e:
-    json.dump({"unavailable": True, "reason": f"systemctl failed: {e}"}, sys.stdout)
-    sys.exit(0)
-
-props = dict(line.split("=", 1) for line in props.splitlines())
-pid = int(props["MainPID"])
-if pid == 0:
-    json.dump({"unavailable": True, "reason": "unit not running (MainPID=0)"}, sys.stdout)
-    sys.exit(0)
-
-proc = Path("/proc") / str(pid)
-try:
-    cmdline = proc.joinpath("cmdline").read_bytes().rstrip(b"\x00").decode().split("\x00")
-    stat = proc.joinpath("stat").read_text().rsplit(")", 1)[1].split()
-    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    environ_raw = proc.joinpath("environ").read_bytes().decode().split("\x00")
-except Exception as e:
-    json.dump({"unavailable": True, "reason": f"/proc read failed: {e}"}, sys.stdout)
-    sys.exit(0)
-
-live_env = dict(x.split("=", 1) for x in environ_raw if "=" in x)
-env_keys = ["HOME", "HSA_ENABLE_SDMA", "HSA_XNACK", "LD_LIBRARY_PATH"]
-env = {k: live_env.get(k) for k in env_keys}
-
-def sha256_bytes(data):
-    return hashlib.sha256(data).hexdigest()
-
-def sha256_json(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
-                                      ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
-
-def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1048576), b""):
-            h.update(block)
-    return h.hexdigest()
-
-runtime = {
-    "boot_id": boot_id,
-    "pid": pid,
-    "start_ticks": int(stat[19]),
-    "argv_sha256": sha256_json(cmdline),
-    "executable_sha256": sha256_file(proc / "exe"),
-    "environment_sha256": sha256_json(env),
-}
-
-# Unit file manifest
-paths = [props["FragmentPath"]] + shlex.split(props.get("DropInPaths", ""))
-files = []
-for p in paths:
-    try:
-        files.append((p, Path(p).read_text()))
-    except Exception:
-        pass
-
-# Model weights from cmdline
-def model_identity(path):
-    p = Path(path)
-    match = re.search(r"/models--([^/]+)/snapshots/([0-9a-f]{40})/([^/]+)$", str(p))
-    if not match or not p.is_file() or p.stat().st_size <= 0:
-        return None
-    return {"repository": match[1], "revision": match[2], "file": match[3], "size": p.stat().st_size}
-
-weights = []
-for flag in ("-m", "--mmproj"):
-    try:
-        idx = cmdline.index(flag)
-        w = model_identity(cmdline[idx + 1])
-        if w:
-            weights.append(w)
-    except (ValueError, IndexError):
-        pass
-
-manifest = {
-    "canonicalization": "''' + _CANON + r'''",
-    "unit": "''' + _UNIT + r'''",
-    "files": [{"path": p, "sha256": sha256_bytes(text.encode())} for p, text in files],
-    "argv": cmdline,
-    "environment": env,
-    "weights": weights,
-    "binary": {"path": cmdline[0], "sha256": sha256_file(cmdline[0])},
-}
-manifest_sha256 = sha256_json(manifest)
-
-json.dump({
-    "runtime": runtime,
-    "manifest": manifest,
-    "manifest_sha256": manifest_sha256,
-    "endpoint": endpoint,
-    "route_hash": route_hash,
-}, sys.stdout)
-'''
-
-    # LAW 22 (SSH quoting): the probe body travels over STDIN, never as
-    # `python3 -c <body>`.  SSH joins remote argv into a shell command
-    # line, so the body is re-parsed by the remote shell and any multi-word
-    # body breaks at runtime (verified 2026-10-15, three probes: single-line
-    # argv repro -> bash syntax error; multi-line body -> SyntaxError at
-    # import; same body via stdin -> rc=0 with real state).  `python3 -`
-    # reads the program from stdin — nothing to quote, nothing to re-parse.
-    if not isinstance(host, str) or not host.strip() or host.startswith('-'):
-        return {'unavailable': True,
-                'reason': f'invalid ssh host: {host!r}',
-                'host': str(host)}
-    try:
-        result = subprocess.run(
-            ['ssh', '-o', 'ConnectTimeout=10', '-o', 'BatchMode=yes',
-             '--', host, 'python3', '-'],
-            input=_PROBE, capture_output=True, text=True, timeout=30)
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        return {'unavailable': True,
-                'reason': f'ssh connection failed: {exc}',
-                'host': host}
-
-    if result.returncode != 0:
-        return {'unavailable': True,
-                'reason': f'ssh probe exited {result.returncode}: {result.stderr[:200]}',
-                'host': host}
-
-    try:
-        state = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
-        return {'unavailable': True,
-                'reason': f'unparseable probe output: {exc}',
-                'host': host}
-
-    if not isinstance(state, dict):
-        return {'unavailable': True,
-                'reason': f'probe returned non-object JSON ({type(state).__name__})',
-                'host': host}
-
-    if state.get('unavailable'):
-        state['host'] = host
-        return state
-
-    state['collected_from'] = host
-    return state
-
-
-def gather_serving_state(host: str | None = None) -> dict:
-    """Gather serving state from local or remote host.
-
-    *host=None* (default): local /proc+systemd collection — requires
-    Linux with the serving unit running locally.
-    *host* given: SSH-based remote collection from that host.
-
-    Returns dict with runtime, manifest, manifest_sha256, endpoint,
-    route_hash — or ``{'unavailable': True, 'reason': ...}`` if
-    collection failed (fail-closed per receipt contract).
-    """
-    if host is None:
-        return _gather_local_serving_state()
-    return gather_remote_serving_state(host)
-
-
-def check_identity_binding(serving_before: dict,
-                           serving_after: dict) -> dict:
-    """Check that before/after serving identity match (no restart or mutation).
-
-    Fails closed when either snapshot is unavailable or lacks a usable boot_id
-    or positive integer pid. Compares boot_id, pid, start_ticks, executable,
-    argv, environment, and manifest digests whenever present.
-    """
-    if not isinstance(serving_before, dict) or serving_before.get('unavailable'):
-        reason = serving_before.get('reason', 'unknown') if isinstance(serving_before, dict) else 'malformed'
-        return {
-            'ok': False,
-            'reason': f'before state unavailable: {reason}',
-            'before': serving_before,
-            'after': serving_after,
-        }
-    if not isinstance(serving_after, dict) or serving_after.get('unavailable'):
-        reason = serving_after.get('reason', 'unknown') if isinstance(serving_after, dict) else 'malformed'
-        return {
-            'ok': False,
-            'reason': f'after state unavailable: {reason}',
-            'before': serving_before,
-            'after': serving_after,
-        }
-
-    before_rt = serving_before.get('runtime')
-    after_rt = serving_after.get('runtime')
-    if not isinstance(before_rt, dict) or not isinstance(after_rt, dict):
-        return {
-            'ok': False,
-            'reason': 'runtime identity missing in before/after state',
-            'before': serving_before,
-            'after': serving_after,
-        }
-
-    before_boot = before_rt.get('boot_id')
-    after_boot = after_rt.get('boot_id')
-    if not isinstance(before_boot, str) or not before_boot.strip() \
-            or not isinstance(after_boot, str) or not after_boot.strip():
-        return {
-            'ok': False,
-            'reason': 'boot_id missing in before/after state',
-            'before': serving_before,
-            'after': serving_after,
-        }
-    if before_boot != after_boot:
-        return {
-            'ok': False,
-            'reason': 'boot_id changed (system reboot during measurement)',
-            'before_boot_id': before_boot,
-            'after_boot_id': after_boot,
-            'before': serving_before,
-            'after': serving_after,
-        }
-
-    before_pid = before_rt.get('pid')
-    after_pid = after_rt.get('pid')
-    if type(before_pid) is not int or before_pid <= 0 \
-            or type(after_pid) is not int or after_pid <= 0:
-        return {
-            'ok': False,
-            'reason': 'pid missing or invalid in before/after state',
-            'before': serving_before,
-            'after': serving_after,
-        }
-    if before_pid != after_pid:
-        return {
-            'ok': False,
-            'reason': 'pid changed (serving process restarted during measurement)',
-            'before_pid': before_pid,
-            'after_pid': after_pid,
-            'before': serving_before,
-            'after': serving_after,
-        }
-
-    for field in ('start_ticks', 'executable_sha256', 'argv_sha256', 'environment_sha256'):
-        if field in before_rt or field in after_rt:
-            if before_rt.get(field) != after_rt.get(field):
-                return {
-                    'ok': False,
-                    'reason': f'{field} changed during measurement',
-                    'before': serving_before,
-                    'after': serving_after,
-                }
-    if 'manifest_sha256' in serving_before or 'manifest_sha256' in serving_after:
-        if serving_before.get('manifest_sha256') != serving_after.get('manifest_sha256'):
-            return {
-                'ok': False,
-                'reason': 'manifest_sha256 changed during measurement',
-                'before': serving_before,
-                'after': serving_after,
-            }
-
-    return {'ok': True}
-
-
-def build_receipt_row(report, report_path, serving_state_before,
-                      serving_state_after, transport_records,
-                      out_dir='', is_dry_run=False):
-    """Build a watchtower-route-receipt/v1 compliant row plus artifacts.
-
-    *report* is the dict produced by run_measurement().
-    *serving_state_before* is the dict from gather_serving_state()
-    captured BEFORE the measurement run began.
-    *serving_state_after* is the dict from gather_serving_state()
-    captured AFTER the measurement run completed.
-    *transport_records* is the list of TransportCollector.records —
-    one per actual HTTP call that happened during the run.
-    *out_dir* controls where artifacts are written (default: beside
-    *report_path*).  Artifacts land under ARTIFACT_ROOTS so the
-    detector can load them.
-
-    Returns (row_dict, artifact_paths_dict).
-
-    Evidence contract:
-    - Each request in evidence.requests corresponds to one actual HTTP
-      call observed during the run (transport_records entries).
-    - request_id is the trace_id generated at call initiation, bound to
-      the actual HTTP exchange — never synthesized from run_id.
-    - before_runtime and after_runtime are independently sampled serving
-      identity snapshots, not duplicates of a single sample.
-    """
-    import time as _time
-    import uuid as _uuid
-
-    _SCHEMA = 'watchtower-route-receipt/v1'
-
-    run_id = str(_uuid.uuid4())
-    ts = _time.strftime('%Y-%m-%dT%H:%M:%SZ', _time.gmtime())
-    evaluator = {'name': 'fl4write-reliability', 'version': 'cycle-5'}
-    artifacts_dir = (Path(out_dir) if out_dir
-                     else Path(report_path).parent)
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-
-    # --- scores (full report scores for the report artifact) ---
-    scores = {}
-    for k in ('determinism', 'recall', 'false_positives',
-              'calibration', 'call_budget'):
-        if k in report:
-            scores[k] = report[k]
-
-    # --- identity binding check (fail-closed on changed identity) ---
-    identity_check = check_identity_binding(
-        serving_state_before, serving_state_after)
-    report_errors = sum(
-        1 for lane_recs in (report.get("records") or {}).values()
-        if isinstance(lane_recs, list)
-        for rec in lane_recs
-        if isinstance(rec, dict) and (rec.get("error") or rec.get("flag") == "error")
-    )
-    if not identity_check['ok']:
-        outcome = 'identity_binding_failed'
-    elif report_errors or report.get('determinism', {}).get('errors', 0):
-        outcome = 'measurement_errors'
-    else:
-        outcome = 'success'
-
-    # --- report artifact ---
-    report_artifact = {
-        'run_id': run_id,
-        'evaluator': evaluator,
-        'outcome': outcome,
-        'scores': scores,
-        'measured_at': report.get('measured_at', ts),
-        'route': report.get('route', {}),
-    }
-    report_sha = _save_artifact(
-        report_artifact,
-        str(artifacts_dir / ('report-%s.json' % run_id[:12])))
-
-    # --- corpus artifact ---
-    from . import reliability_corpus as corpus
-    corpus_data = corpus.manifest()
-    corpus_sha = _save_artifact(
-        corpus_data,
-        str(artifacts_dir / ('corpus-%s.json' % run_id[:12])))
-
-    # --- inputs artifact ---
-    inputs_artifact = {
-        'suite': {'name': 'fl4write-reliability', 'revision': 'main'},
-        'parameters': {
-            'runs': report.get('determinism', {}).get('total_runs', 0),
-            'endpoint': report.get('route', {}).get('endpoint', ''),
-            'model': report.get('route', {}).get('model', ''),
-            'temperature': report.get('route', {}).get('temperature', 0),
-        },
-        'corpus_sha256': corpus_sha,
-        'corpus': {
-            'path': str(artifacts_dir
-                         / ('corpus-%s.json' % run_id[:12])),
-            'sha256': corpus_sha,
-        },
-    }
-    inputs_sha = _save_artifact(
-        inputs_artifact,
-        str(artifacts_dir / ('inputs-%s.json' % run_id[:12])))
-
-    # --- evidence artifact (transport-real, not synthesized) ---
-    requests = []
-    for tr in transport_records:
-        requests.append({
-            'request_id': tr['trace_id'],
-            'call_seq': tr['call_seq'],
-            'endpoint': tr['endpoint'],
-            'request_ts': tr['request_ts'],
-            'response_ts': tr['response_ts'],
-            'latency_s': tr['latency_s'],
-            'http_status': tr.get('http_status'),
-            'response_headers': tr.get('response_headers', {}),
-            'success': tr['success'],
-            'error': tr.get('error', ''),
-        })
-
-    # Gracefully handle unavailable serving states — the identity_binding
-    # field carries the failure; the receipt builder must not crash.
-    _UNAVAIL_MANIFEST = {'canonicalization': 'unavailable',
-                         'unit': 'unavailable'}
-    _UNAVAIL_RUNTIME = {'boot_id': 'unavailable', 'pid': 0}
-
-    evidence_artifact = {
-        'run_id': run_id,
-        'inputs_sha256': inputs_sha,
-        'report_sha256': report_sha,
-        'manifest': serving_state_before.get('manifest', _UNAVAIL_MANIFEST),
-        'before_runtime': serving_state_before.get('runtime', _UNAVAIL_RUNTIME),
-        'after_runtime': serving_state_after.get('runtime', _UNAVAIL_RUNTIME),
-        'identity_binding': identity_check,
-        'requests': requests,
-        'transport_summary': {
-            'total_calls': len(requests),
-            'successful_calls': sum(1 for r in requests if r['success']),
-            'failed_calls': sum(1 for r in requests if not r['success']),
-            'distinct_endpoints': sorted(set(
-                r['endpoint'] for r in requests)),
-            'first_request_ts': (requests[0]['request_ts']
-                                 if requests else None),
-            'last_response_ts': (requests[-1]['response_ts']
-                                 if requests else None),
-        },
-    }
-    evidence_sha = _save_artifact(
-        evidence_artifact,
-        str(artifacts_dir / ('evidence-%s.json' % run_id[:12])))
-
-    # --- trend row (minus payload_sha256) ---
-    row = {
-        'schema': _SCHEMA,
-        'outcome': outcome,
-        'run_id': run_id,
-        'producer': 'fl4write-reliability',
-        'route_hash': serving_state_before.get('route_hash', 'unavailable'),
-        'endpoint': serving_state_before.get('endpoint', 'unavailable'),
-        'serving_manifest_sha256': serving_state_before.get(
-            'manifest_sha256', 'unavailable'),
-        'runtime': serving_state_before.get('runtime', _UNAVAIL_RUNTIME),
-        'started_at': ts,
-        'ts': ts,
-        'evaluator': evaluator,
-        'report': {
-            'path': str(artifacts_dir
-                         / ('report-%s.json' % run_id[:12])),
-            'sha256': report_sha,
-        },
-        'inputs': {
-            'path': str(artifacts_dir
-                         / ('inputs-%s.json' % run_id[:12])),
-            'sha256': inputs_sha,
-        },
-        'evidence': {
-            'path': str(artifacts_dir
-                         / ('evidence-%s.json' % run_id[:12])),
-            'sha256': evidence_sha,
-        },
-    }
-    # payload_sha256 = canonical SHA-256 of the row without itself
-    row['payload_sha256'] = _sha256_dict(
-        {k: v for k, v in row.items() if k != 'payload_sha256'})
-
-    artifact_paths = {
-        'report': str(artifacts_dir
-                       / ('report-%s.json' % run_id[:12])),
-        'inputs': str(artifacts_dir
-                       / ('inputs-%s.json' % run_id[:12])),
-        'evidence': str(artifacts_dir
-                        / ('evidence-%s.json' % run_id[:12])),
-        'corpus': str(artifacts_dir
-                       / ('corpus-%s.json' % run_id[:12])),
-    }
-    return row, artifact_paths
 
 
 if __name__ == "__main__":

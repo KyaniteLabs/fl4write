@@ -532,7 +532,7 @@ def _commit_and_push(workdir: Path, paths: list[str], *, repo: str, branch: str,
     With `config`, a Forgejo primary pushes to ITS git remote with ITS
     token_env; without one (or with a GitHub primary) the legacy GitHub URL
     and CODESITTER_GITHUB_TOKEN apply."""
-    from .executor import (_binding_is_github, _drop_askpass, _forge_token, _git_hardened_env,
+    from .executor import (_drop_askpass, _forge_token, _forgejo_binding, _git_hardened_env,
                            _primary_forge_binding, _push_token_env, _remote_url, _run)
 
     if not isinstance(branch, str) or not branch or branch.startswith("-") \
@@ -543,8 +543,9 @@ def _commit_and_push(workdir: Path, paths: list[str], *, repo: str, branch: str,
     writeguard.check_git_push(push_url, repo, caller="failure_loop._commit_and_push")
     token = _forge_token(binding)
     if not token:
-        token_name = ("CODESITTER_GITHUB_TOKEN" if _binding_is_github(binding)
-                      else binding.token_env)
+        forgejo = _forgejo_binding(binding)
+        token_name = ("CODESITTER_GITHUB_TOKEN" if forgejo is None
+                      else forgejo.token_env)
         raise RuntimeError(f"{token_name} is not set — cannot publish evidence branch")
     git_env = _git_hardened_env({"PATH": os.environ.get("PATH", "")})
     for path in paths:

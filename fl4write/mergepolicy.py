@@ -16,20 +16,32 @@ malformed for the same reason: an empty list would silently protect nothing.
 Policy document (JSON):
 
     {"protected_paths": [
-        "fl4write/appauth.py",
-        "fl4write/forges.py",
-        "fl4write/executor.py",
-        "fl4write/gatekeeper.py",
-        "fl4write/telemetry.py",
-        "fl4write/scrub.py",
-        "fl4write/writeguard.py",           # E1's outbound guard
+        "fl4write/appauth*.py",
+        "fl4write/forges*.py",
+        "fl4write/executor*.py",
+        "fl4write/gatekeeper*.py",
+        "fl4write/telemetry*.py",
+        "fl4write/scrub*.py",
+        "fl4write/writeguard*.py",          # E1's outbound guard
+        "fl4write/config_trust*.py",        # credential-endpoint egress trust
+        "fl4write/http_client*.py",         # redirect refusal for token-bearing calls
+        "fl4write/git_client*.py",          # hardened git env + outbound push guard
+        "fl4write/model_proxy*.py",         # model-key egress + its redirect refusal
         ".github/workflows/**",
         ".forgejo/workflows/**",            # the CI Forgejo actually runs
-        "fl4write/mergepolicy.py",          # this classifier
-        "fl4write/fixlane.py",              # merge_own_pr, THE gate
-        "fl4write/exhaustive_fix.py",       # second merge client (SEC-E2-1)
+        "tools/ci-*",                       # CI gate scripts the workflows run
+        "tools/verify-doc-truth.py",
+        "tools/structure-*",                # Layer 6 ratchet + baseline
+        "constraints/**",                   # pinned CI dependency tree
+        "fl4write/mergepolicy*.py",         # this classifier
+        "fl4write/fixlane*.py",             # merge_own_pr, THE gate
+        "fl4write/exhaustive_fix*.py",      # second merge client (SEC-E2-1)
         ".fl4write.yaml"                    # the root gate config, wholesale
     ]}
+
+Module entries are PREFIX globs so a protected module split into siblings
+(``executor_verify.py``, ``exhaustive_fix_patch.py``) stays protected
+(2026-11-23 structure pass; pinned by tests/test_protected_policy_coverage.py).
 
 This 13-entry set is the agreed final set (2026-11-18, cards t_f54af277 +
 t_065203bc): the 11 D5/E2 entries plus `.forgejo/workflows/**` (probe PR #77

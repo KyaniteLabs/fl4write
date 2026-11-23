@@ -6,7 +6,18 @@ forges importing analyzer.
 
 from __future__ import annotations
 
+import codecs
 import re
+
+
+def _c_unescape(text: str) -> str:
+    """Decode git's C-style escapes; literal Unicode keeps its UTF-8 bytes.
+
+    Raises ValueError/UnicodeError on malformed input, like the callers expect.
+    """
+    # typeshed declares escape_decode -> tuple[str, int]; CPython returns bytes.
+    decoded: bytes = codecs.escape_decode(text.encode("utf-8"))[0]  # type: ignore[assignment]
+    return decoded.decode("utf-8")
 
 
 def _split_lines(text: str) -> list[str]:
@@ -36,10 +47,8 @@ def _diff_block_path(header: str, lines: list[str]) -> str | None:
         if raw.startswith('"'):
             if not raw.endswith('"'):
                 continue
-            import codecs
-
             try:
-                raw = codecs.escape_decode(raw[1:-1].encode("utf-8"))[0].decode("utf-8")
+                raw = _c_unescape(raw[1:-1])
             except (ValueError, UnicodeError):
                 continue
         if rename and raw:
@@ -114,10 +123,9 @@ def _git_diff_path(line: str) -> str | None:
         # Return them directly; only the quoted branch decodes C escapes.
         return tok
     try:
-        import codecs as _codecs
         # C escapes encode bytes; literal Unicode must contribute its UTF-8
         # bytes without passing through a lossy Latin-1 conversion.
-        return _codecs.escape_decode(tok.encode("utf-8"))[0].decode("utf-8")
+        return _c_unescape(tok)
     except (ValueError, UnicodeError):
         pass
     return tok

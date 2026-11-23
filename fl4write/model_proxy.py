@@ -203,11 +203,11 @@ class ModelProxy:
         self.reserve = reserve
         self.calls = self.reserved_output_tokens = self.completed = self.failed = 0
         self.lock = threading.Lock()
-        self.socket_path = None
+        self.socket_path: Path | None = None
         self.closed = False
-        self.children = set()
-        self.streams = set()
-        self.handlers = set()
+        self.children: set[subprocess.Popen[bytes]] = set()
+        self.streams: set[socket.socket] = set()
+        self.handlers: set[threading.Thread] = set()
 
     def _forward(self, payload, endpoint, key):
         with self.lock:
@@ -325,23 +325,24 @@ class ModelProxy:
                         owner.handlers.discard(threading.current_thread())
         self.directory = tempfile.TemporaryDirectory(prefix="fl4write-model-proxy-", dir="/tmp")
         self.socket_path = Path(self.directory.name) / "model.sock"
-        self.server = None
+        server: _Server | None = None
         try:
-            self.server = _Server(str(self.socket_path), Handler)
+            server = _Server(str(self.socket_path), Handler)
             self.socket_path.chmod(0o600)
             if os.getuid() == 0:
                 os.chown(self.socket_path, 65534, 65534)
             Path(self.directory.name).chmod(0o711)
-            self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            self.thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
             self.thread.start()
         except BaseException:
-            if self.server is not None:
+            if server is not None:
                 try:
-                    self.server.server_close()
+                    server.server_close()
                 except OSError:
                     pass
             self.directory.cleanup()
             raise
+        self.server: _Server = server
         return self
 
     def __exit__(self, *args):
@@ -382,8 +383,11 @@ if __name__ == "__main__" and sys.argv[1:] == ["--provider"]:
     try:
         result = {"ok": True, "data": json.loads(_provider(json.load(sys.stdin)))}
     except urllib.error.HTTPError as exc:
-        retry = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
-        retry = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) <= 5 else None
+        exc.close()  # release the failed provider response's connection
+        retry_raw = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
+        retry = (int(retry_raw)
+                 if retry_raw.isascii() and retry_raw.isdecimal() and len(retry_raw) <= 5
+                 else None)
         result = _error_response(ProxyError(code="provider_http", http_status=exc.code, retry_after=retry))
     except TimeoutError:
         result = _error_response(ProxyError(code="provider_timeout"))

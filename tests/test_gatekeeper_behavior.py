@@ -171,6 +171,18 @@ class TestFilterFindings:
         assert kept[1].severity == "Minor"  # unchanged
         assert failed is False
 
+    def test_off_vocab_kept_finding_does_not_stop_later_demotions(self, monkeypatch):
+        # a kept finding whose severity is outside the vocab is skipped by the
+        # demotion pass — the scan must CONTINUE to the next kept finding
+        fs = [F(line=1, sev="NotAWord"), F(line=2, sev="Major")]
+        reply = json.dumps({
+            "keep": [{"path": "src/a.py", "line": 1}, {"path": "src/a.py", "line": 2}],
+            "demote": [{"path": "src/a.py", "line": 2, "rule_id": "general", "severity": "Minor"}],
+        })
+        kept, dropped, failed, _ = self.run(monkeypatch, fs, reply=reply)
+        assert [(f.line, f.severity) for f in kept] == [(1, "NotAWord"), (2, "Minor")]
+        assert (dropped, failed) == (0, False)
+
     def test_demotion_to_same_severity_is_refused(self, monkeypatch):
         fs = [F(line=1, sev="Major")]
         reply = json.dumps({

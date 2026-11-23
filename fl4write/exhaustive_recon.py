@@ -5,7 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from concurrent.futures import Future
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Literal
+
+if TYPE_CHECKING:
+    from .config import ModelRoute
 
 
 def _digest(value):
@@ -186,13 +191,163 @@ def _fake_call(queue, ordinal):
     return call
 
 
-def _invoke(call, route, prompt, system, envelope):
+def _invoke(call: Callable[..., str], route: ModelRoute, prompt: str, system: str, envelope: str) -> dict[Any, Any]:
     """Run one model call + envelope parse inside the pool thread. Kept at
     module level (not a closure) so submit() binds its arguments eagerly and
     the transport call itself executes in the worker thread."""
     from .analyzer import extract_json
 
     return extract_json(call(route, prompt, "file", system), envelope_key=envelope)
+
+
+def _coverage_row(path: str, source: str, digest: str, start: int, end: int) -> dict[str, Any]:
+    return {"path": path, "sha256": digest, "bytes": len(source.encode()),
+            "start_line": start, "end_line": end}
+
+
+def _await_leg(future: Future[dict[Any, Any]], *, keep_deferred: bool) -> dict[Any, Any]:
+    """Resolve one dispatched leg; transport failures surface as the serial
+    loop's Deferred. ``keep_deferred`` lets an in-leg Deferred pass through
+    unwrapped (the cascade legs); the plain legs wrap it like any failure."""
+    from .exhaustive_core import Deferred
+
+    try:
+        return future.result()
+    except Exception as exc:
+        if keep_deferred and isinstance(exc, Deferred):
+            raise
+        from .telemetry import TelemetryCustodyError
+        from .writeguard import OutOfBoundsWrite
+        if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
+            raise
+        raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
+
+
+_Task = tuple[str, str, str, int, int, str]
+
+
+class _ConcurrentPass:
+    """Per-pass accumulators and dispatch for ``_concurrent_pass`` windows."""
+
+    def __init__(self, request, route, screen_route, progress, caller, fake_queue) -> None:
+        self.request, self.route, self.screen_route = request, route, screen_route
+        self.progress, self.caller, self.fake_queue = progress, caller, fake_queue
+        self.pool: Any = None  # bound once the prefix replays (no pool for a replay failure)
+        self.findings: list[Any] = []
+        self.coverage: list[dict[str, Any]] = []
+        self.fresh_dispatched = 0
+
+    def replay_prefix(self, tasks: list[_Task], screened: bool) -> None:
+        """Covered prefix replays exactly like the serial loop: no calls, no charges."""
+        from .exhaustive_core import _validated
+
+        for index, (path, source, digest, start, end, prompt) in enumerate(tasks):
+            entry = self.progress.cached(index, prompt, screened)
+            if entry is None:
+                break
+            if not screened or entry["flagged"]:
+                self.findings += _validated(entry["response"], path, start, end, source)
+            self.coverage.append(_coverage_row(path, source, digest, start, end))
+
+    def admissible(self, window: list[_Task]) -> int:
+        """How many of this window's calls pass both ceilings, in order."""
+        admissible = 0
+        base = self.progress.value["attempts"]
+        for offset in range(len(window)):
+            if not self.progress.admits(self.request, self.route, base + offset):
+                break
+            admissible += 1
+        return admissible
+
+    def _call_for(self, ordinal: int):
+        return _fake_call(self.fake_queue, ordinal) if self.fake_queue is not None else self.caller
+
+    def plain_window(self, window: list[_Task], admissible: int) -> None:
+        from .exhaustive_core import Deferred, _RECON_SYSTEM, _validated
+
+        futures = []
+        for offset in range(admissible):
+            # Reserve-then-dispatch per task, in coverage order — the same
+            # charge-before-call contract as the serial loop and the model
+            # proxy (reservations are not refunded on failure).
+            self.progress.charge()
+            path, source, digest, start, end, prompt = window[offset]
+            futures.append(self.pool.submit(
+                _invoke, self._call_for(self.fresh_dispatched + offset), self.route, prompt,
+                _RECON_SYSTEM, "findings"))
+        for offset, future in enumerate(futures):
+            path, source, digest, start, end, prompt = window[offset]
+            value = _await_leg(future, keep_deferred=False)
+            self.findings += _validated(value, path, start, end, source)
+            self.progress.accept(prompt, value)
+            self.coverage.append(_coverage_row(path, source, digest, start, end))
+        self.fresh_dispatched += admissible
+        if admissible < len(window):
+            # The window clipped on a ceiling: the admissible chunks above
+            # completed and accepted, the remainder is refused — the same
+            # point the serial loop would raise.
+            raise Deferred("model call or reserved output-token budget exhausted before full coverage")
+
+    def cascade_window(self, window: list[_Task], admissible: int) -> None:
+        from .exhaustive_core import Deferred, _RECON_SYSTEM, _SCREEN_SYSTEM
+
+        progress = self.progress
+        # Cascade window, phase one: dispatch every admissible screen leg.
+        screens = []
+        for offset in range(admissible):
+            progress.charge()
+            path, source, digest, start, end, prompt = window[offset]
+            screens.append(self.pool.submit(
+                _invoke, self._call_for(self.fresh_dispatched + offset), self.screen_route, prompt,
+                _SCREEN_SYSTEM, "flag"))
+        self.fresh_dispatched += admissible
+        # Phase two: consume the screens in coverage order. Clean verdicts
+        # ahead of the first flagged chunk accept immediately (nothing can
+        # precede them); flagged ones reserve-then-dispatch their deep leg
+        # into the same pool.
+        # A row is True (clean, accepted ahead of the first flag), None
+        # (clean but held behind a flag) or the deep leg's findings dict.
+        deeps: list[tuple[int, Future[dict[Any, Any]]]] = []
+        rows: list[dict[Any, Any] | Literal[True] | None] = [None] * admissible
+        for offset, future in enumerate(screens):
+            path, source, digest, start, end, prompt = window[offset]
+            verdict = _await_leg(future, keep_deferred=True)
+            if set(verdict) != {"flag"} or not isinstance(verdict["flag"], bool):
+                raise Deferred("model unavailable or returned unusable output: screen verdict is not a boolean flag")
+            if not verdict["flag"]:
+                if not deeps:
+                    rows[offset] = True
+                    progress.accept_screened(prompt, False, None)
+                    self.coverage.append(_coverage_row(path, source, digest, start, end))
+                continue
+            if not progress.admits(self.request, self.route, progress.value["attempts"]):
+                raise Deferred("model call or reserved output-token budget exhausted before full coverage")
+            progress.charge()
+            deeps.append((offset, self.pool.submit(
+                _invoke, self._call_for(self.fresh_dispatched), self.route, prompt, _RECON_SYSTEM, "findings")))
+            self.fresh_dispatched += 1
+        # Phase three: consume the deep legs in coverage order — findings
+        # and entries are held, never written here, so the window's accepts
+        # stay strictly in index order.
+        for offset, future in deeps:
+            rows[offset] = _await_leg(future, keep_deferred=True)
+        self._accept_cascade_rows(window, rows)
+
+    def _accept_cascade_rows(self, window: list[_Task],
+                             rows: list[dict[Any, Any] | Literal[True] | None]) -> None:
+        from .exhaustive_core import _validated
+
+        for offset in range(len(rows)):
+            path, source, digest, start, end, prompt = window[offset]
+            row = rows[offset]
+            if row is True:
+                continue  # already accepted ahead of the first flagged chunk
+            if row is not None:
+                self.findings += _validated(row, path, start, end, source)
+                self.progress.accept_screened(prompt, True, row)
+            else:
+                self.progress.accept_screened(prompt, False, None)
+            self.coverage.append(_coverage_row(path, source, digest, start, end))
 
 
 def _concurrent_pass(sources, request, route, screen_route, ledger, progress, caller, fake_queue):
@@ -211,7 +366,7 @@ def _concurrent_pass(sources, request, route, screen_route, ledger, progress, ca
     instrument, never portable evidence."""
     from concurrent.futures import ThreadPoolExecutor
 
-    from .exhaustive_core import Deferred, _RECON_SYSTEM, _SCREEN_SYSTEM, _recon_prompts, _validated
+    from .exhaustive_core import Deferred, _recon_prompts
 
     screened = screen_route is not None
     tasks = [
@@ -219,135 +374,22 @@ def _concurrent_pass(sources, request, route, screen_route, ledger, progress, ca
         for path, source, digest in sources
         for start, end, prompt in _recon_prompts(source, request["chunk_chars"], ledger, path, route, screen_route)
     ]
-    findings, coverage = [], []
-    # Covered prefix replays exactly like the serial loop: no calls, no charges.
-    for index, (path, source, digest, start, end, prompt) in enumerate(tasks):
-        entry = progress.cached(index, prompt, screened)
-        if entry is None:
-            break
-        if not screened or entry["flagged"]:
-            findings += _validated(entry["response"], path, start, end, source)
-        coverage.append({"path": path, "sha256": digest, "bytes": len(source.encode()),
-                         "start_line": start, "end_line": end})
-    fresh = len(coverage)
-    fresh_dispatched = 0
+    run = _ConcurrentPass(request, route, screen_route, progress, caller, fake_queue)
+    run.replay_prefix(tasks, screened)
     with ThreadPoolExecutor(max_workers=request["concurrency"]) as pool:
-        window_start = fresh
+        run.pool = pool
+        window_start = len(run.coverage)
         while window_start < len(tasks):
             window = tasks[window_start:window_start + request["concurrency"]]
-            admissible = 0
-            base = progress.value["attempts"]
-            for offset in range(len(window)):
-                if not progress.admits(request, route, base + offset):
-                    break
-                admissible += 1
+            admissible = run.admissible(window)
             if admissible == 0:
                 raise Deferred("model call or reserved output-token budget exhausted before full coverage")
-
-            def _fake(ordinal):
-                return _fake_call(fake_queue, ordinal) if fake_queue is not None else caller
-
-            if not screened:
-                futures = []
-                for offset in range(admissible):
-                    # Reserve-then-dispatch per task, in coverage order — the same
-                    # charge-before-call contract as the serial loop and the model
-                    # proxy (reservations are not refunded on failure).
-                    progress.charge()
-                    path, source, digest, start, end, prompt = window[offset]
-                    futures.append(pool.submit(
-                        _invoke, _fake(fresh_dispatched + offset), route, prompt, _RECON_SYSTEM, "findings"))
-                for offset, future in enumerate(futures):
-                    path, source, digest, start, end, prompt = window[offset]
-                    try:
-                        value = future.result()
-                    except Exception as exc:
-                        from .telemetry import TelemetryCustodyError
-                        from .writeguard import OutOfBoundsWrite
-                        if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
-                            raise
-                        raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
-                    findings += _validated(value, path, start, end, source)
-                    progress.accept(prompt, value)
-                    coverage.append({"path": path, "sha256": digest, "bytes": len(source.encode()),
-                                     "start_line": start, "end_line": end})
-                fresh_dispatched += admissible
-                window_start += admissible
-                if admissible < len(window):
-                    # The window clipped on a ceiling: the admissible chunks above
-                    # completed and accepted, the remainder is refused — the same
-                    # point the serial loop would raise.
-                    raise Deferred("model call or reserved output-token budget exhausted before full coverage")
-                continue
-
-            # Cascade window, phase one: dispatch every admissible screen leg.
-            screens = []
-            for offset in range(admissible):
-                progress.charge()
-                path, source, digest, start, end, prompt = window[offset]
-                screens.append(pool.submit(
-                    _invoke, _fake(fresh_dispatched + offset), screen_route, prompt, _SCREEN_SYSTEM, "flag"))
-            fresh_dispatched += admissible
-            # Phase two: consume the screens in coverage order. Clean verdicts
-            # ahead of the first flagged chunk accept immediately (nothing can
-            # precede them); flagged ones reserve-then-dispatch their deep leg
-            # into the same pool.
-            deeps, rows = [], [None] * admissible
-            for offset, future in enumerate(screens):
-                path, source, digest, start, end, prompt = window[offset]
-                try:
-                    verdict = future.result()
-                except Deferred:
-                    raise
-                except Exception as exc:
-                    from .telemetry import TelemetryCustodyError
-                    from .writeguard import OutOfBoundsWrite
-                    if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
-                        raise
-                    raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
-                if set(verdict) != {"flag"} or not isinstance(verdict["flag"], bool):
-                    raise Deferred("model unavailable or returned unusable output: screen verdict is not a boolean flag")
-                if not verdict["flag"]:
-                    if not deeps:
-                        rows[offset] = True
-                        progress.accept_screened(prompt, False, None)
-                        coverage.append({"path": path, "sha256": digest, "bytes": len(source.encode()),
-                                         "start_line": start, "end_line": end})
-                    continue
-                if not progress.admits(request, route, progress.value["attempts"]):
-                    raise Deferred("model call or reserved output-token budget exhausted before full coverage")
-                progress.charge()
-                deeps.append((offset, pool.submit(
-                    _invoke, _fake(fresh_dispatched), route, prompt, _RECON_SYSTEM, "findings")))
-                fresh_dispatched += 1
-            # Phase three: consume the deep legs in coverage order — findings
-            # and entries are held, never written here, so the window's accepts
-            # stay strictly in index order.
-            for offset, future in deeps:
-                try:
-                    rows[offset] = future.result()
-                except Deferred:
-                    raise
-                except Exception as exc:
-                    from .telemetry import TelemetryCustodyError
-                    from .writeguard import OutOfBoundsWrite
-                    if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
-                        raise
-                    raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
-            for offset in range(admissible):
-                path, source, digest, start, end, prompt = window[offset]
-                value = rows[offset]
-                if value is True:
-                    continue  # already accepted ahead of the first flagged chunk
-                if value is not None:
-                    findings += _validated(value, path, start, end, source)
-                    progress.accept_screened(prompt, True, value)
-                else:
-                    progress.accept_screened(prompt, False, None)
-                coverage.append({"path": path, "sha256": digest, "bytes": len(source.encode()),
-                                 "start_line": start, "end_line": end})
+            if screened:
+                run.cascade_window(window, admissible)
+            else:
+                run.plain_window(window, admissible)
             window_start += admissible
-    return findings, coverage
+    return run.findings, run.coverage
 
 
 def worker(request_path, caller=None):

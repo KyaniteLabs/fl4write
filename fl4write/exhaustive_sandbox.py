@@ -124,8 +124,10 @@ def _consume_prior_recovery(recovery: Path) -> None:
     recovery.unlink()
 
 
-def validate_runtime(image: str, *, require_model_proxy=False):
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image or ""):
+def validate_runtime(image: str | None, *, require_model_proxy=False):
+    # None (no --test-image selected) fails closed exactly like any
+    # non-digest image reference, before docker is ever invoked.
+    if image is None or not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise SandboxUnavailable("test image must be an immutable local image SHA-256")
     format_string = '{{.Id}} {{index .Config.Labels "org.fl4write.test-runtime"}}'
     expected = image + " 1"

@@ -143,45 +143,56 @@ def _valid_pending(value: Any) -> bool:
     count = value.get("finding_count")
     return not isinstance(count, bool) and isinstance(count, int) and count >= 0
 
-def _load_state(path: Path, identity: str) -> dict[str, Any]:
-    if not path.exists():
-        return _fresh_state(identity)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise Deferred(f"state unreadable; refusing unsafe recovery: {exc}") from exc
-    keys = {
-        "version",
-        "repo_identity",
-        "head",
-        "round",
-        "consecutive_green",
-        "green_baseline",
-        "green_baseline_head",
-        "green_sha",
-        "certified_sha",
-        "pending_round",
-        "ledger",
-    }
-    ints = (data.get("round"), data.get("consecutive_green")) if isinstance(data, dict) else ()
-    bad = (
+_STATE_KEYS = frozenset({
+    "version",
+    "repo_identity",
+    "head",
+    "round",
+    "consecutive_green",
+    "green_baseline",
+    "green_baseline_head",
+    "green_sha",
+    "certified_sha",
+    "pending_round",
+    "ledger",
+})
+
+
+def _bad_state_header(data: Any, identity: str) -> bool:
+    return (
         not isinstance(data, dict)
-        or set(data) != keys
+        or set(data) != _STATE_KEYS
         or data.get("version") != VERSION
         or data.get("repo_identity") != identity
         or data.get("head") is not None and not _valid_sha(data.get("head"))
-        or len(ints) != 2
+    )
+
+
+def _bad_state_counters(data: dict[str, Any]) -> bool:
+    ints = (data.get("round"), data.get("consecutive_green"))
+    return (
+        len(ints) != 2
         or any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in ints)
         or data.get("consecutive_green", 0) > GREEN_REQUIRED
         or not _valid_ledger(data.get("ledger"))
         or data.get("round") != len(data.get("ledger", []))
-        or not isinstance(data.get("green_baseline"), list)
+    )
+
+
+def _bad_state_baseline(data: dict[str, Any]) -> bool:
+    return (
+        not isinstance(data.get("green_baseline"), list)
         or any(not isinstance(item, str) or not item.strip() for item in data.get("green_baseline", []))
         or len(set(data.get("green_baseline", []))) != len(data.get("green_baseline", []))
-        or (data.get("green_baseline_head") is not None
-            and (not isinstance(data.get("green_baseline_head"), str)
-                 or not data.get("green_baseline_head").strip()))
-        or data.get("green_sha") is not None
+        or ((baseline_head := data.get("green_baseline_head")) is not None
+            and (not isinstance(baseline_head, str)
+                 or not baseline_head.strip()))
+    )
+
+
+def _bad_state_certification(data: dict[str, Any]) -> bool:
+    return (
+        data.get("green_sha") is not None
         and not _valid_sha(data.get("green_sha"))
         or not _valid_pending(data.get("pending_round"))
         or data.get("certified_sha") is not None
@@ -189,29 +200,33 @@ def _load_state(path: Path, identity: str) -> dict[str, Any]:
         or data.get("certified_sha") is not None
         and (data.get("consecutive_green") != GREEN_REQUIRED or data.get("green_sha") != data.get("certified_sha"))
     )
-    if bad:
-        raise Deferred("state shape, counters, or repository identity invalid")
+
+
+def _pending_blocks_green(data: dict[str, Any], pending: dict[str, Any]) -> bool:
+    """True when the pending recon carries active findings (no trailing green)."""
+    if data["certified_sha"] or data["consecutive_green"] == GREEN_REQUIRED:
+        raise Deferred("completed state cannot carry pending recon")
+    if pending.get("desk_adjudication") is True:
+        try:
+            paths = verify_bundle(pending.get("evidence_bundle"))
+            if json.loads(paths["desk-mode.json"].read_bytes()) != {"enabled": True}:
+                raise AdjudicationError("pending desk mode differs from sealed evidence")
+            active = verified_findings(pending, paths)
+        except (EvidenceError, AdjudicationError, OSError, ValueError, KeyError) as exc:
+            raise Deferred("pending desk evidence invalid") from exc
+        return "adjudication_sha256" in pending and bool(active)
+    return bool(pending["finding_count"])
+
+
+def _check_state_counters(data: dict[str, Any]) -> None:
     trailing = 0
     for row in reversed(data["ledger"]):
         if not row["green"] or row["reviewed_head"] != data["head"]:
             break
         trailing += 1
     pending = data["pending_round"]
-    if pending:
-        if data["certified_sha"] or data["consecutive_green"] == GREEN_REQUIRED:
-            raise Deferred("completed state cannot carry pending recon")
-        if pending.get("desk_adjudication") is True:
-            try:
-                paths = verify_bundle(pending.get("evidence_bundle"))
-                if json.loads(paths["desk-mode.json"].read_bytes()) != {"enabled": True}:
-                    raise AdjudicationError("pending desk mode differs from sealed evidence")
-                active = verified_findings(pending, paths)
-            except (EvidenceError, AdjudicationError, OSError, ValueError, KeyError) as exc:
-                raise Deferred("pending desk evidence invalid") from exc
-            if "adjudication_sha256" in pending and active:
-                trailing = 0
-        elif pending["finding_count"]:
-            trailing = 0
+    if pending and _pending_blocks_green(data, pending):
+        trailing = 0
     last_green = next((row for row in reversed(data["ledger"]) if row["green"]), None)
     baseline = last_green["test_ids"] if last_green else []
     baseline_head = last_green["reviewed_head"] if last_green else None
@@ -220,21 +235,40 @@ def _load_state(path: Path, identity: str) -> dict[str, Any]:
             or sorted(data["green_baseline"]) != sorted(baseline)
             or data.get("green_baseline_head") != baseline_head):
         raise Deferred("state counters disagree with verified ledger history")
+
+
+def _verify_round_evidence(row: dict[str, Any]) -> None:
+    paths = verify_bundle(row.get("evidence_bundle"))
+    manifest = json.loads(paths["manifest.json"].read_bytes())
+    if manifest.get("head") != row["reviewed_head"]:
+        raise EvidenceError("round archive does not match reviewed HEAD")
+    if json.loads(paths["selected-request.json"].read_bytes()) != {"sha256": row.get("request_sha256")}:
+        raise EvidenceError("round selected request does not match sealed evidence")
+    active = verified_findings(row, paths)
+    if row["green"]:
+        if row.get("tested_head") != row["reviewed_head"] or active:
+            raise EvidenceError("green round lacks matching tested HEAD or zero findings")
+        ids, green, digest = _junit(paths["full-suite.xml"])
+        if not green or sorted(ids) != sorted(row["test_ids"]) or digest != row["junit_sha256"]:
+            raise EvidenceError("green round disagrees with its full-suite evidence")
+
+
+def _load_state(path: Path, identity: str) -> dict[str, Any]:
+    if not path.exists():
+        return _fresh_state(identity)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise Deferred(f"state unreadable; refusing unsafe recovery: {exc}") from exc
+    if (_bad_state_header(data, identity)
+            or _bad_state_counters(data)
+            or _bad_state_baseline(data)
+            or _bad_state_certification(data)):
+        raise Deferred("state shape, counters, or repository identity invalid")
+    _check_state_counters(data)
     try:
         for row in data["ledger"]:
-            paths = verify_bundle(row.get("evidence_bundle"))
-            manifest = json.loads(paths["manifest.json"].read_bytes())
-            if manifest.get("head") != row["reviewed_head"]:
-                raise EvidenceError("round archive does not match reviewed HEAD")
-            if json.loads(paths["selected-request.json"].read_bytes()) != {"sha256": row.get("request_sha256")}:
-                raise EvidenceError("round selected request does not match sealed evidence")
-            active = verified_findings(row, paths)
-            if row["green"]:
-                if row.get("tested_head") != row["reviewed_head"] or active:
-                    raise EvidenceError("green round lacks matching tested HEAD or zero findings")
-                ids, green, digest = _junit(paths["full-suite.xml"])
-                if not green or sorted(ids) != sorted(row["test_ids"]) or digest != row["junit_sha256"]:
-                    raise EvidenceError("green round disagrees with its full-suite evidence")
+            _verify_round_evidence(row)
     except (EvidenceError, AdjudicationError, NonGreen, OSError, ValueError, KeyError) as exc:
         raise Deferred(f"round evidence invalid: {exc}") from exc
     return data
@@ -324,20 +358,21 @@ def _validated(value: Any, path: str, start: int, end: int, source: str):
         # self-corrected to the line that actually carries the quote. Fabricated
         # content still fails everywhere and stays fatal.
         ev = evidence.strip() if isinstance(evidence, str) else ""
+        claimed: int = line  # validated positive int above; fixed for _ground
 
         def _ground(lo: int, hi: int) -> int | None:
             hi = min(hi, len(lines))
             lo = max(1, lo)
-            if ev and (ev in lines[line - 1] or ev in lines[line - 1].strip()):
-                return line
-            for probe in range(max(lo, line - 2), min(hi, line + 3)):
+            if ev and (ev in lines[claimed - 1] or ev in lines[claimed - 1].strip()):
+                return claimed
+            for probe in range(max(lo, claimed - 2), min(hi, claimed + 3)):
                 if ev and (ev in lines[probe - 1] or ev in lines[probe - 1].strip()):
                     return probe
             for k in range(1, 4):
-                top = min(hi, line + k)
-                window = "\n".join(source_line.strip() for source_line in lines[line - 1:top])
+                top = min(hi, claimed + k)
+                window = "\n".join(source_line.strip() for source_line in lines[claimed - 1:top])
                 if ev and ev in window:
-                    return line
+                    return claimed
             return None
 
         grounded_line = _ground(start, end)
@@ -361,7 +396,8 @@ def _validated(value: Any, path: str, start: int, end: int, source: str):
                 f"actual={redact_credentials(lines[line - 1])[:70]!r}"
             )
         line = grounded_line
-        clean = {str(k): scrub.redact_credentials(scrub.scrub(str(v))) for k, v in row.items()}
+        clean: dict[str, str | int] = {
+            str(k): scrub.redact_credentials(scrub.scrub(str(v))) for k, v in row.items()}
         # This is the already-grounded internal file identity, used by repair
         # and evidence replay. Presentation text remains sanitized; the public
         # ledger's allowlisted DTO excludes findings and source paths.

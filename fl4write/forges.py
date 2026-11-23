@@ -165,6 +165,7 @@ class ForgeAdapter:
                     # not leak JSONDecodeError past the boundaries
                     raise ForgeError(f"{self.name} {method} {path}: non-JSON response") from exc
         except urllib.error.HTTPError as exc:
+            exc.close()  # release the failed response's connection (chained cause keeps exc alive)
             if method == "GET" and _retry and exc.code in _RETRYABLE_HTTP:
                 time.sleep(_throttle_wait(exc))
                 return self._call(method, path, payload, _retry=False)
@@ -197,6 +198,7 @@ class ForgeAdapter:
             with _urlopen(req, timeout=30) as resp:
                 return _bounded_read(resp, self.name, method, path).decode()
         except urllib.error.HTTPError as exc:
+            exc.close()  # release the failed response's connection (chained cause keeps exc alive)
             if method == "GET" and _retry and exc.code in _RETRYABLE_HTTP:
                 time.sleep(_throttle_wait(exc))
                 return self._call_text(method, path, _retry=False)
@@ -223,6 +225,8 @@ class ForgeAdapter:
         raise NotImplementedError
 
     bot_login: str = "fl4write[bot]"
+    # set by the open/merged PR listings: rows dropped as malformed
+    _pr_rows_dropped: int
 
     def _paginated(
         self,
@@ -260,10 +264,11 @@ class ForgeAdapter:
                     else None
                     for r in batch
                 ]
+                stamps = [ts for ts in updated if ts is not None]
                 if (
-                    all(ts is not None for ts in updated)
-                    and all(updated[i] >= updated[i + 1] for i in range(len(updated) - 1))
-                    and updated[-1] < stop_before
+                    len(stamps) == len(updated)
+                    and all(stamps[i] >= stamps[i + 1] for i in range(len(stamps) - 1))
+                    and stamps[-1] < stop_before
                 ):
                     break
         else:
@@ -372,7 +377,7 @@ class ForgeAdapter:
         # never False — the ci_watch contract keeps findings on None
         return None
 
-    def check_annotations(self, repo: str, check_run_id: int) -> list[dict] | None:
+    def check_annotations(self, repo: str, check_run_id: int | str) -> list[dict] | None:
         """Annotations for one check-run: [{path, start_line, message, level}]."""
         try:
             rows = self._paginated(f"/repos/{repo}/check-runs/{check_run_id}/annotations", page_size=50)
@@ -406,57 +411,8 @@ class ForgeAdapter:
         """([(path, size_bytes), ...], truncated) for the default-branch HEAD,
         or None when unqueryable. One recursive git-trees call; `truncated`
         flags GitHub's 100k-entry/7MB cap — the caller must ALERT on it."""
-        try:
-            from urllib.parse import quote
-
-            repo_info = self._call("GET", f"/repos/{repo}")
-            if not isinstance(repo_info, dict):
-                return None  # F8-003: intermediate envelope validated
-            # F10-D004: the branch must be a real string — a truthy non-string
-            # default_branch reached urllib.parse.quote as a raw TypeError
-            branch = repo_info.get("default_branch")
-            if not isinstance(branch, str) or not branch:
-                branch = "main"
-            # MECE round-4 (M3 F4-D07): quote branch names containing path
-            # chars (e.g. 'release/1.x' default branches) in URL paths
-            head = self._call("GET", f"/repos/{repo}/commits/{quote(branch, safe='')}")
-            if not isinstance(head, dict):
-                return None  # F8-003: commit envelope validated
-            sha = head.get("sha")
-            # Round-4 hunt: non-string SHAs flowed into URLs/anchors.
-            if not isinstance(sha, str) or not sha:
-                return None
-            tree = self._call("GET", f"/repos/{repo}/git/trees/{sha}?recursive=1")
-            if not isinstance(tree, dict) or not isinstance(tree.get("tree"), list):
-                # F6-309: response-level shape validation
-                raise ForgeError(f"{self.name} tree response shape drift on {repo}")
-            # MECE round-5 (luna F5-002): malformed (non-object) tree entries
-            # must degrade — never AttributeError past the adapter into the
-            # cycle. F6-309: sizes coerce-or-drop per row.
-            files = []
-            listing_truncated = bool(tree.get("truncated"))
-            for e in tree.get("tree") or []:
-                if not isinstance(e, dict):
-                    # F14-D009: garbage rows are invisible files — the
-                    # listing is untrustworthy, mark truncated
-                    listing_truncated = True
-                    continue
-                if e.get("type") != "blob":
-                    continue
-                # F11-001 (round 11, terra DOM-D, reopened F10-C003): rows must
-                # NOT be coerced into validity — {path:0,size:true} used to
-                # become ('',1) and let a malformed listing certify COMPLETE.
-                path = e.get("path")
-                size = e.get("size")
-                if not isinstance(path, str) or not path \
-                        or isinstance(size, bool) or not isinstance(size, int) \
-                        or size < 0:
-                    listing_truncated = True  # malformed row = untrustworthy
-                    continue
-                files.append((path, size))
-            return files, listing_truncated
-        except ForgeError:
-            return None
+        from .forges_listing import recursive_tree_files
+        return recursive_tree_files(self, repo)
 
     def get_file(self, repo: str, path: str, ref: str) -> str | None:
         """File content at an exact ref, or None when unfetchable. Refuses
@@ -512,12 +468,13 @@ class ForgeAdapter:
         n = p.get("number")
         if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
             return None
-        head = p.get("head") if isinstance(p.get("head"), dict) else None
+        head_raw, user_raw = p.get("head"), p.get("user")
+        head = head_raw if isinstance(head_raw, dict) else None
         head_sha = head.get("sha") if head else None
         title, body = p.get("title"), p.get("body")
-        user = p.get("user") if isinstance(p.get("user"), dict) else {}
+        user = user_raw if isinstance(user_raw, dict) else {}
         login = user.get("login")
-        if not isinstance(head_sha, str) or not head_sha \
+        if head is None or not isinstance(head_sha, str) or not head_sha \
                 or not isinstance(title, (str, type(None))) \
                 or not isinstance(body, (str, type(None))) \
                 or not isinstance(login, (str, type(None))):
@@ -589,7 +546,7 @@ class GitHubAdapter(ForgeAdapter):
             data = self._paginated(path, page_size=50, stop_before=since)
         else:
             data = self._paginated(path, page_size=50)
-        prs = []
+        dated: list[tuple[datetime, PullRequest]] = []
         self._pr_rows_dropped = 0
         for p in data:
             if not isinstance(p, dict):  # F7-D004: row guard
@@ -616,8 +573,11 @@ class GitHubAdapter(ForgeAdapter):
                 log.warning(_log_row(self.name, "merged-pr row malformed (skipped)", p))
                 self._pr_rows_dropped += 1
                 continue
-            prs.append(pr)
-        prs.sort(key=lambda pr: _parse_iso(pr.merged_at))  # oldest instant first
+            dated.append((merged, pr))
+        # oldest instant first (stable: same-instant rows keep listing order);
+        # merged is _parse_iso(pr.merged_at), already validated non-None
+        dated.sort(key=lambda row: row[0])
+        prs = [pr for _, pr in dated]
         # F14-D007: malformed rows were discarded — the enumeration is
         # INCOMPLETE; returning a filtered list as complete lets the engine
         # prune live state or advance watermarks past unseen rows
@@ -640,26 +600,25 @@ class GitHubAdapter(ForgeAdapter):
             cid = c.get("id")
             cbody = c.get("body")
             cuser = c.get("user")
+            clogin = cuser.get("login") if isinstance(cuser, dict) else None
             # F14-D008: an OWN marked comment with an unusable id is
             # UNCERTAIN, never absence — the engine used to create a duplicate
-            if isinstance(cbody, str) and isinstance(cuser, dict) \
-                    and isinstance(cuser.get("login"), str) \
+            if isinstance(cbody, str) and isinstance(clogin, str) \
                     and any(prefix in cbody for prefix in renderer.LEGACY_MARKER_PREFIXES) \
-                    and is_own_identity(cuser.get("login"), self.bot_login) \
+                    and is_own_identity(clogin, self.bot_login) \
                     and (isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0):
                 raise ForgeError(
                     f"{self.name} comment on {repo}#{number}: own marker with "
                     "unusable id — refusing (at-most-once)")
             if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0 \
                     or not isinstance(cbody, str) \
-                    or not isinstance(cuser, dict) \
-                    or not isinstance(cuser.get("login"), str):
+                    or not isinstance(clogin, str):
                 # F7-D005: rows need usable identity fields before marker
                 # matching — malformed forge content never escapes
                 log.warning(_log_row(self.name, "comment row malformed (skipped)", c))
                 continue
             body = cbody
-            author = cuser.get("login").lower()
+            author = clogin.lower()
             # Marker substring alone is hijackable by any commenter (review
             # finding 2): require BOTH marker and our own authorship.
             if any(prefix in body for prefix in renderer.LEGACY_MARKER_PREFIXES) and is_own_identity(
@@ -786,112 +745,16 @@ class ForgejoAdapter(ForgeAdapter):
     page_size_param = "limit"
 
     def list_open_prs(self, repo: str) -> list[PullRequest]:
-        data = self._paginated(f"/repos/{repo}/pulls?state=open", page_size=50)
-        prs = []
-        self._pr_rows_dropped = 0
-        for p in data:
-            if not isinstance(p, dict):  # F7-D004: row guard
-                self._pr_rows_dropped = getattr(self, "_pr_rows_dropped", 0) + 1
-                continue
-            pr = self._row_pr(repo, p)
-            if pr is None:
-                log.warning(_log_row(self.name, "open-pr row malformed (skipped)", p))
-                self._pr_rows_dropped += 1
-                continue
-            prs.append(pr)
-        # F14-D007: malformed rows were discarded — the enumeration is
-        # INCOMPLETE; returning a filtered list as complete lets the engine
-        # prune live state or advance watermarks past unseen rows
-        if getattr(self, "_pr_rows_dropped", 0):
-            raise ForgeError(
-                f"{self.name} list_open_prs on {repo}: listing incomplete "
-                f"({self._pr_rows_dropped} malformed row(s) dropped)")
-        return prs
+        from .forges_listing import forgejo_open_prs
+        return forgejo_open_prs(self, repo)
 
     def list_merged_prs(self, repo: str, since_iso: str) -> list[PullRequest]:
-        # Forgejo/Gitea: closed pulls carry `merged` + `merged_at`;
-        # sort=recentupdate returns newest updated_at first so _paginated
-        # stops cleanly past since instead of tripping the 10-page cap on
-        # high-history repos (e.g. KyaniteLabs/liminal).
-        since = _parse_iso(since_iso)
-        path = f"/repos/{repo}/pulls?state=closed&sort=recentupdate"
-        if since is not None and getattr(self._paginated, "__func__", None) is ForgeAdapter._paginated:
-            data = self._paginated(path, page_size=50, stop_before=since)
-        else:
-            data = self._paginated(path, page_size=50)
-        prs = []
-        self._pr_rows_dropped = 0
-        for p in data:
-            if not isinstance(p, dict):  # F8-004: per-row guard like GitHub
-                self._pr_rows_dropped = getattr(self, "_pr_rows_dropped", 0) + 1
-                continue
-            merged_raw = p.get("merged_at")
-            if (not isinstance(merged_raw, str) or not merged_raw
-                    or p.get("merged") is not True):
-                continue  # F11-003: truthy 'merged' strings are not merges
-            merged = _parse_iso(merged_raw)
-            if merged is None:
-                # F11-003: an unparseable timestamp is not a merge event
-                log.warning(_log_row(self.name, "merged-pr row malformed (skipped)", p))
-                continue
-            # STRICT less-than: PRs merged in the SAME second as the watermark
-            # stay visible. Bulk waves merge same-second; if the per-cycle cap
-            # splits such a pair, the deferred sibling must remain listable —
-            # already-terminal ones are skipped free by the head-SHA guard.
-            if since is not None and merged is not None and merged < since:
-                continue
-            pr = self._row_pr(repo, p)
-            if pr is None:
-                log.warning(_log_row(self.name, "merged-pr row malformed (skipped)", p))
-                self._pr_rows_dropped += 1
-                continue
-            prs.append(pr)
-        prs.sort(key=lambda pr: _parse_iso(pr.merged_at))
-        # F14-D007: malformed rows were discarded — the enumeration is
-        # INCOMPLETE; returning a filtered list as complete lets the engine
-        # prune live state or advance watermarks past unseen rows
-        if getattr(self, "_pr_rows_dropped", 0):
-            raise ForgeError(
-                f"{self.name} list_merged_prs on {repo}: listing incomplete "
-                f"({self._pr_rows_dropped} malformed row(s) dropped)")
-        return prs
+        from .forges_listing import forgejo_merged_prs
+        return forgejo_merged_prs(self, repo, since_iso)
 
     def get_persistent_comment(self, repo: str, number: int) -> tuple[int, str] | None:
-        # max_pages=100 (MECE round-4 M3 F4-D01): see GitHub variant — a
-        # persistent comment past page 10 must stay findable, never double-post
-        for c in self._paginated(
-            f"/repos/{repo}/issues/{number}/comments", page_size=50, max_pages=100
-        ):
-            if not isinstance(c, dict):  # F6-312: row-shape guard
-                continue
-            cid = c.get("id")
-            cbody = c.get("body")
-            cuser = c.get("user")
-            # F14-D008: an OWN marked comment with an unusable id is
-            # UNCERTAIN, never absence — the engine used to create a duplicate
-            if isinstance(cbody, str) and isinstance(cuser, dict) \
-                    and isinstance(cuser.get("login"), str) \
-                    and any(prefix in cbody for prefix in renderer.LEGACY_MARKER_PREFIXES) \
-                    and is_own_identity(cuser.get("login"), self.bot_login) \
-                    and (isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0):
-                raise ForgeError(
-                    f"{self.name} comment on {repo}#{number}: own marker with "
-                    "unusable id — refusing (at-most-once)")
-            if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0 \
-                    or not isinstance(cbody, str) \
-                    or not isinstance(cuser, dict) \
-                    or not isinstance(cuser.get("login"), str):
-                # F7-D005: rows need usable identity fields before marker
-                # matching — malformed forge content never escapes
-                log.warning(_log_row(self.name, "comment row malformed (skipped)", c))
-                continue
-            body = cbody
-            author = cuser.get("login").lower()
-            if any(prefix in body for prefix in renderer.LEGACY_MARKER_PREFIXES) and is_own_identity(
-                author, self.bot_login
-            ):
-                return cid, body
-        return None
+        from .forges_listing import forgejo_persistent_comment
+        return forgejo_persistent_comment(self, repo, number)
 
     def create_comment(self, repo: str, number: int, body: str) -> int:
         resp = self._call("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
@@ -931,137 +794,11 @@ class ForgejoAdapter(ForgeAdapter):
 
     def list_tree_files(self, repo: str) -> tuple[list[tuple[str, int]], bool] | None:
         """Forgejo variant: Gitea's ?recursive=true TRUNCATES at 1000 entries
-        (live-caught on KyaniteLabs/liminal: 862 of a much larger tree) and
-        Gitea accepts a branch NAME in the trees path — so walk manually:
-        root non-recursive, then per-subtree descent. Complete at any size."""
-        try:
-            from urllib.parse import quote
-
-            repo_info = self._call("GET", f"/repos/{repo}")
-            if not isinstance(repo_info, dict):
-                # F7-D003: the repo envelope is an intermediate contract too
-                return None
-            # F10-D004: typed default_branch (non-string truthy = main)
-            branch = repo_info.get("default_branch")
-            if not isinstance(branch, str) or not branch:
-                branch = "main"
-            # MECE round-4 (M3 F4-D07): a default branch containing '/' or
-            # other path chars must not corrupt the trees URL — quote the name
-            branch_q = quote(branch, safe="")
-            out: list[tuple[str, int]] = []
-            truncated = False
-            fetch_budget = 2000  # F6-311: bounded API walk
-
-            def add_blob(e: dict, prefix: str) -> None:
-                nonlocal truncated
-                # F7-D003: one coerce-or-drop helper for EVERY blob row (root
-                # and subtree) — nonnumeric sizes never ValueError a cycle.
-                # F11-001: rows are validated BEFORE coercion — a malformed
-                # row marks the listing truncated (completion-blocked), it
-                # never masquerades as a valid (path, size) pair.
-                if len(out) >= 500_000:
-                    truncated = True
-                    return
-                path = e.get("path")
-                size = e.get("size")
-                if not isinstance(path, str) or not path \
-                        or isinstance(size, bool) or not isinstance(size, int) \
-                        or size < 0:
-                    truncated = True
-                    return
-                out.append((prefix + path, size))
-
-            root = self._call("GET", f"/repos/{repo}/git/trees/{branch_q}")
-            if not isinstance(root, dict) or not isinstance(root.get("tree"), list):
-                # F6-310: malformed/truncated ROOT response -> truncated,
-                # never a silent partial tree
-                return out, True
-            if root.get("truncated"):
-                truncated = True
-
-            # F7-D001: iterative worklist — deep acyclic trees used to hit
-            # Python's recursion limit before the old call guard fired.
-            # F7-D002: cycle detection is ANCESTRY-only (explicit frames keep
-            # every open ancestor on_stack) — a content-addressed subtree
-            # shared by two prefixes is legitimate and replays from the cache
-            # under every prefix; only an ancestor reference truncates.
-            tree_cache: dict[str, list] = {}
-            _push_budget = 200_000
-            on_stack: set[str] = set()
-            stack: list[tuple[str, str, list]] = []  # (sha, prefix, entries)
-
-            def entries_of(sha: str) -> list:
-                nonlocal truncated, fetch_budget
-                if sha in tree_cache:
-                    return tree_cache[sha]
-                if fetch_budget <= 0:
-                    truncated = True
-                    return []
-                t = self._call("GET", f"/repos/{repo}/git/trees/{sha}")
-                fetch_budget -= 1
-                if not isinstance(t, dict) or not isinstance(t.get("tree"), list):
-                    truncated = True
-                    tree_cache[sha] = []
-                    return []
-                if t.get("truncated"):
-                    truncated = True
-                # F14-D009: keep RAW rows — a premature dict-filter here hid
-                # garbage from the row guards below (which mark truncated)
-                tree_cache[sha] = list(t.get("tree") or [])
-                return tree_cache[sha]
-
-            def push_task(sha: str, prefix: str) -> None:
-                nonlocal _push_budget, truncated
-                if sha in on_stack:
-                    truncated = True  # ancestry cycle
-                    return
-                if _push_budget <= 0:
-                    truncated = True
-                    return
-                _push_budget -= 1
-                stack.append((sha, prefix, entries_of(sha)))
-
-            for e in root.get("tree") or []:
-                if not isinstance(e, dict):
-                    truncated = True  # F13-D002: garbage root rows
-                    continue
-                if e.get("type") == "blob":
-                    add_blob(e, "")
-                elif e.get("type") == "tree":
-                    # F12-D001: a subtree row without a usable sha hides every
-                    # file beneath it — drop it ONLY with a truncation mark
-                    sha = e.get("sha")
-                    tpath = e.get("path")
-                    if not isinstance(sha, str) or not sha or not isinstance(tpath, str) or not tpath:
-                        truncated = True
-                        continue
-                    push_task(sha, tpath + "/")
-            while stack:
-                item = stack.pop()
-                if item[0] == "\x00exit":
-                    # F8-002: ancestors stay on_stack until ALL descendants
-                    # finished (EXIT marker below the children we pushed)
-                    on_stack.discard(item[1])
-                    continue
-                sha, prefix, entries = item
-                on_stack.add(sha)
-                stack.append(("\x00exit", sha))
-                for e in entries:
-                    if not isinstance(e, dict):
-                        truncated = True  # F13-D002: garbage descendant rows
-                        continue
-                    if e.get("type") == "blob":
-                        add_blob(e, prefix)
-                    elif e.get("type") == "tree":
-                        sha = e.get("sha")
-                        tpath = e.get("path")
-                        if not isinstance(sha, str) or not sha or not isinstance(tpath, str) or not tpath:
-                            truncated = True  # F12-D001: subtree w/o a sha or path
-                            continue
-                        push_task(sha, prefix + tpath + "/")
-            return out, truncated
-        except ForgeError:
-            return None
+        and accepts a branch NAME in the trees path — so walk manually (root
+        non-recursive, then per-subtree descent). Complete at any size; see
+        forges_listing.forgejo_tree_files."""
+        from .forges_listing import forgejo_tree_files
+        return forgejo_tree_files(self, repo)
 
     def open_issue(self, repo: str, title: str, body: str) -> int | None:
         try:

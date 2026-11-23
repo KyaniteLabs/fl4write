@@ -2,17 +2,19 @@
 from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 
 from .model_proxy import ModelProxy, ProxyError
 
 
 class RoundBudget:
-    def __init__(self, path, request_sha, max_calls, max_tokens):
+    def __init__(self, path: Path, request_sha: str, max_calls: int, max_tokens: int) -> None:
         if (not isinstance(request_sha, str) or not request_sha
                 or type(max_calls) is not int or max_calls <= 0
                 or type(max_tokens) is not int or max_tokens <= 0):
             raise ProxyError("round budget parameters are invalid")
         self.path = path
+        self.max_calls, self.max_output_tokens = max_calls, max_tokens
         self.identity = {"version": 1, "request_sha256": request_sha,
                          "max_calls": max_calls, "max_output_tokens": max_tokens}
         self.usage = {"calls": 0, "reserved_output_tokens": 0}
@@ -29,15 +31,15 @@ class RoundBudget:
             except (OSError, ValueError, TypeError) as exc:
                 raise ProxyError("round budget cannot be recovered") from exc
 
-    def reserve(self, tokens):
+    def reserve(self, tokens: int) -> None:
         # Called under the proxy lock; the enclosing loop owns the repository lock.
         if type(tokens) is not int or tokens < 0:
             raise ProxyError("reserved output tokens must be a nonnegative integer")
         from .exhaustive_core import _atomic_json
         usage = {"calls": self.usage["calls"] + 1,
                  "reserved_output_tokens": self.usage["reserved_output_tokens"] + tokens}
-        if (usage["calls"] > self.identity["max_calls"]
-                or usage["reserved_output_tokens"] > self.identity["max_output_tokens"]):
+        if (usage["calls"] > self.max_calls
+                or usage["reserved_output_tokens"] > self.max_output_tokens):
             raise ProxyError("whole-round model budget exhausted")
         _atomic_json(self.path, {"identity": self.identity, "usage": usage})
         self.usage.update(usage)

@@ -2,9 +2,11 @@ name: Mutation
 # Advisory Layer 2 lane: measures whether the tests actually detect injected
 # defects in the gatekeeper (fl4write/gatekeeper.py) — the filter that
 # decides which findings get posted across the fleet. Not a required check
-# (~2 min clean); the run goes red if the mutation score drops below 94%
-# (baseline 96.9% = killed/(killed+survived+timeout), the formula below), so a weakening of the tests is visible
-# without blocking merges.
+# (~1 min clean); the run goes red if the mutation score drops below 99%
+# (baseline 99.7% = 376 killed, 0 survived, 1 timeout on 2026-11-23, after the
+# lane-A secret-protection tests joined the selection; formula below), so a weakening of the tests is visible
+# without blocking merges. A red nightly run opens (or updates) a tracking issue
+# and the next green run closes it — the lane once failed 13 nights unnoticed.
 on:
   schedule:
     - cron: "53 1 * * *"
@@ -12,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.sha }}
@@ -35,8 +38,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Install deps and pinned mutmut
-        run: python3 -m pip install --no-cache-dir -e ".[dev]" mutmut==3.8.1
-      - name: Mutation score of the gatekeeper (break below 94%)
+        run: python3 -m pip install --no-cache-dir -c constraints/dev.txt -e ".[dev]" mutmut==3.8.1
+      - name: Mutation score of the gatekeeper (break below 99%)
         run: |
           mutmut run
           mutmut export-cicd-stats
@@ -50,7 +53,7 @@ jobs:
           score = 100.0 * killed / decided if decided else 0.0
           print(f"gate evidence: mutation score {score:.1f}% "
                 f"({killed} killed, {survived} survived, {timeout} timeout)")
-          assert score >= 94.0, f"mutation score {score:.1f}% is below the 94% floor"
+          assert score >= 99.0, f"mutation score {score:.1f}% is below the 99% floor"
           PY
       - name: Retain the mutation stats
         if: ${{ always() }}
@@ -60,3 +63,21 @@ jobs:
           path: mutants/mutmut-cicd-stats.json
           if-no-files-found: warn
           retention-days: 30
+      - name: Open/update tracking issue (red mutation lane)
+        if: ${{ failure() && github.event_name == 'schedule' }}
+        env:
+          CI_ISSUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          python3 tools/ci-failure-issue.py fail --api "$API" --repo "$REPO" --title "Mutation lane red: mutation-score" --body "Nightly mutation-score failed: $RUN_URL"
+      - name: Resolve tracking issue (green mutation lane)
+        if: ${{ success() && github.event_name == 'schedule' }}
+        env:
+          CI_ISSUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          python3 tools/ci-failure-issue.py resolve --api "$API" --repo "$REPO" --title "Mutation lane red: mutation-score" --body "Nightly mutation-score is green again: $RUN_URL"

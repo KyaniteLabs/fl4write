@@ -1,0 +1,54 @@
+# Pinned dev/CI dependency tree (all Python >= 3.11). CI installs with: pip install -c constraints/dev.txt -e ".[dev]"
+# Regenerate after changing pyproject deps: uv pip compile pyproject.toml --extra dev --universal --python-version 3.11 --no-header -o constraints/dev.txt
+annotated-types==0.8.0
+    # via pydantic
+cffi==2.1.1 ; platform_python_implementation != 'PyPy'
+    # via cryptography
+colorama==0.4.6 ; sys_platform == 'win32'
+    # via pytest
+cryptography==50.0.2
+    # via pyjwt
+execnet==2.1.2
+    # via pytest-xdist
+iniconfig==2.3.1
+    # via pytest
+mypy==1.18.2
+    # via fl4write (pyproject.toml)
+mypy-extensions==1.2.0
+    # via mypy
+packaging==26.3
+    # via pytest
+pathspec==1.1.1
+    # via mypy
+pluggy==1.7.0
+    # via pytest
+pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
+    # via cffi
+pydantic==2.14.4
+    # via fl4write (pyproject.toml)
+pydantic-core==2.50.5
+    # via pydantic
+pygments==2.21.0
+    # via pytest
+pyjwt==2.15.1
+    # via fl4write (pyproject.toml)
+pytest==9.2.0
+    # via
+    #   fl4write (pyproject.toml)
+    #   pytest-xdist
+pytest-xdist==3.8.0
+    # via fl4write (pyproject.toml)
+pyyaml==6.0.4
+    # via fl4write (pyproject.toml)
+ruff==0.16.5
+    # via fl4write (pyproject.toml)
+types-pyyaml==6.0.12.20261122
+    # via fl4write (pyproject.toml)
+typing-extensions==4.16.0
+    # via
+    #   mypy
+    #   pydantic
+    #   pydantic-core
+    #   typing-inspection
+typing-inspection==0.4.5
+    # via pydantic

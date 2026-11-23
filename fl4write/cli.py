@@ -21,7 +21,7 @@ import time
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from . import scrub, writeguard
 from .config import assert_credential_endpoints_trusted, load_config
@@ -233,32 +233,52 @@ def _cycle_budget_s() -> int | None:
     return budget_s
 
 
-def main() -> int:
-    _install_sigterm_handler()
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    unknown = _unknown_flags(sys.argv)
+def _parse_argv(argv: list[str]) -> tuple[str, bool, bool, bool, bool] | None:
+    """Typo guard + positional contract. None = refuse (message printed,
+    caller exits 2). Returns (config_path, live, run_fixes, run_issues, omni)."""
+    unknown = _unknown_flags(argv)
     if unknown:
         print(f"unknown flag(s): {', '.join(unknown)} — refusing to run (typo guard)",
               file=sys.stderr)
-        return 2
-    if len(sys.argv) < 2:
+        return None
+    if len(argv) < 2:
         print("usage: python3 -m fl4write.cli <config.yaml> [--live] [--fixes] [--issues] [--omni]", file=sys.stderr)
-        return 2
-    live = "--live" in sys.argv
-    run_fixes = "--fixes" in sys.argv
-    run_issues = "--issues" in sys.argv
+        return None
     # MECE round-2 (glm F2-107): the config path may appear after flags —
     # take the first NON-flag argument instead of blind argv[1]. F10-D007
     # (luna-max DOM-D): EXACTLY one positional is the contract — extra
     # positionals were silently ignored, so a typo'd invocation ran a valid
     # config while discarding the mistake
-    positionals = [a for a in sys.argv[1:] if not _is_flag_token(a)]
+    positionals = [a for a in argv[1:] if not _is_flag_token(a)]
     if len(positionals) != 1:
         print(f"expected exactly ONE config path, got {len(positionals)} "
               f"positional argument(s) — refusing to run (typo guard)",
               file=sys.stderr)
-        return 2
-    config_path = positionals[0]
+        return None
+    return (positionals[0], "--live" in argv, "--fixes" in argv,
+            "--issues" in argv, "--omni" in argv)
+
+
+def _config_error_detail(exc: Exception) -> list[str]:
+    """F13-D005: validation errors embed INPUT VALUES — a secret-bearing
+    extra field used to print its value verbatim. Surface only field
+    locations and error types; full detail goes to the log."""
+    _detail = []
+    _errs = getattr(exc, "errors", None)
+    if callable(_errs):
+        try:
+            for _e in _errs():
+                _loc = ".".join(str(x) for x in _e.get("loc", ()))
+                _detail.append(f"{_loc or '?'}:{_e.get('type', 'invalid')}")
+        except Exception:  # noqa: BLE001
+            _detail = []
+    if not _detail:
+        _detail = [type(exc).__name__]
+    return _detail
+
+
+def _load_config_or_report(config_path: str) -> Any | None:
+    """None = config error already reported (caller exits 2)."""
     try:
         # F8-005: a missing/unreadable/malformed config is a concise CLI
         # error with exit 2 — never an uncaught traceback
@@ -266,28 +286,19 @@ def main() -> int:
         if os.environ.get("FL4WRITE_TRUSTED_MODEL_ENDPOINTS") is not None:
             assert_credential_endpoints_trusted(config, source=str(config_path))
     except Exception as exc:  # noqa: BLE001 — fail loudly but readably
-        # F13-D005: validation errors embed INPUT VALUES — a secret-bearing
-        # extra field used to print its value verbatim. Surface only field
-        # locations and error types; full detail goes to the log.
-        _detail = []
-        _errs = getattr(exc, "errors", None)
-        if callable(_errs):
-            try:
-                for _e in _errs():
-                    _loc = ".".join(str(x) for x in _e.get("loc", ()))
-                    _detail.append(f"{_loc or '?'}:{_e.get('type', 'invalid')}")
-            except Exception:  # noqa: BLE001
-                _detail = []
-        if not _detail:
-            _detail = [type(exc).__name__]
+        _detail = _config_error_detail(exc)
         # F14-D002: NEVER log the raw exception — pydantic embeds the
         # input_value (a secret-bearing field printed its value verbatim)
         log.error("config load failed for %s: fields=%s", config_path,
                   "; ".join(_detail)[:200])
         print(f"config error: {'; '.join(_detail)[:200]} — see log for detail",
               file=sys.stderr)
-        return 2
-    if "--omni" in sys.argv:
+        return None
+    return config
+
+
+def _apply_flag_overrides(config: Any, *, live: bool, omni: bool) -> Any:
+    if omni:
         # One-shot prelaunch kick: a NORMAL run_cycle (CycleLock, deadline,
         # one-state-owner all preserved) with the per-cycle file cap raised —
         # repeated capped cycles under the same lock, never a side door.
@@ -298,72 +309,118 @@ def main() -> int:
         })
     if live:
         config = config.model_copy(update={"shadow": False})
+    return config
+
+
+def _native_diff_getter(
+    config: Any, primary_binding: Any,
+) -> tuple[Callable[[PullRequest], tuple[set[str], str] | None], Any]:
+    """Forgejo-primary uses the adapter's native .diff endpoint (the gh path
+    404s there — every PR would defer forever, the dead-adapter failure)."""
+    from .forges import adapter_for as _af
+
+    native = _af(primary_binding)
+
+    def diff_getter(pr: PullRequest) -> tuple[set[str], str] | None:  # noqa: E731 - closure over adapter
+        return native.get_pr_diff(config.repo, pr.number)
+    return diff_getter, native
+
+
+def _bind_github_app_auth(config: Any, primary_binding: Any) -> Any | None:
+    """GitHub App auth: every github.com interaction signed as fl4write[bot].
+    Installation resolved PER REPO — the app has separate org and user
+    installations and a token from the wrong one 404s. Returns the (possibly
+    re-identified) config, or None = refuse this repo (caller exits 2)."""
+    from .forge_urls import is_github_base as _gh_host
+
+    try:
+        from .appauth import install_token_to_env
+
+        install_token_to_env(repo=config.repo)
+        # MECE round-3 (terra F3-003): adapters read the token under the
+        # BINDING's token_env name (e.g. CODESITTER_GITHUB_TOKEN in fleet
+        # configs, GHT in tests) — mirror the minted token there or the
+        # adapter runs unauthenticated.
+        # MECE round-7 (sol F7-D008): mirror ONLY into GitHub-host
+        # bindings — a Forgejo mirror must never receive the GitHub App
+        # token (its own credential is its own token_env)
+        # F14-D003 (reopened F3-D003): bind the minted token
+        # UNCONDITIONALLY — the old 'only if unset' kept a personal PAT in
+        # the adapter while comments were searched as fl4write[bot],
+        # producing unrecognized persistent comments and repeated posts
+        for binding in config.forges.values():
+            if binding.token_env and _gh_host(binding.api_base):
+                os.environ[binding.token_env] = os.environ.get("CODESITTER_GITHUB_TOKEN", "")
+        return config.model_copy(update={"bot_login": "fl4write[bot]"})
+    except TelemetryCustodyError:
+        raise
+    except Exception as exc:
+        # PAT fallback is a WRITE path: it must never hand a personal
+        # account's full-scope token to a repo outside KyaniteLabs. Fail
+        # closed there (card t_c7791d3f) instead of running the cycle as
+        # simongonzalezdc when the App installation is missing/revoked.
+        if not writeguard.write_allowed(primary_binding.api_base, config.repo):
+            if not isinstance(exc, writeguard.OutOfBoundsWrite):
+                # OutOfBoundsWrite already emitted its own refusal in
+                # appauth; any other App failure gets one here.
+                err = writeguard.refuse(
+                    "pat_fallback_not_allowlisted",
+                    writeguard.host_of(primary_binding.api_base),
+                    config.repo, "POST", "cli.main")
+                detail: object = err
+            else:
+                detail = exc
+            print(f"ERROR: GitHub App auth failed ({scrub.redact_credentials(str(detail))}); {config.repo} is "
+                  f"outside the write allowlist — refusing the PAT fallback "
+                  f"and skipping this repo", file=sys.stderr)
+            return None
+        print(f"WARNING: GitHub App auth failed ({scrub.redact_credentials(str(exc))}); falling back to PAT", file=sys.stderr)
+        # The configured identity belongs to the selected PAT account.
+        # Keep it so existing comments remain recognizable on fallback.
+        return config
+
+
+def _print_cycle_summary(report: Any, config: Any) -> None:
+    from . import telemetry as _tel
+    _cal = _tel.calibration_snapshot()
+    if _cal:
+        print(f"calibration: {_cal}")
+    for model, st in _tel.route_stats().items():
+        print(f"route {model}: {st['ok']}/{st['calls']} ok, parse_fail={st['parse_fail']}, "
+              f"lat={st['latency_s']:.0f}s, tok_in={st['prompt_tokens']}, tok_out={st['completion_tokens']}")
+    for a in report.alerts:
+        print(f"ALERT: {a}")
+    print(format_cycle_line(report, config))
+
+
+def main() -> int:
+    _install_sigterm_handler()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    parsed = _parse_argv(sys.argv)
+    if parsed is None:
+        return 2
+    config_path, live, run_fixes, run_issues, omni = parsed
+    config = _load_config_or_report(config_path)
+    if config is None:
+        return 2
+    config = _apply_flag_overrides(config, live=live, omni=omni)
     # Diff getter is FORGE-AWARE: GitHub-primary keeps the gh-CLI path;
-    # Forgejo-primary uses the adapter's native .diff endpoint (the gh path
-    # 404s there — every PR would defer forever, the dead-adapter failure).
+    # Forgejo-primary uses the adapter's native .diff endpoint.
     primary_binding = next(b for b in config.forges.values() if b.role == "primary")
     from .forge_urls import is_github_base as _gh_host
 
+    native = None
     if _gh_host(primary_binding.api_base):
         diff_getter = make_get_diff(config.repo)
     else:
-        from .forges import adapter_for as _af
-
-        native = _af(primary_binding)
-
-        def diff_getter(pr: PullRequest) -> tuple[set[str], str] | None:  # noqa: E731 - closure over adapter
-            return native.get_pr_diff(config.repo, pr.number)
-    # GitHub App auth: every github.com interaction signed as fl4write[bot].
-    # Installation resolved PER REPO — the app has separate org and user
-    # installations and a token from the wrong one 404s. MECE round-2 (glm
-    # F2-105): Forgejo-primary repos skipped entirely — minting for a repo
-    # with no GH installation failed + fell back to PAT EVERY cycle (noise +
-    # wrong login on the FJ surface).
+        diff_getter, native = _native_diff_getter(config, primary_binding)
+    # MECE round-2 (glm F2-105): Forgejo-primary repos skipped entirely —
+    # minting for a repo with no GH installation failed + fell back to PAT
+    # EVERY cycle (noise + wrong login on the FJ surface).
     if _gh_host(primary_binding.api_base):
-        try:
-            from .appauth import install_token_to_env
-
-            install_token_to_env(repo=config.repo)
-            # MECE round-3 (terra F3-003): adapters read the token under the
-            # BINDING's token_env name (e.g. CODESITTER_GITHUB_TOKEN in fleet
-            # configs, GHT in tests) — mirror the minted token there or the
-            # adapter runs unauthenticated.
-            # MECE round-7 (sol F7-D008): mirror ONLY into GitHub-host
-            # bindings — a Forgejo mirror must never receive the GitHub App
-            # token (its own credential is its own token_env)
-            # F14-D003 (reopened F3-D003): bind the minted token
-            # UNCONDITIONALLY — the old 'only if unset' kept a personal PAT in
-            # the adapter while comments were searched as fl4write[bot],
-            # producing unrecognized persistent comments and repeated posts
-            for binding in config.forges.values():
-                if binding.token_env and _gh_host(binding.api_base):
-                    os.environ[binding.token_env] = os.environ.get("CODESITTER_GITHUB_TOKEN", "")
-            config = config.model_copy(update={"bot_login": "fl4write[bot]"})
-        except TelemetryCustodyError:
-            raise
-        except Exception as exc:
-            # PAT fallback is a WRITE path: it must never hand a personal
-            # account's full-scope token to a repo outside KyaniteLabs. Fail
-            # closed there (card t_c7791d3f) instead of running the cycle as
-            # simongonzalezdc when the App installation is missing/revoked.
-            if not writeguard.write_allowed(primary_binding.api_base, config.repo):
-                if not isinstance(exc, writeguard.OutOfBoundsWrite):
-                    # OutOfBoundsWrite already emitted its own refusal in
-                    # appauth; any other App failure gets one here.
-                    err = writeguard.refuse(
-                        "pat_fallback_not_allowlisted",
-                        writeguard.host_of(primary_binding.api_base),
-                        config.repo, "POST", "cli.main")
-                    detail = err
-                else:
-                    detail = exc
-                print(f"ERROR: GitHub App auth failed ({scrub.redact_credentials(str(detail))}); {config.repo} is "
-                      f"outside the write allowlist — refusing the PAT fallback "
-                      f"and skipping this repo", file=sys.stderr)
-                return 2
-            print(f"WARNING: GitHub App auth failed ({scrub.redact_credentials(str(exc))}); falling back to PAT", file=sys.stderr)
-            # The configured identity belongs to the selected PAT account.
-            # Keep it so existing comments remain recognizable on fallback.
+        config = _bind_github_app_auth(config, primary_binding)
+        if config is None:
+            return 2
     _org_model_keys()
     state_path = Path.home() / ".fl4write" / f"{config.repo.replace('/', '__')}.state.json"
     budget_s = _cycle_budget_s()
@@ -381,16 +438,7 @@ def main() -> int:
     # the old gh-only probe 404'd every cycle on Forgejo-primary repos and
     # fired false "adoption lost" alerts, live-observed on the 23:00 cycle.
     _probe_adoption(config, native if not _gh_host(primary_binding.api_base) else None)
-    from . import telemetry as _tel
-    _cal = _tel.calibration_snapshot()
-    if _cal:
-        print(f"calibration: {_cal}")
-    for model, st in _tel.route_stats().items():
-        print(f"route {model}: {st['ok']}/{st['calls']} ok, parse_fail={st['parse_fail']}, "
-              f"lat={st['latency_s']:.0f}s, tok_in={st['prompt_tokens']}, tok_out={st['completion_tokens']}")
-    for a in report.alerts:
-        print(f"ALERT: {a}")
-    print(format_cycle_line(report, config))
+    _print_cycle_summary(report, config)
     return cycle_exit_code(report)
 
 
@@ -420,6 +468,7 @@ def format_cycle_line(report, config) -> str:
         f"model_parked={report.model_parked} "
         f"mirror_degraded={report.mirror_degraded} listing_failures={report.listing_failures} "
         f"gate_dropped={report.gatekeeper_dropped} gate_fail={report.gatekeeper_failed} "
+        f"verify_unv={report.verify_unverified_infra}i/{report.verify_unverified_policy}p "
         f"fix_attempts={report.fix_attempts} fix_fail={report.fix_failures} fix_prs={report.fix_prs_opened} "
         f"fix_merged={report.fix_prs_merged} issues_triaged={report.issues_triaged} "
         f"acceptance={report.acceptance.get('rate', 'n/a')}"

@@ -27,7 +27,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, SupportsIndex, SupportsInt
 
 from . import scrub as _scrub
 
@@ -293,14 +293,20 @@ def _safe_int(v: object) -> int:
     try:
         if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
             return 0
-        n = int(v or 0)  # "unknown"/None/floats never raise (Sol#5)
+        raw = v or 0
+        # int() raises TypeError for anything else (lists, dicts, ...)
+        if not isinstance(raw, (str, bytes, bytearray, SupportsInt, SupportsIndex)):
+            return 0
+        n = int(raw)  # "unknown"/None/floats never raise (Sol#5)
         return n if n > 0 else 0  # negative token counts are corrupt
     except (TypeError, ValueError, OverflowError):
         return 0
 
 
 def record_route(model: str, ok: bool, latency_s: float, parse_ok: bool,
-                 prompt_tokens: int = 0, completion_tokens: int = 0) -> None:
+                 prompt_tokens: object = 0, completion_tokens: object = 0) -> None:
+    # token counts are provider-supplied (often None/str/float) — _safe_int
+    # sanitizes them, so the signature admits any value
     try:
         key = str(model)
         latency_s = float(latency_s or 0.0)
@@ -396,9 +402,9 @@ def calibration_snapshot(recent: int = 500) -> dict[str, Any]:
                         + _safe_int(ev.get("prompt_tokens")))
     if not models:
         return {}
-    out = {}
-    for m, st in models.items():
-        out[m] = f"{st['calls'] - st['fails']}/{st['calls']} ok, {st['tokens']} tok"
+    out: dict[str, str] = {}
+    for model, st in models.items():
+        out[model] = f"{st['calls'] - st['fails']}/{st['calls']} ok, {st['tokens']} tok"
     return out
 
 

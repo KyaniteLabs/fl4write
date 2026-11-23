@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from . import scrub
-from .config import ModelRoute, UntrustedConfigError, assert_credential_endpoints_trusted, load_config
+from .config import ModelRoute, RepoConfig, UntrustedConfigError, assert_credential_endpoints_trusted, load_config
 from .executor import _sandbox_env_for
 from .exhaustive_evidence import EvidenceError, seal_bundle, verify_bundle
 from .exhaustive_adjudication import AdjudicationError, apply_decision, verified_findings
@@ -288,12 +289,13 @@ def _suite_runner(args):
         return _test
     from functools import partial
 
-    options = {"isolation": "docker", "image": getattr(args, "test_image", None)}
+    model_proxy = None
     if getattr(args, "live_model_tests", False):
-        options["model_proxy"] = getattr(args, "_model_proxy", None)
-        if options["model_proxy"] is None:
+        model_proxy = getattr(args, "_model_proxy", None)
+        if model_proxy is None:
             raise Deferred("live model tests require the active round transport")
-    return partial(_test, **options)
+    return partial(_test, isolation="docker", image=getattr(args, "test_image", None),
+                   model_proxy=model_proxy)
 
 
 def _escalate(path: Path, reason: str, state: dict[str, Any]):
@@ -383,58 +385,415 @@ def _repo_supplied_config(config_path: Path, repo: Path) -> bool:
         return True  # unresolvable path: treat as untrusted, never as trusted
 
 
+def _resolve_desk(args: argparse.Namespace, repo: Path) -> Path | None:
+    desk = getattr(args, "desk_adjudications", None)
+    if desk is not None:
+        desk = desk.resolve()
+        if desk.is_relative_to(repo) or desk.exists() and not desk.is_dir():
+            raise Deferred("desk decisions must be in an external directory")
+    return desk
+
+
+def _load_run_config(args: argparse.Namespace, repo: Path) -> RepoConfig:
+    config_path = args.config or repo / ".fl4write.yaml"
+    repo_supplied = _repo_supplied_config(config_path, repo)
+    try:
+        config = load_config(config_path, expand_env=not repo_supplied)
+    except (UntrustedConfigError, ValueError, OSError) as exc:
+        raise Deferred(str(exc)) from exc
+    # Per-repo policy is the durable record; the CLI overrides it for a
+    # single invocation. Parser defaults stay None so a config value
+    # is not silently replaced by an argparse default.
+    for _name in ("round_cap", "max_model_calls", "max_output_tokens"):
+        if getattr(args, _name, None) is None:
+            setattr(args, _name, getattr(config.exhaustive, _name))
+    if getattr(args, "ledger_issue", None) is None:
+        args.ledger_issue = config.exhaustive.audit_issue
+    if repo_supplied:
+        try:
+            assert_credential_endpoints_trusted(config, source=str(config_path))
+        except ValueError as exc:
+            raise Deferred(str(exc)) from exc
+    return config
+
+
+def _bind_request_identity(state: dict[str, Any], request_path: Path, request_sha: str) -> None:
+    if request_path.exists():
+        try:
+            if json.loads(request_path.read_bytes()) != {"sha256": request_sha}:
+                raise Deferred("selected test command or configuration changed; existing round cannot be reused")
+        except (OSError, ValueError, TypeError) as exc:
+            raise Deferred("request identity evidence is invalid") from exc
+    elif state["ledger"] or state["pending_round"]:
+        raise Deferred("existing rounds lack selected request identity")
+    else:
+        _atomic_json(request_path, {"sha256": request_sha})
+    if (state["pending_round"] and state["pending_round"].get("request_sha256") != request_sha
+            or any(row.get("request_sha256") != request_sha
+                   for row in state["ledger"][-state["consecutive_green"]:])
+            and state["consecutive_green"]):
+        raise Deferred("selected request differs from pending or clean-round evidence")
+
+
+def _settle_head(state: dict[str, Any], state_dir: Path, state_path: Path, current: str) -> bool:
+    """Reset counters when HEAD moved; True when ``current`` is already certified."""
+    if state["head"] != current:
+        if state["certified_sha"]:
+            _atomic_json(
+                state_dir / "certification.json",
+                {"status": "invalidated", "reason": "HEAD moved",
+                 "previous_sha": state["certified_sha"]},
+            )
+        state["head"] = current
+        state["consecutive_green"] = 0
+        state["green_sha"] = None
+        state["certified_sha"] = None
+        if state_path.exists():
+            _atomic_json(state_path, state)
+    if state["certified_sha"]:
+        if state["certified_sha"] == current:
+            return True
+        old = state["certified_sha"]
+        state["certified_sha"] = None
+        state["consecutive_green"] = 0
+        state["green_sha"] = None
+        _atomic_json(
+            state_dir / "certification.json",
+            {"status": "invalidated", "reason": "HEAD moved", "previous_sha": old},
+        )
+        _atomic_json(state_path, state)
+    return False
+
+
+@dataclass
+class _RunContext:
+    """Invocation-wide inputs shared by every round of one ``run``."""
+
+    args: argparse.Namespace
+    repo: Path
+    config: RepoConfig
+    state: dict[str, Any]
+    state_dir: Path
+    state_path: Path
+    forge: ForgeAdapter
+    ledger_issue: int | None
+    request_sha: str
+    desk: Path | None
+    transports: ExitStack
+
+
+def _certify_complete(ctx: _RunContext, current: str) -> bool:
+    """Publish certification for already-complete local rounds; True when done."""
+    state = ctx.state
+    if not (state["consecutive_green"] == GREEN_REQUIRED and state["green_sha"] == current):
+        return False
+    ledger_issue = ctx.ledger_issue
+    if ledger_issue is None:
+        raise Deferred("local rounds complete; owned ledger publication is required for certification")
+    from .exhaustive_transaction import publish_round
+
+    publish_state = dict(state)
+    publish_state["certified_sha"] = current
+    publish_round(ctx.repo, ctx.state_path, ctx.forge, ctx.config, ledger_issue, publish_state, True)
+    state["certified_sha"] = current
+    _atomic_json(ctx.state_path, state)
+    _atomic_json(
+        ctx.state_dir / "certification.json",
+        {"status": "forge_published", "scope": "archived text recon and configured full test command",
+         "sha": current, "ledger_issue": ledger_issue},
+    )
+    return True
+
+
+def _replay_pending(ctx: _RunContext, pending: dict[str, Any], head: str, manifest: Path,
+                    rd: Path) -> tuple[list[dict], Path, Any] | None:
+    """Reuse sealed pending recon; None when the pending round was closed non-green."""
+    try:
+        paths = verify_bundle(pending.get("evidence_bundle"))
+        if json.loads(paths["selected-request.json"].read_bytes()) != {"sha256": ctx.request_sha}:
+            raise EvidenceError("pending selected request changed")
+        if pending["reviewed_head"] != head:
+            _non_green(ctx.state, ctx.state_path, pending["reviewed_head"],
+                       "HEAD changed during pending round", pending)
+            return None
+        old_manifest = json.loads(paths["manifest.json"].read_bytes())
+        if old_manifest != json.loads(manifest.read_bytes()):
+            raise EvidenceError("pending archive differs from current HEAD archive")
+        for name in ("worker-result.json", "worker-request.json", "coverage-manifest.json"):
+            shutil.copyfile(paths[name], rd / name)
+        if "desk-adjudication.json" in paths:
+            shutil.copyfile(paths["desk-adjudication.json"], rd / "desk-adjudication.json")
+        result = json.loads(paths["worker-result.json"].read_bytes())
+        findings = result["findings"]
+        if findings != pending["findings"] or len(findings) != pending["finding_count"]:
+            raise EvidenceError("pending findings disagree with sealed recon")
+        usage = pending["model_usage"]
+        coverage = rd / "coverage-manifest.json"
+    except (EvidenceError, OSError, ValueError, KeyError, TypeError) as exc:
+        raise Deferred("pending recon evidence invalid; retained for recovery") from exc
+    return findings, coverage, usage
+
+
+def _round_common(ctx: _RunContext, pending: dict[str, Any] | None, manifest: Path, coverage: Path,
+                  budget: Any, usage: Any, findings: list[dict]) -> dict[str, Any]:
+    common = {
+        "request_sha256": ctx.request_sha,
+        "pack_manifest": str(manifest),
+        "coverage_manifest": str(coverage),
+        "model_usage": budget.usage if budget is not None else usage,
+        "finding_count": len(findings),
+        "findings": findings,
+    }
+    if pending and pending.get("desk_adjudication") is True:
+        common["recon_evidence_bundle"] = pending.get("recon_evidence_bundle", pending["evidence_bundle"])
+    if pending and "adjudication_sha256" in pending:
+        common.update({key: pending[key] for key in
+                       ("recon_evidence_bundle", "adjudication_sha256", "valid_finding_count")})
+    return common
+
+
+def _desk_adjudicate(ctx: _RunContext, head: str, common: dict[str, Any], findings: list[dict],
+                     rd: Path) -> list[dict]:
+    """Apply external desk decisions (when trusted) and return the active findings."""
+    desk, state = ctx.desk, ctx.state
+    active_findings = findings
+    if desk is not None:
+        state["pending_round"]["desk_adjudication"] = True
+        if findings:
+            common.setdefault("recon_evidence_bundle", state["pending_round"]["evidence_bundle"])
+            state["pending_round"]["recon_evidence_bundle"] = common["recon_evidence_bundle"]
+        _atomic_json(ctx.state_path, state)
+        if findings:
+            active_findings = apply_decision(desk, head, common, rd, state["pending_round"])
+            state["pending_round"] = {"reviewed_head": head, "desk_adjudication": True,
+                                      **_bind_evidence(common)}
+            verified_findings(state["pending_round"])
+            if active_findings:
+                state["consecutive_green"], state["green_sha"] = 0, None
+            _atomic_json(ctx.state_path, state)
+    return active_findings
+
+
+def _repair_findings(ctx: _RunContext, head: str, common: dict[str, Any], active_findings: list[dict],
+                     rd: Path) -> None:
+    """Fix-floor split, atomic owned fix, refreshed suite; always closes the round."""
+    args, config, state, state_path = ctx.args, ctx.config, ctx.state, ctx.state_path
+    if not getattr(args, "enable_fixes", False):
+        raise Deferred("findings recorded; authenticated owned-PR exhaustive fixes are disabled")
+    repairable, below_floor = _severity_split(
+        active_findings, config.severity_vocab,
+        config.exhaustive.severity_floor)
+    common["repairable_finding_count"] = len(repairable)
+    common["below_floor_finding_count"] = len(below_floor)
+    if below_floor:
+        reason = (
+            f"valid findings below the {config.exhaustive.severity_floor} "
+            "fix floor; human disposition required")
+        _non_green(
+            state, state_path, head, reason,
+            {**common, "below_floor": [
+                {key: row.get(key) for key in ("path", "line", "severity")}
+                for row in below_floor]})
+        if ctx.ledger_issue is not None:
+            from .exhaustive_transaction import publish_round
+
+            publish_round(ctx.repo, state_path, ctx.forge, config, ctx.ledger_issue, state)
+        raise Deferred(reason)
+    fix = _request_owned_fixes(ctx.repo, config, head, repairable, args,
+                               ctx.state_dir / "fixes" / head)
+    if _git(ctx.repo, "rev-parse", "HEAD") != head or _git(ctx.repo, "status", "--porcelain"):
+        raise Deferred("local checkout changed during atomic fix")
+    from .exhaustive_fix import FixError, fetch_merged_head
+
+    try:
+        fetch_merged_head(ctx.repo, config, fix["merged_head"])
+    except FixError as exc:
+        raise Deferred(str(exc)) from exc
+    _git(ctx.repo, "merge", "--ff-only", fix["merged_head"])
+    if _git(ctx.repo, "rev-parse", "HEAD") != fix["merged_head"]:
+        raise Deferred("local refresh did not reach verified merged HEAD")
+    refreshed, _ = _pack(ctx.repo, fix["merged_head"], rd / "post-fix")
+    try:
+        _suite_runner(args)(args.test_command, refreshed, rd / "post-fix.xml", args.test_timeout)
+    except NonGreen as exc:
+        _non_green(state, state_path, head, "merged repair failed refreshed full suite",
+                   {**common, **exc.evidence, "fix": fix,
+                    "tested_head": fix["merged_head"]})
+        raise Deferred("merged repair failed refreshed full suite") from exc
+    ctx.transports.close()
+    _non_green(state, state_path, head, "findings fixed and merged; fresh recon required",
+               {**common, "fix": fix})
+
+
+def _repair_round(ctx: _RunContext, head: str, common: dict[str, Any], active_findings: list[dict],
+                  rd: Path) -> None:
+    state = ctx.state
+    state["consecutive_green"] = 0
+    state["green_sha"] = None
+    _atomic_json(ctx.state_path, state)
+    try:
+        _repair_findings(ctx, head, common, active_findings, rd)
+    except Deferred as exc:
+        if not getattr(ctx.args, "enable_fixes", False):
+            _non_green(state, ctx.state_path, head, str(exc), common)
+            if ctx.ledger_issue is not None:
+                from .exhaustive_transaction import publish_round
+
+                publish_round(ctx.repo, ctx.state_path, ctx.forge, ctx.config, ctx.ledger_issue, state)
+        raise
+
+
+def _record_green(ctx: _RunContext, head: str, common: dict[str, Any], test_ids: Sequence[str],
+                  junit_hash: str) -> bool:
+    """Append the green ledger row and publish; True once ``head`` is certified."""
+    state, state_path, ledger_issue = ctx.state, ctx.state_path, ctx.ledger_issue
+    common = _bind_evidence(common)
+    state["pending_round"] = None
+    state["round"] += 1
+    state["consecutive_green"] += 1
+    state["green_sha"] = head
+    state["green_baseline"] = sorted(test_ids)
+    state["green_baseline_head"] = head
+    state["ledger"].append(
+        {
+            "round": state["round"],
+            "reviewed_head": head,
+            "tested_head": head,
+            "green": True,
+            "test_ids": sorted(test_ids),
+            "junit_sha256": junit_hash,
+            "timestamp": int(time.time()),
+            **common,
+        }
+    )
+    locally_complete = state["consecutive_green"] == GREEN_REQUIRED
+    ready_to_certify = locally_complete and ledger_issue is not None
+    if locally_complete:
+        _atomic_json(
+            ctx.state_dir / "certification.json",
+            {
+                "status": "forge_certification_pending" if ready_to_certify else "local_evidence_green",
+                "scope": "archived text recon and configured full test command",
+                "sha": head,
+            },
+        )
+    if ledger_issue is not None:
+        if ready_to_certify:
+            state["certified_sha"] = head
+        from .exhaustive_transaction import publish_round
+
+        publish_round(ctx.repo, state_path, ctx.forge, ctx.config, ledger_issue, state, ready_to_certify)
+    else:
+        _atomic_json(state_path, state)
+        if locally_complete:
+            raise Deferred("local rounds complete; owned ledger publication is required for certification")
+    return bool(state["certified_sha"])
+
+
+def _test_round(ctx: _RunContext, head: str, common: dict[str, Any], tree: Path, rd: Path) -> bool:
+    """Full suite on the archived tree; True once ``head`` is certified."""
+    args, state, state_path = ctx.args, ctx.state, ctx.state_path
+    _atomic_json(state_path, state)
+    try:
+        test_ids, junit_hash = _suite_runner(args)(args.test_command, tree, rd / "full-suite.xml", args.test_timeout)
+    except NonGreen as exc:
+        _non_green(state, state_path, head, str(exc), {**common, **exc.evidence})
+        raise Deferred(str(exc)) from exc
+    ctx.transports.close()
+    if _git(ctx.repo, "rev-parse", "HEAD") != head:
+        _non_green(state, state_path, head, "HEAD changed during tests", common)
+        raise Deferred("HEAD changed during tests")
+    regressions = _disappeared_regressions(state, head, test_ids)
+    if regressions:
+        _non_green(
+            state,
+            state_path,
+            head,
+            "prior green test IDs disappeared",
+            {
+                **common,
+                "regressions": regressions,
+                "test_ids": sorted(test_ids),
+                "junit_sha256": junit_hash,
+            },
+        )
+        return False
+    return _record_green(ctx, head, common, test_ids, junit_hash)
+
+
+def _run_round(ctx: _RunContext) -> bool:
+    """One archive/recon/adjudicate/fix-or-test round; True once HEAD is certified."""
+    args, config, repo, state, state_dir, state_path = (
+        ctx.args, ctx.config, ctx.repo, ctx.state, ctx.state_dir, ctx.state_path)
+    ctx.transports.close()
+    if state["round"] >= args.round_cap:
+        raise Deferred("round cap reached")
+    if _git(repo, "status", "--porcelain"):
+        raise Deferred("repository is dirty")
+    head = _git(repo, "rev-parse", "HEAD")
+    from .exhaustive_budget import round_transport
+    budget = ctx.transports.enter_context(round_transport(
+        args, config, state_dir / "budgets" / f"round-{state['round'] + 1:04d}.json", ctx.request_sha))
+    if state["green_sha"] is not None and state["green_sha"] != head:
+        state["consecutive_green"] = 0
+        state["green_sha"] = None
+        _atomic_json(state_path, state)
+    state["head"] = head
+    rd = state_dir / "artifacts" / f"round-{state['round'] + 1:04d}-{head[:12]}-{time.time_ns()}"
+    tree, manifest = _pack(repo, head, rd)
+    _atomic_json(rd / "selected-request.json", {"sha256": ctx.request_sha})
+    if ctx.desk is not None:
+        _atomic_json(rd / "desk-mode.json", {"enabled": True})
+    ledger = rd / "ledger-input.json"
+    _atomic_json(ledger, {"ledger": state["ledger"]})
+    pending = state["pending_round"]
+    if pending:
+        replayed = _replay_pending(ctx, pending, head, manifest, rd)
+        if replayed is None:
+            return False
+        findings, coverage, usage = replayed
+    else:
+        findings, coverage, usage = _recon(
+            tree,
+            ledger,
+            config.model,
+            args.max_model_calls,
+            args.max_output_tokens,
+            args.process_timeout,
+            rd,
+            args.chunk_chars,
+            getattr(args, "_fake_responses", None),
+            state_dir / "recon-checkpoints" / f"round-{state['round']+1:04d}-{head}.json",
+            screen_route=config.screen_model,
+            concurrency=getattr(config, "concurrency", 1),
+        )
+    common = _round_common(ctx, pending, manifest, coverage, budget, usage, findings)
+    if _git(repo, "rev-parse", "HEAD") != head:
+        _non_green(state, state_path, head, "HEAD changed during recon", common)
+        raise Deferred("HEAD changed during recon")
+    state["pending_round"] = {"reviewed_head": head, **_bind_evidence(common)}
+    active_findings = _desk_adjudicate(ctx, head, common, findings, rd)
+    if active_findings:
+        _repair_round(ctx, head, common, active_findings, rd)
+        return False
+    return _test_round(ctx, head, common, tree, rd)
+
+
 def run(args: argparse.Namespace) -> int:
     repo, identity = _identity(args.repo.resolve())
     state_dir = args.state_dir.resolve() / identity
     state_path = state_dir / "state.json"
     state = _fresh_state(identity)
     try:
-        desk = getattr(args, "desk_adjudications", None)
-        if desk is not None:
-            desk = desk.resolve()
-            if desk.is_relative_to(repo) or desk.exists() and not desk.is_dir():
-                raise Deferred("desk decisions must be in an external directory")
+        desk = _resolve_desk(args, repo)
         with CycleLock(state_dir / "loop.lock"), ExitStack() as transports:
             state = _load_state(state_path, identity)
-            config_path = args.config or repo / ".fl4write.yaml"
-            repo_supplied = _repo_supplied_config(config_path, repo)
-            try:
-                config = load_config(config_path, expand_env=not repo_supplied)
-            except (UntrustedConfigError, ValueError, OSError) as exc:
-                raise Deferred(str(exc)) from exc
-            # Per-repo policy is the durable record; the CLI overrides it for a
-            # single invocation. Parser defaults stay None so a config value
-            # is not silently replaced by an argparse default.
-            for _name in ("round_cap", "max_model_calls", "max_output_tokens"):
-                if getattr(args, _name, None) is None:
-                    setattr(args, _name, getattr(config.exhaustive, _name))
-            if getattr(args, "ledger_issue", None) is None:
-                args.ledger_issue = config.exhaustive.audit_issue
-            if repo_supplied:
-                try:
-                    assert_credential_endpoints_trusted(config, source=str(config_path))
-                except ValueError as exc:
-                    raise Deferred(str(exc)) from exc
+            config = _load_run_config(args, repo)
             request_sha = _request_identity(args, config)
-            request_path = state_dir / "request-identity.json"
-            if request_path.exists():
-                try:
-                    if json.loads(request_path.read_bytes()) != {"sha256": request_sha}:
-                        raise Deferred("selected test command or configuration changed; existing round cannot be reused")
-                except (OSError, ValueError, TypeError) as exc:
-                    raise Deferred("request identity evidence is invalid") from exc
-            elif state["ledger"] or state["pending_round"]:
-                raise Deferred("existing rounds lack selected request identity")
-            else:
-                _atomic_json(request_path, {"sha256": request_sha})
-            if (state["pending_round"] and state["pending_round"].get("request_sha256") != request_sha
-                    or any(row.get("request_sha256") != request_sha
-                           for row in state["ledger"][-state["consecutive_green"]:])
-                    and state["consecutive_green"]):
-                raise Deferred("selected request differs from pending or clean-round evidence")
+            _bind_request_identity(state, state_dir / "request-identity.json", request_sha)
             ledger_issue = getattr(args, "ledger_issue", None)
             binding, forge = _primary(config, getattr(args, "_forge_adapter", None))
-            from .exhaustive_transaction import publish_round, replay_publication
+            from .exhaustive_transaction import replay_publication
 
             if replay_publication(repo, state_path, forge, config, ledger_issue):
                 state = _load_state(state_path, identity)
@@ -445,258 +804,14 @@ def run(args: argparse.Namespace) -> int:
                 # "human_action_required" escalation for a success. Fall
                 # through and start the fresh round below instead.
             current = _git(repo, "rev-parse", "HEAD")
-            if state["head"] != current:
-                if state["certified_sha"]:
-                    _atomic_json(
-                        state_dir / "certification.json",
-                        {"status": "invalidated", "reason": "HEAD moved",
-                         "previous_sha": state["certified_sha"]},
-                    )
-                state["head"] = current
-                state["consecutive_green"] = 0
-                state["green_sha"] = None
-                state["certified_sha"] = None
-                if state_path.exists():
-                    _atomic_json(state_path, state)
-            if state["certified_sha"]:
-                if state["certified_sha"] == current:
-                    return 0
-                old = state["certified_sha"]
-                state["certified_sha"] = None
-                state["consecutive_green"] = 0
-                state["green_sha"] = None
-                _atomic_json(
-                    state_dir / "certification.json",
-                    {"status": "invalidated", "reason": "HEAD moved", "previous_sha": old},
-                )
-                _atomic_json(state_path, state)
-            if state["consecutive_green"] == GREEN_REQUIRED and state["green_sha"] == current:
-                if ledger_issue is None:
-                    raise Deferred("local rounds complete; owned ledger publication is required for certification")
-                publish_state = dict(state)
-                publish_state["certified_sha"] = current
-                publish_round(repo, state_path, forge, config, ledger_issue, publish_state, True)
-                state["certified_sha"] = current
-                _atomic_json(state_path, state)
-                _atomic_json(
-                    state_dir / "certification.json",
-                    {"status": "forge_published", "scope": "archived text recon and configured full test command",
-                     "sha": current, "ledger_issue": ledger_issue},
-                )
+            if _settle_head(state, state_dir, state_path, current):
+                return 0
+            ctx = _RunContext(args, repo, config, state, state_dir, state_path, forge, ledger_issue,
+                              request_sha, desk, transports)
+            if _certify_complete(ctx, current):
                 return 0
             for _ in range(args.max_rounds):
-                transports.close()
-                if state["round"] >= args.round_cap:
-                    raise Deferred("round cap reached")
-                if _git(repo, "status", "--porcelain"):
-                    raise Deferred("repository is dirty")
-                head = _git(repo, "rev-parse", "HEAD")
-                from .exhaustive_budget import round_transport
-                budget = transports.enter_context(round_transport(
-                    args, config, state_dir / "budgets" / f"round-{state['round'] + 1:04d}.json", request_sha))
-                if state["green_sha"] is not None and state["green_sha"] != head:
-                    state["consecutive_green"] = 0
-                    state["green_sha"] = None
-                    _atomic_json(state_path, state)
-                state["head"] = head
-                rd = state_dir / "artifacts" / f"round-{state['round'] + 1:04d}-{head[:12]}-{time.time_ns()}"
-                tree, manifest = _pack(repo, head, rd)
-                _atomic_json(rd / "selected-request.json", {"sha256": request_sha})
-                if desk is not None:
-                    _atomic_json(rd / "desk-mode.json", {"enabled": True})
-                ledger = rd / "ledger-input.json"
-                _atomic_json(ledger, {"ledger": state["ledger"]})
-                pending = state["pending_round"]
-                if pending:
-                    try:
-                        paths = verify_bundle(pending.get("evidence_bundle"))
-                        if json.loads(paths["selected-request.json"].read_bytes()) != {"sha256": request_sha}:
-                            raise EvidenceError("pending selected request changed")
-                        if pending["reviewed_head"] != head:
-                            _non_green(state, state_path, pending["reviewed_head"],
-                                       "HEAD changed during pending round", pending)
-                            continue
-                        old_manifest = json.loads(paths["manifest.json"].read_bytes())
-                        if old_manifest != json.loads(manifest.read_bytes()):
-                            raise EvidenceError("pending archive differs from current HEAD archive")
-                        for name in ("worker-result.json", "worker-request.json", "coverage-manifest.json"):
-                            shutil.copyfile(paths[name], rd / name)
-                        if "desk-adjudication.json" in paths:
-                            shutil.copyfile(paths["desk-adjudication.json"], rd / "desk-adjudication.json")
-                        result = json.loads(paths["worker-result.json"].read_bytes())
-                        findings = result["findings"]
-                        if findings != pending["findings"] or len(findings) != pending["finding_count"]:
-                            raise EvidenceError("pending findings disagree with sealed recon")
-                        usage = pending["model_usage"]
-                        coverage = rd / "coverage-manifest.json"
-                    except (EvidenceError, OSError, ValueError, KeyError, TypeError) as exc:
-                        raise Deferred("pending recon evidence invalid; retained for recovery") from exc
-                else:
-                    findings, coverage, usage = _recon(
-                        tree,
-                        ledger,
-                        config.model,
-                        args.max_model_calls,
-                        args.max_output_tokens,
-                        args.process_timeout,
-                        rd,
-                        args.chunk_chars,
-                        getattr(args, "_fake_responses", None),
-                        state_dir / "recon-checkpoints" / f"round-{state['round']+1:04d}-{head}.json",
-                        screen_route=config.screen_model,
-                        concurrency=getattr(config, "concurrency", 1),
-                    )
-                common = {
-                    "request_sha256": request_sha,
-                    "pack_manifest": str(manifest),
-                    "coverage_manifest": str(coverage),
-                    "model_usage": budget.usage if budget is not None else usage,
-                    "finding_count": len(findings),
-                    "findings": findings,
-                }
-                if pending and pending.get("desk_adjudication") is True:
-                    common["recon_evidence_bundle"] = pending.get("recon_evidence_bundle", pending["evidence_bundle"])
-                if pending and "adjudication_sha256" in pending:
-                    common.update({key: pending[key] for key in
-                                   ("recon_evidence_bundle", "adjudication_sha256", "valid_finding_count")})
-                if _git(repo, "rev-parse", "HEAD") != head:
-                    _non_green(state, state_path, head, "HEAD changed during recon", common)
-                    raise Deferred("HEAD changed during recon")
-                state["pending_round"] = {"reviewed_head": head, **_bind_evidence(common)}
-                active_findings = findings
-                if desk is not None:
-                    state["pending_round"]["desk_adjudication"] = True
-                    if findings:
-                        common.setdefault("recon_evidence_bundle", state["pending_round"]["evidence_bundle"])
-                        state["pending_round"]["recon_evidence_bundle"] = common["recon_evidence_bundle"]
-                    _atomic_json(state_path, state)
-                    if findings:
-                        active_findings = apply_decision(desk, head, common, rd, state["pending_round"])
-                        state["pending_round"] = {"reviewed_head": head, "desk_adjudication": True,
-                                                  **_bind_evidence(common)}
-                        verified_findings(state["pending_round"])
-                        if active_findings:
-                            state["consecutive_green"], state["green_sha"] = 0, None
-                        _atomic_json(state_path, state)
-                if active_findings:
-                    state["consecutive_green"] = 0
-                    state["green_sha"] = None
-                    _atomic_json(state_path, state)
-                    try:
-                        if not getattr(args, "enable_fixes", False):
-                            raise Deferred("findings recorded; authenticated owned-PR exhaustive fixes are disabled")
-                        repairable, below_floor = _severity_split(
-                            active_findings, config.severity_vocab,
-                            config.exhaustive.severity_floor)
-                        common["repairable_finding_count"] = len(repairable)
-                        common["below_floor_finding_count"] = len(below_floor)
-                        if below_floor:
-                            reason = (
-                                f"valid findings below the {config.exhaustive.severity_floor} "
-                                "fix floor; human disposition required")
-                            _non_green(
-                                state, state_path, head, reason,
-                                {**common, "below_floor": [
-                                    {key: row.get(key) for key in ("path", "line", "severity")}
-                                    for row in below_floor]})
-                            if ledger_issue is not None:
-                                publish_round(repo, state_path, forge, config, ledger_issue, state)
-                            raise Deferred(reason)
-                        fix = _request_owned_fixes(repo, config, head, repairable, args,
-                                                   state_dir / "fixes" / head)
-                        if _git(repo, "rev-parse", "HEAD") != head or _git(repo, "status", "--porcelain"):
-                            raise Deferred("local checkout changed during atomic fix")
-                        from .exhaustive_fix import FixError, fetch_merged_head
-
-                        try:
-                            fetch_merged_head(repo, config, fix["merged_head"])
-                        except FixError as exc:
-                            raise Deferred(str(exc)) from exc
-                        _git(repo, "merge", "--ff-only", fix["merged_head"])
-                        if _git(repo, "rev-parse", "HEAD") != fix["merged_head"]:
-                            raise Deferred("local refresh did not reach verified merged HEAD")
-                        refreshed, _ = _pack(repo, fix["merged_head"], rd / "post-fix")
-                        try:
-                            _suite_runner(args)(args.test_command, refreshed, rd / "post-fix.xml", args.test_timeout)
-                        except NonGreen as exc:
-                            _non_green(state, state_path, head, "merged repair failed refreshed full suite",
-                                       {**common, **exc.evidence, "fix": fix,
-                                        "tested_head": fix["merged_head"]})
-                            raise Deferred("merged repair failed refreshed full suite") from exc
-                        transports.close()
-                        _non_green(state, state_path, head, "findings fixed and merged; fresh recon required",
-                                   {**common, "fix": fix})
-                        continue
-                    except Deferred as exc:
-                        if not getattr(args, "enable_fixes", False):
-                            _non_green(state, state_path, head, str(exc), common)
-                            if ledger_issue is not None:
-                                publish_round(repo, state_path, forge, config, ledger_issue, state)
-                        raise
-                _atomic_json(state_path, state)
-                try:
-                    test_ids, junit_hash = _suite_runner(args)(args.test_command, tree, rd / "full-suite.xml", args.test_timeout)
-                except NonGreen as exc:
-                    _non_green(state, state_path, head, str(exc), {**common, **exc.evidence})
-                    raise Deferred(str(exc)) from exc
-                transports.close()
-                if _git(repo, "rev-parse", "HEAD") != head:
-                    _non_green(state, state_path, head, "HEAD changed during tests", common)
-                    raise Deferred("HEAD changed during tests")
-                regressions = _disappeared_regressions(state, head, test_ids)
-                if regressions:
-                    _non_green(
-                        state,
-                        state_path,
-                        head,
-                        "prior green test IDs disappeared",
-                        {
-                            **common,
-                            "regressions": regressions,
-                            "test_ids": sorted(test_ids),
-                            "junit_sha256": junit_hash,
-                        },
-                    )
-                    continue
-                common = _bind_evidence(common)
-                state["pending_round"] = None
-                state["round"] += 1
-                state["consecutive_green"] += 1
-                state["green_sha"] = head
-                state["green_baseline"] = sorted(test_ids)
-                state["green_baseline_head"] = head
-                state["ledger"].append(
-                    {
-                        "round": state["round"],
-                        "reviewed_head": head,
-                        "tested_head": head,
-                        "green": True,
-                        "test_ids": sorted(test_ids),
-                        "junit_sha256": junit_hash,
-                        "timestamp": int(time.time()),
-                        **common,
-                    }
-                )
-                locally_complete = state["consecutive_green"] == GREEN_REQUIRED
-                ready_to_certify = locally_complete and ledger_issue is not None
-                if locally_complete:
-                    _atomic_json(
-                        state_dir / "certification.json",
-                        {
-                            "status": "forge_certification_pending" if ready_to_certify else "local_evidence_green",
-                            "scope": "archived text recon and configured full test command",
-                            "sha": head,
-                        },
-                    )
-                if ledger_issue is not None:
-                    if ready_to_certify:
-                        state["certified_sha"] = head
-                    publish_round(repo, state_path, forge, config, ledger_issue, state, ready_to_certify)
-                else:
-                    _atomic_json(state_path, state)
-                    if locally_complete:
-                        raise Deferred("local rounds complete; owned ledger publication is required for certification")
-                if state["certified_sha"]:
+                if _run_round(ctx):
                     return 0
             raise Deferred("invocation round limit reached")
     except CycleLockHeld as exc:
