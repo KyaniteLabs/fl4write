@@ -84,11 +84,17 @@ def main():
             return 2
         env.update(FL4WRITE_EVAL="1", FL4WRITE_LIVE_EVAL_PROXY_SOCKET="/model-proxy/model.sock",
                    FL4WRITE_EVAL_MODEL=json.dumps(route))
+    def _enter_work():
+        # Run after CPython drops to (uid, gid): with --cap-drop ALL, uid 0 lacks
+        # CAP_DAC_OVERRIDE so chdir('/work') before setuid fails on 0500 _pack() trees.
+        os.chdir("/work")
+
     result = {"kind": "deferred", "reason": "test process unavailable"}
     process = None
     try:
-        process = subprocess.Popen(command, cwd="/work", env=env, user=uid, group=gid,
+        process = subprocess.Popen(command, cwd=None, env=env, user=uid, group=gid,
                                    extra_groups=[], start_new_session=True,
+                                   preexec_fn=_enter_work,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL)
         try:
@@ -109,8 +115,8 @@ def main():
                 except (ProcessLookupError, PermissionError):
                     pass
                 process.wait()
-    except OSError:
-        pass
+    except OSError as exc:
+        result = {"kind": "deferred", "reason": f"test process unavailable: {type(exc).__name__}"}
     embedded = _read_report()
     if embedded is not None:
         result["report_b64"] = embedded
