@@ -19,6 +19,7 @@ from .analyzer import MAX_FILE_BYTES
 from .config import RepoConfig
 from .forges import ForgeAdapter, ForgeError
 from .models import CycleReport, Finding, PullRequest
+from .outcomes import FIX_FAILURES, FixStatus, ReviewMark, ReviewStep, fix_status, raw_fix_status
 from .telemetry import TelemetryCustodyError
 from .writeguard import OutOfBoundsWrite
 
@@ -199,22 +200,26 @@ def _omni_fix_phase(
             report.fix_failures += 1
             report._fix_failure_notes.append(f"omni {f['path']}:{f['line']} crash: {type(exc).__name__}")
             continue
-        status = result.get("status")
-        if status == "error":
+        status = fix_status(result)
+        if status is FixStatus.ERROR:
             # MECE round-6 (M3 stream candidate, desk-verified): a transient
             # error (network/model) marked the finding attempted BEFORE the
             # call, so it was never retried on a later cycle — un-mark it:
             # terminal outcomes (pr_opened/testfail/nofix) stay attempted,
             # transient errors retry (per-cycle cap still bounds the burn)
             f["fix_attempted"] = False
-        if status == "pr_opened":
+        if status is FixStatus.PR_OPENED:
             report.fix_prs_opened += 1
-        elif status in ("error", "testfail", "nofix"):
+        elif status is not None:
+            # failures, rail blocks and policy skips: the finding did not get
+            # its fix, so each is counted under its real name
             report.fix_failures += 1
-            report._fix_failure_notes.append(f"omni {f['path']}:{f['line']} {status}: {str(result.get('reason'))[:60]}")
+            report._fix_failure_notes.append(
+                f"omni {f['path']}:{f['line']} {status.value}: {str(result.get('reason'))[:60]}")
         else:
             report.fix_failures += 1
-            report._fix_failure_notes.append(f"omni {f['path']}:{f['line']} unknown-status {status!r}")
+            report._fix_failure_notes.append(
+                f"omni {f['path']}:{f['line']} unknown-status {raw_fix_status(result)!r}")
 
 
 def _omni_completed_actions(config, primary, st, report, *, allow_fixes=True,
@@ -840,9 +845,9 @@ def _retro_sweep(
                 oldest_processed = pr.merged_at
             continue  # already reviewed at this SHA while it was open — nothing to catch
         try:
-            outcome = _retro_review_pr(
+            outcome = ReviewStep(_retro_review_pr(
                 pr, config, primary, get_diff, shadow_sink, st, report,
-            )
+            ))
         except ForgeError as exc:
             # MECE round-3 (glm F3-1): per-PR containment like post-merge —
             # a forge hiccup defers THIS PR, never crashes the cycle
@@ -852,12 +857,12 @@ def _retro_sweep(
                 st["retro_seen"] = {int(n): True for n in seen}
             state.save_state(state_path, st)
             break
-        if outcome == "shadow":
+        if outcome is ReviewStep.SHADOW:
             shadow_belt[str(pr.number)] = pr.head_sha
             if not config.shadow:
                 oldest_processed = pr.merged_at
             continue
-        if outcome == "deferred":
+        if outcome is ReviewStep.DEFERRED:
             seen.discard(pr.number)  # retry next cycle
             if not config.shadow:
                 st["retro_seen"] = {str(n): True for n in seen}
@@ -936,11 +941,11 @@ def _retro_review_pr(
         # t_0a2166a1: the open/post-merge lane already classified the plane
         # down this cycle — defer the retro too, zero spend while parked.
         report.model_parked += 1
-        return "deferred"
+        return ReviewStep.DEFERRED
     diff = get_diff(pr)
     if diff is None:
         report.skipped_diff_unavailable += 1
-        return "deferred"
+        return ReviewStep.DEFERRED
     diff_files, diff_text = diff
 
     try:
@@ -954,10 +959,10 @@ def _retro_review_pr(
                 f"model plane down — retro reviews PARKED this cycle: {exc}")
         report.model_parked += 1
         report._plane_down = True
-        return "deferred"
+        return ReviewStep.DEFERRED
     except ModelUnavailable:
         report.model_unavailable += 1
-        return "deferred"  # retro never caps: the cursor already passed it; retry is free
+        return ReviewStep.DEFERRED  # retro never caps: the cursor already passed it; retry is free
 
     findings = doc.findings
     dropped_here = 0  # MECE round-4 (luna F4-006): per-PR count for the comment
@@ -979,8 +984,8 @@ def _retro_review_pr(
     if not findings and not _has_prior_findings(primary, config, pr.number):
         # all-zombie or clean: post NOTHING on the old PR (zero-noise law);
         # the state record is the audit trail.
-        state.mark_reviewed(st, pr.number, pr.head_sha, "retro:0")
-        return "reviewed"
+        state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.RETRO, 0)
+        return ReviewStep.REVIEWED
 
     rh = f"{pr.head_sha[:12]}{len(findings):04x}"
     previous: list[Finding] = []
@@ -996,16 +1001,16 @@ def _retro_review_pr(
         if shadow_sink:
             shadow_sink(config.repo, pr.number, body)
         report.shadow_only = True
-        state.mark_reviewed(st, pr.number, pr.head_sha, f"shadow:{len(findings)}")
+        state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.SHADOW, len(findings))
         report.retro_reviewed += 1
-        return "shadow"
+        return ReviewStep.SHADOW
     if existing:
         primary.update_comment(config.repo, pr.number, existing[0], body)
     else:
         primary.create_comment(config.repo, pr.number, body)
-    state.mark_reviewed(st, pr.number, pr.head_sha, f"retro:{len(findings)}")
+    state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.RETRO, len(findings))
     report.retro_reviewed += 1
-    return "reviewed"
+    return ReviewStep.REVIEWED
 
 
 def _has_prior_findings(primary: ForgeAdapter, config: RepoConfig, number: int) -> bool:
@@ -1194,14 +1199,24 @@ def _ci_watch_step(
                 report.fix_failures += 1
                 report._fix_failure_notes.append(f"ci@{head[:8]} crash: {type(exc).__name__}")
                 break
-            status = result.get("status")
-            if status == "pr_opened":
+            status = fix_status(result)
+            if status is FixStatus.PR_OPENED:
                 report.ci_fix_prs_opened += 1
-            elif status in ("error", "testfail", "nofix"):
+            elif status in FIX_FAILURES:
                 report.fix_failures += 1
-                report._fix_failure_notes.append(f"ci@{head[:8]} {status}: {str(result.get('reason'))[:80]}")
-                if status == "error":
+                report._fix_failure_notes.append(
+                    f"ci@{head[:8]} {status.value}: {str(result.get('reason'))[:80]}")
+                if status is FixStatus.ERROR:
                     break  # environmental failure: stop burning attempts this cycle
+            elif status in (FixStatus.BLOCKED, FixStatus.SKIPPED):
+                # a rail or policy refused this red-head fix: the issue
+                # escalation below is the human surface, but it is noted
+                report._fix_failure_notes.append(
+                    f"ci@{head[:8]} {status.value}: {str(result.get('reason'))[:80]}")
+            else:
+                report.fix_failures += 1
+                report._fix_failure_notes.append(
+                    f"ci@{head[:8]} unknown-status {raw_fix_status(result)!r}")
         opened = report.ci_fix_prs_opened
     else:
         opened = 0

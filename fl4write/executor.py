@@ -55,6 +55,7 @@ from .config import ForgeBinding, RepoConfig
 from .fixlane import FixLaneBlocked, dependency_depth, escalate, fix_allowed, merge_own_pr, merge_precheck
 from .forges import ForgeError
 from .models import Finding, PullRequest
+from .outcomes import FixStatus
 from .telemetry import TelemetryCustodyError
 
 log = logging.getLogger("fl4write.executor")
@@ -569,13 +570,14 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
 
     _t0 = time.monotonic()
 
-    def _finish(status: str, reason: str = "", **extra) -> dict[str, Any]:
+    def _finish(status: FixStatus, reason: str = "", **extra) -> dict[str, Any]:
+        status = FixStatus(status)  # only an enumerated outcome leaves this lane
         # F10-B002: ONE guarded terminal fix_attempt outcome event per attempt.
         # Infrastructure error returns used to omit the event entirely and
         # telemetry undercounted failures; every path records exactly once.
         try:
             _tel.emit("fix_attempt", repo=pr.repo, path=finding.path,
-                      status=status, reason=reason[:80],
+                      status=status.value, reason=reason[:80],
                       latency_s=round(time.monotonic() - _t0, 1))
         except TelemetryCustodyError:
             raise
@@ -592,13 +594,13 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
     except Exception as exc:  # noqa: BLE001 — rail checks must not escape
         # (the fork_policy assert fires before any belt); fail as an error
         # result so the engine keeps the pending entry for retry.
-        return _finish("error", f"fix rail crashed: {type(exc).__name__}")
+        return _finish(FixStatus.ERROR, f"fix rail crashed: {type(exc).__name__}")
     if blocked_reason:
-        return _finish("blocked", blocked_reason,
+        return _finish(FixStatus.BLOCKED, blocked_reason,
                        escalation=escalate(pr, [finding], blocked_reason))
 
     if dependency_depth(pr, pr.title, config) == "skip":
-        return _finish("skipped", "dependency PR")
+        return _finish(FixStatus.SKIPPED, "dependency PR")
 
     binding = _primary_forge_binding(config)
     try:
@@ -609,9 +611,9 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         raise
     except Exception as exc:  # noqa: BLE001 - F11-B001: containment belt
         log.warning("file fetch crashed for %s@%s: %s", finding.path, pr.head_sha[:8], exc)
-        return _finish("error", f"cannot fetch {finding.path}@{pr.head_sha[:8]}: {type(exc).__name__}")
+        return _finish(FixStatus.ERROR, f"cannot fetch {finding.path}@{pr.head_sha[:8]}: {type(exc).__name__}")
     if content is None:
-        return _finish("error", f"cannot fetch {finding.path}@{pr.head_sha[:8]}")
+        return _finish(FixStatus.ERROR, f"cannot fetch {finding.path}@{pr.head_sha[:8]}")
 
     from .renderer import path_display  # MECE round-5 (terra F5-002): raw
     # paths in the fix prompt can carry control/credential-shaped content —
@@ -666,16 +668,16 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
     except ValueError as exc:  # parse-level (UltraQA round 2): ambiguous or
         # unparseable model output is NOT a transport failure — label it so ops
         # triage doesn't chase the model route for a parse problem
-        return _finish("error", f"model output unparseable: {str(exc)[:120]}")
+        return _finish(FixStatus.ERROR, f"model output unparseable: {str(exc)[:120]}")
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
     except Exception as exc:  # audit A6: network/HTTP/RuntimeError classes
         # crashed whole cycles through the narrow tuple — fail-open means
         # except Exception or it isn't (LEARNINGS #25c)
-        return _finish("error", f"model unavailable: {str(exc)[:120]}")
+        return _finish(FixStatus.ERROR, f"model unavailable: {str(exc)[:120]}")
 
     if fixed is None or not isinstance(fixed, str):
-        return _finish("nofix", "model returned no fix")
+        return _finish(FixStatus.NOFIX, "model returned no fix")
     if fixed == content:
         # F10-E001: the no-op compare is EXACT bytes — a whitespace-only
         # (indentation) change is a REAL fix and must reach the tree. The old
@@ -683,7 +685,7 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         # Live-caught (first real attempt, 2026-09-02): a no-op patch flowed
         # through worktree→commit→push→PR and died as an opaque 422. A patch
         # identical to the original is a nofix, caught BEFORE any writes.
-        return _finish("nofix", "model patch identical to original (no-op)")
+        return _finish(FixStatus.NOFIX, "model patch identical to original (no-op)")
 
     token = _forge_token(binding)
     workdir = Path(tempfile.mkdtemp(prefix="fl4write-fix-"))
@@ -693,7 +695,7 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         # invalid ref; cloning the default branch reverted main-side changes).
         fetch_url = _remote_url(binding, pr.repo)
         if _run(["git", "init", "-q"], cwd=workdir).returncode != 0:
-            return _finish("error", "git init failed")
+            return _finish(FixStatus.ERROR, "git init failed")
         pull_env = _git_hardened_env(_push_token_env(workdir, token))
         askpass_envs.append(pull_env)
         fetch = _run(
@@ -702,16 +704,16 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         )
         _drop_askpass(pull_env)  # token helper gone before any code checkout
         if fetch.returncode != 0:
-            return _finish("error", f"fetch of PR head failed: {fetch.stderr[-100:]}")
+            return _finish(FixStatus.ERROR, f"fetch of PR head failed: {fetch.stderr[-100:]}")
         if _run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], cwd=workdir).returncode != 0:
-            return _finish("error", "checkout of PR head failed")
+            return _finish(FixStatus.ERROR, "checkout of PR head failed")
         head_verify = _run(["git", "rev-parse", "HEAD"], cwd=workdir)
         if head_verify.stdout.strip() != pr.head_sha:
-            return _finish("error", "checked-out SHA does not match PR head — refusing")
+            return _finish(FixStatus.ERROR, "checked-out SHA does not match PR head — refusing")
 
         err = _write_contained(workdir, finding.path, fixed)
         if err:
-            return _finish("error", err)
+            return _finish(FixStatus.ERROR, err)
 
         # F8-002: untrusted test code must never run in the tree we commit
         # from — copy the tree (minus .git) and execute the suite there, so
@@ -720,14 +722,14 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         try:
             copy = _run(["cp", "-a", f"{workdir}/.", f"{testdir}/"], cwd=workdir)
             if copy.returncode != 0:
-                return _finish("error", "test-tree copy failed")
+                return _finish(FixStatus.ERROR, "test-tree copy failed")
             import shutil as _sh
             _sh.rmtree(testdir / ".git", ignore_errors=True)
             tested = _run_tests(testdir, config)
         finally:
             shutil.rmtree(testdir, ignore_errors=True)
         if not tested:
-            return _finish("testfail", "tests failed with fix applied")
+            return _finish(FixStatus.TESTFAIL, "tests failed with fix applied")
 
         # F8-002 + F10-E001: the bytes about to be staged must still be the
         # model-tested patch, byte for byte (tests ran in an isolated copy;
@@ -737,12 +739,12 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         try:
             staged_now = (workdir / finding.path).read_bytes().decode("utf-8")
         except OSError:
-            return _finish("error", "target unreadable before staging (integrity) — refused")
+            return _finish(FixStatus.ERROR, "target unreadable before staging (integrity) — refused")
         if staged_now != fixed:
-            return _finish("error", "target changed after tests (integrity) — refused")
+            return _finish(FixStatus.ERROR, "target changed after tests (integrity) — refused")
         staged = _run(["git", "add", "--", finding.path], cwd=workdir)
         if staged.returncode != 0:
-            return _finish("error", f"git add failed: {staged.stderr[-80:]}")
+            return _finish(FixStatus.ERROR, f"git add failed: {staged.stderr[-80:]}")
         # F12-B001: privileged git ignores global/system config and hooks
         # (test-polluted HOME .gitconfig must never steer the real commit)
         commit_env = _git_hardened_env(_sandbox_env())
@@ -761,7 +763,7 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         # never ride into the commit)
         tree_before = _run(["git", "write-tree"], cwd=workdir, env=commit_env)
         if tree_before.returncode != 0 or not tree_before.stdout.strip():
-            return _finish("error", "cannot capture pre-commit tree (integrity) — refused")
+            return _finish(FixStatus.ERROR, "cannot capture pre-commit tree (integrity) — refused")
         commit = _run(
             ["git", "commit", "-q", "-m",
              f"fix({finding.rule_id}): {scrub.inline(finding.message, 60)}\n\n"
@@ -772,13 +774,13 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
             # empty commit vs environmental failure must be told apart (A8):
             # nofix would misroute ops triage and the ci-watch break heuristic
             if "nothing to commit" in (commit.stderr or ""):
-                return _finish("nofix", "nothing to commit (patch was a no-op)")
-            return _finish("error", f"git commit failed: {commit.stderr[-80:]}")
+                return _finish(FixStatus.NOFIX, "nothing to commit (patch was a no-op)")
+            return _finish(FixStatus.ERROR, f"git commit failed: {commit.stderr[-80:]}")
         tree_after = _run(["git", "rev-parse", "HEAD^{tree}"], cwd=workdir, env=commit_env)
         if tree_after.returncode != 0 or tree_after.stdout.strip() != tree_before.stdout.strip():
             # F12-B001: committed tree != the tree whose bytes were tested —
             # something modified content between staging and commit
-            return _finish("error", "committed tree differs from staged tree (integrity) — refused")
+            return _finish(FixStatus.ERROR, "committed tree differs from staged tree (integrity) — refused")
         # F8-003: a stable hash of head/rule/path/line — plain rule-id
         # branches collided across fix rounds and findings (non-fast-forward
         # pushes failed silently)
@@ -815,7 +817,7 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
             )
             _drop_askpass(push2_env)
             if push2.returncode != 0:
-                return _finish("error", f"push failed: {push2.stderr[-100:]}")
+                return _finish(FixStatus.ERROR, f"push failed: {push2.stderr[-100:]}")
 
         base = base or (_default_branch(pr.repo) if _binding_is_github(binding)
                         else _default_branch(pr.repo, binding=binding))
@@ -837,13 +839,13 @@ def attempt_fix(pr: PullRequest, finding: Finding, config: RepoConfig,
         })
         if not isinstance(new_pr, dict) or not isinstance(new_pr.get("number"), int) \
                 or isinstance(new_pr.get("number"), bool) or not isinstance(new_pr.get("html_url"), str):
-            return _finish("error", "PR creation returned malformed envelope")
-        return _finish("pr_opened", "", pr_number=new_pr["number"],
+            return _finish(FixStatus.ERROR, "PR creation returned malformed envelope")
+        return _finish(FixStatus.PR_OPENED, "", pr_number=new_pr["number"],
                        pr_url=new_pr["html_url"], branch=branch)
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
     except Exception as exc:  # contained into a result dict
-        return _finish("error", str(exc)[:200])
+        return _finish(FixStatus.ERROR, str(exc)[:200])
     finally:
         # MECE round-1 (luna F1-04): token-bearing askpass helpers lived in
         # sibling temp dirs and survived EXCEPTION paths (timeouts etc.) —
