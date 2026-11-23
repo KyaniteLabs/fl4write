@@ -309,6 +309,25 @@ class TestGitClient:
         rb = git_client.run_subprocess(["printf", "hi"], new_session=True, text=False)
         assert rb.stdout == b"hi"
 
+    @staticmethod
+    def _pid_dead_or_zombie(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        # Inside containers whose PID 1 does not reap reparented children (e.g.
+        # Forgejo act_runner job containers), a SIGKILLed grandchild remains in
+        # the process table as State: Z (zombie) where os.kill(pid, 0) still
+        # returns 0. Treat a zombie entry as killed.
+        try:
+            status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return True
+        return any(
+            line.startswith("State:") and line.split(":", 1)[1].lstrip().startswith("Z")
+            for line in status.splitlines()
+        )
+
     def test_run_subprocess_new_session_kills_group_daemons(self, tmp_path):
         pidfile = tmp_path / "pid"
         # a backgrounded daemon holding the pipes — the exact "outlives the suite" class
@@ -319,9 +338,7 @@ class TestGitClient:
         assert time.monotonic() - t0 < 25
         pid = int(pidfile.read_text())
         for _ in range(50):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+            if self._pid_dead_or_zombie(pid):
                 break
             time.sleep(0.1)
         else:
@@ -336,9 +353,7 @@ class TestGitClient:
         assert r.returncode == 0
         pid = int(pidfile.read_text())
         for _ in range(50):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+            if self._pid_dead_or_zombie(pid):
                 return
             time.sleep(0.1)
         os.kill(pid, 9)
