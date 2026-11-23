@@ -41,54 +41,54 @@ def _read_report():
         os.close(descriptor)
 
 
-def main():
-    if len(sys.argv) < 2:
+def _wait_status():
+    if len(sys.argv) < 3:
         return 2
-    mode = sys.argv[1]
-    if mode == "wait":
-        if len(sys.argv) < 3:
-            return 2
-        wait_s = int(sys.argv[2])
-        if wait_s <= 0:
-            return 2
-        deadline = time.monotonic() + wait_s
-        while not STATUS.exists() and time.monotonic() < deadline:
-            time.sleep(0.1)
-        if not STATUS.is_file():
-            return 2
-        sys.stdout.write(STATUS.read_text())
-        return 0
-    if mode == "report":
-        embedded = _read_report()
-        if embedded is None:
-            return 2
-        sys.stdout.buffer.write(base64.b64decode(embedded))
-        return 0
-    if mode != "run":
+    wait_s = int(sys.argv[2])
+    if wait_s <= 0:
         return 2
-    if len(sys.argv) < 6:
+    deadline = time.monotonic() + wait_s
+    while not STATUS.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if not STATUS.is_file():
         return 2
-    uid, gid, timeout = map(int, sys.argv[2:5])
-    command = json.loads(sys.argv[5])
-    if uid <= 0 or gid < 0 or timeout <= 0 or not isinstance(command, list) or not command:
+    sys.stdout.write(STATUS.read_text())
+    return 0
+
+
+def _emit_report():
+    embedded = _read_report()
+    if embedded is None:
         return 2
+    sys.stdout.buffer.write(base64.b64decode(embedded))
+    return 0
+
+
+def _test_env():
+    """Scrubbed test environment, or None when the live-model tail is invalid."""
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8",
            "PYTHONPATH": "/work", "PYTHONDONTWRITEBYTECODE": "1",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
     if len(sys.argv) > 6:
         if len(sys.argv) != 8 or sys.argv[6] != "live-model":
-            return 2
+            return None
         route = json.loads(sys.argv[7])
         if not isinstance(route, dict) or route.get("key_env") != "":
-            return 2
+            return None
         env.update(FL4WRITE_EVAL="1", FL4WRITE_LIVE_EVAL_PROXY_SOCKET="/model-proxy/model.sock",
                    FL4WRITE_EVAL_MODEL=json.dumps(route))
-    def _enter_work():
-        # Run after CPython drops to (uid, gid): with --cap-drop ALL, uid 0 lacks
-        # CAP_DAC_OVERRIDE so chdir('/work') before setuid fails on 0500 _pack() trees.
-        os.chdir("/work")
+    return env
 
+
+def _enter_work():
+    # Run after CPython drops to (uid, gid): with --cap-drop ALL, uid 0 lacks
+    # CAP_DAC_OVERRIDE so chdir('/work') before setuid fails on 0500 _pack() trees.
+    os.chdir("/work")
+
+
+def _supervise(command, env, uid, gid, timeout):
+    """Run the suite as (uid, gid); kill its whole process group on every exit."""
     result = {"kind": "deferred", "reason": "test process unavailable"}
     process = None
     try:
@@ -117,6 +117,20 @@ def main():
                 process.wait()
     except OSError:
         result = {"kind": "deferred", "reason": "test process unavailable"}
+    return result
+
+
+def _run_suite():
+    if len(sys.argv) < 6:
+        return 2
+    uid, gid, timeout = map(int, sys.argv[2:5])
+    command = json.loads(sys.argv[5])
+    if uid <= 0 or gid < 0 or timeout <= 0 or not isinstance(command, list) or not command:
+        return 2
+    env = _test_env()
+    if env is None:
+        return 2
+    result = _supervise(command, env, uid, gid, timeout)
     embedded = _read_report()
     if embedded is not None:
         result["report_b64"] = embedded
@@ -126,6 +140,19 @@ def main():
     # Keep the bounded tmpfs report available until the host collects it.
     while True:
         time.sleep(60)
+
+
+def main():
+    if len(sys.argv) < 2:
+        return 2
+    mode = sys.argv[1]
+    if mode == "wait":
+        return _wait_status()
+    if mode == "report":
+        return _emit_report()
+    if mode != "run":
+        return 2
+    return _run_suite()
 
 
 if __name__ == "__main__":
