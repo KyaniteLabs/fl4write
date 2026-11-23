@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
+from typing import Any
 
 
 class EvidenceError(ValueError):
@@ -94,52 +95,68 @@ def seal_bundle(source: Path, destination: Path) -> dict[str, str]:
             shutil.rmtree(temporary)
 
 
-def verify_bundle(reference: dict) -> dict[str, Path]:
+def _verified_manifest(reference: Any) -> tuple[Path, Path, dict[str, Any]]:
+    """Check the reference, bundle root and sealed manifest; return them."""
+    if not isinstance(reference, dict) or set(reference) != {"path", "sha256"}:
+        raise EvidenceError("invalid evidence reference")
+    root = Path(reference["path"])
+    digest = reference["sha256"]
+    if (not isinstance(digest, str) or len(digest) != 64 or root.name != digest
+            or root.is_symlink() or not root.is_dir() or root.stat().st_mode & 0o222):
+        raise EvidenceError("evidence bundle is mutable or misidentified")
+    manifest = root / "bundle.json"
+    if manifest.is_symlink() or manifest.stat().st_mode & 0o222:
+        raise EvidenceError("evidence manifest is mutable")
+    raw = manifest.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise EvidenceError("evidence manifest digest changed")
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or set(data) != {"version", "files"}
+            or data["version"] != 1 or not isinstance(data["files"], dict)
+            or not {"head.tar", "manifest.json"} <= data["files"].keys()):
+        raise EvidenceError("invalid evidence manifest")
+    return root, manifest, data
+
+
+def _scan_bundle(root: Path, manifest: Path) -> tuple[dict[str, Path], set[str]]:
+    """Walk the bundle: every entry immutable and unlinked; files and dirs by name."""
+    actual = {}
+    actual_dirs = set()
+    for path in root.rglob("*"):
+        if path.is_symlink() or path.stat().st_mode & 0o222:
+            raise EvidenceError("evidence contains mutable or linked entries")
+        if path.is_dir():
+            if path != root:
+                actual_dirs.add(path.relative_to(root).as_posix())
+            continue
+        if path.is_file() and path != manifest:
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise EvidenceError("nonregular evidence")
+            actual[path.relative_to(root).as_posix()] = path
+    return actual, actual_dirs
+
+
+def _implied_dirs(files: dict[str, Any]) -> set[str]:
+    # Cycle-6: directories were checked for writability but never
+    # compared — an extra dir (even mode-locked) passed silently.
+    # Expected dirs are exactly the ancestors implied by manifest
+    # files (review round 2: parents-only dropped intermediates and
+    # refused legitimate nested bundles).
+    expected_dirs = set()
+    for name in files:
+        for parent in Path(name).parents:
+            if str(parent) != ".":
+                expected_dirs.add(str(parent))
+    return expected_dirs
+
+
+def verify_bundle(reference: Any) -> dict[str, Path]:
     try:
-        if not isinstance(reference, dict) or set(reference) != {"path", "sha256"}:
-            raise EvidenceError("invalid evidence reference")
-        root = Path(reference["path"])
-        digest = reference["sha256"]
-        if (not isinstance(digest, str) or len(digest) != 64 or root.name != digest
-                or root.is_symlink() or not root.is_dir() or root.stat().st_mode & 0o222):
-            raise EvidenceError("evidence bundle is mutable or misidentified")
-        manifest = root / "bundle.json"
-        if manifest.is_symlink() or manifest.stat().st_mode & 0o222:
-            raise EvidenceError("evidence manifest is mutable")
-        raw = manifest.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != digest:
-            raise EvidenceError("evidence manifest digest changed")
-        data = json.loads(raw)
-        if (not isinstance(data, dict) or set(data) != {"version", "files"}
-                or data["version"] != 1 or not isinstance(data["files"], dict)
-                or not {"head.tar", "manifest.json"} <= data["files"].keys()):
-            raise EvidenceError("invalid evidence manifest")
-        actual = {}
-        actual_dirs = set()
-        for path in root.rglob("*"):
-            if path.is_symlink() or path.stat().st_mode & 0o222:
-                raise EvidenceError("evidence contains mutable or linked entries")
-            if path.is_dir():
-                if path != root:
-                    actual_dirs.add(path.relative_to(root).as_posix())
-                continue
-            if path.is_file() and path != manifest:
-                if not stat.S_ISREG(path.stat().st_mode):
-                    raise EvidenceError("nonregular evidence")
-                actual[path.relative_to(root).as_posix()] = path
+        root, manifest, data = _verified_manifest(reference)
+        actual, actual_dirs = _scan_bundle(root, manifest)
         if actual.keys() != data["files"].keys():
             raise EvidenceError("evidence bundle contents changed")
-        # Cycle-6: directories were checked for writability but never
-        # compared — an extra dir (even mode-locked) passed silently.
-        # Expected dirs are exactly the ancestors implied by manifest
-        # files (review round 2: parents-only dropped intermediates and
-        # refused legitimate nested bundles).
-        expected_dirs = set()
-        for name in data["files"]:
-            for parent in Path(name).parents:
-                if str(parent) != ".":
-                    expected_dirs.add(str(parent))
-        if actual_dirs != expected_dirs:
+        if actual_dirs != _implied_dirs(data["files"]):
             raise EvidenceError("evidence bundle directories changed")
         for name, path in actual.items():
             if hashlib.sha256(path.read_bytes()).hexdigest() != data["files"][name]:
