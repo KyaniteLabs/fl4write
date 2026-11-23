@@ -22,6 +22,13 @@ from fl4write.models import Finding, PullRequest, ReviewDoc
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+
+def _executor_family_src() -> str:
+    """executor.py plus its split modules (executor_fix / executor_verify /
+    executor_merge): source laws pinned on the fix, verify and merge lanes
+    must hold wherever the code now lives."""
+    return "".join(p.read_text() for p in sorted((REPO_ROOT / "fl4write").glob("executor*.py")))
+
 RAW = {
     "repo": "KyaniteLabs/fl4write",
     "forges": {
@@ -1297,9 +1304,12 @@ class TestMECERound3SolPins:
         assert "\\## spoof" in body  # the spoof survives only as literal text
 
     def test_verify_drop_before_tests(self):
-        src = (REPO_ROOT / "fl4write/executor.py").read_text()
-        i = src.find("def verify_diff_tests")
-        j = src.find("def open_issue")
+        # verify_diff_tests moved to executor_verify.py; its fetch → drop →
+        # checkout sequence lives in _verify_checkout
+        src = (REPO_ROOT / "fl4write/executor_verify.py").read_text()
+        i = src.find("def _verify_checkout")
+        j = src.find("\ndef ", i + 1)
+        assert 0 <= i < j
         seg = src[i:j]
         assert "_drop_askpass(pull_env)" in seg
         drop_at = seg.find("_drop_askpass(pull_env)")
@@ -2431,7 +2441,7 @@ class TestMECERound6SolPins:
         assert green is False  # no junit evidence written -> gate failure
 
     def test_verify_argv_source_laws(self):
-        src = (REPO_ROOT / "fl4write/executor.py").read_text()
+        src = _executor_family_src()
         assert "argv += [\"--\"] + py_tests" in src  # paths ride behind '--'
         assert '" ".join(py_tests)' not in src  # never joined-then-split
         assert "shlex.split(config.test_cmd)" in src  # quoted cmds survive
@@ -3437,7 +3447,7 @@ class TestMECERound8SolB:
         assert "m1" in out  # model calls beyond the 3N raw-line window survive
 
     def test_merge_gate_source_laws(self):
-        src = (REPO_ROOT / "fl4write/executor.py").read_text()
+        src = _executor_family_src()
         assert '"sha": pr_data["head"]["sha"]' in src  # F8-004 precondition
         assert "/status" in src and "_combined_status" in src  # F8-005
         assert "fl4write-fix-test-" in src  # F8-002 isolation copy
@@ -4356,7 +4366,7 @@ class TestMECERound11Exec:
         assert out.get("m1", "").startswith("1/2"), out  # malformed quarantined
 
     def test_pagination_loops_have_liveness_caps(self):
-        src = (REPO_ROOT / "fl4write/executor.py").read_text()
+        src = _executor_family_src()
         assert src.count(">20 full pages") >= 2  # own-PR scan + check-runs
 
 
@@ -4952,7 +4962,7 @@ class TestMECERound12AnalyzerProbes:
         assert _self_contradicting("The code doesn\u2019t fail or crash. Tests pass.") is True
 
     def test_attempt_fix_git_hardening_laws(self):
-        src = (REPO_ROOT / "fl4write/executor.py").read_text()
+        src = _executor_family_src()
         assert "_git_hardened_env" in src and "GIT_CONFIG_GLOBAL" in src
         assert "fl4write-test-home-" in src  # per-run disposable test HOME
         assert "write-tree" in src and "HEAD^{tree}" in src
