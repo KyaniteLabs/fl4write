@@ -27,7 +27,7 @@ defaults:
 jobs:
   mutation:
     name: mutation-score
-    runs-on: docker
+    runs-on: fj-small
     timeout-minutes: 30
     container:
       image: python:3.12-bookworm@sha256:14a4933e6cef421424f7a66d89a3f4eafcbd0d90e0a822251f298e05132dc735
