@@ -167,6 +167,10 @@ class ForgeBinding(_StrictModel):
     # unauthenticated calls look configured
 
 
+def _default_screen_modes() -> list[typing.Literal["pr", "file"]]:
+    return ["file"]
+
+
 class ModelRoute(_StrictModel):
     endpoint: str = Field(pattern=r"^https?://")  # http allowed: BYO-LLM localhost routers
 
@@ -193,8 +197,19 @@ class ModelRoute(_StrictModel):
     seed: int | None = None  # reproducibility for regression triage
     thinking: typing.Literal["enabled", "disabled"] | None = None
     reasoning_effort: typing.Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
+    json_mode: bool = False
+    malformed_retries: int = Field(default=0, ge=0, le=1)
     protocol: typing.Literal["chat", "systemone"] = "chat"
     screen_threshold: float = Field(default=0.15, ge=0.0, le=1.0)
+    screen_modes: list[typing.Literal["pr", "file"]] = Field(default_factory=_default_screen_modes)
+    screen_window_chars: int | None = Field(default=None, ge=256, le=32768)
+
+    @field_validator("screen_modes")
+    @classmethod
+    def _screen_modes_valid(cls, v: list[typing.Literal["pr", "file"]]) -> list[typing.Literal["pr", "file"]]:
+        if not v or len(v) != len(set(v)):
+            raise ValueError("screen_modes must be a non-empty list of distinct modes ('pr', 'file')")
+        return v
 
 
 class FixLaneConfig(_StrictModel):

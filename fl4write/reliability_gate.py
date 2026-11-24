@@ -1,0 +1,117 @@
+"""Paired model promotion gate (CS ruling RULING-fl4write-nucbox-20261123.md).
+
+Evaluates a candidate model against the incumbent on the frozen >= 50-defect
+reliability corpus across paired runs and enforces all four promotion criteria:
+  1. Paired recall delta 95% CI lower bound >= -0.05 (not worse by > 5 points)
+  2. Candidate grounded precision >= incumbent grounded precision
+  3. Malformed output rate after one capped retry <= 0.005 (0.5%)
+  4. Grounding failure rate <= 0.01 (1.0%)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+TEMP_SWEEP: tuple[float, ...] = (0.3, 0.7, 1.0)
+MAX_RECALL_DROP = 0.05
+MAX_MALFORMED_RATE = 0.005
+MAX_GROUNDING_FAILURE_RATE = 0.01
+Z_95 = 1.959963984540054
+
+
+def paired_recall_delta_ci95(
+    candidate_hits: dict[str, bool],
+    incumbent_hits: dict[str, bool],
+) -> tuple[float, float, float]:
+    """Return (delta, ci95_low, ci95_high) for candidate - incumbent paired recall.
+
+    Uses the standard paired binomial variance with continuity/Agresti-Min
+    stabilization so discordant pairs (b, c) remain well-behaved at small counts.
+    """
+    keys = sorted(set(candidate_hits) & set(incumbent_hits))
+    n = len(keys)
+    if n == 0:
+        raise ValueError("paired recall requires at least one common defect case")
+    b = sum(1 for k in keys if candidate_hits[k] and not incumbent_hits[k])
+    c = sum(1 for k in keys if not candidate_hits[k] and incumbent_hits[k])
+    delta = (b - c) / n
+    # Agresti-Min (+0.5 per discordant cell) avoids degenerate 0-width CI when b=c=0.
+    n_adj = n + 2.0
+    b_adj, c_adj = b + 0.5, c + 0.5
+    p_diff = (b_adj - c_adj) / n_adj
+    var = ((b_adj + c_adj) / n_adj - p_diff * p_diff) / n_adj
+    se = math.sqrt(max(0.0, var))
+    return delta, max(-1.0, p_diff - Z_95 * se), min(1.0, p_diff + Z_95 * se)
+
+
+def evaluate_promotion_gate(
+    candidate: dict[str, Any],
+    incumbent: dict[str, Any],
+) -> dict[str, Any]:
+    """Evaluate all four CS Q4 promotion criteria on paired candidate vs incumbent runs.
+
+    Expected keys per summary dict:
+      - ``defect_hits``: dict[case_id, bool] (True = caught)
+      - ``grounded_tp``: int, ``grounded_fp``: int
+      - ``total_calls``: int
+      - ``malformed_after_retry``: int
+      - ``grounding_failures``: int
+    """
+    cand_hits: dict[str, bool] = candidate["defect_hits"]
+    inc_hits: dict[str, bool] = incumbent["defect_hits"]
+    delta, ci_lo, ci_hi = paired_recall_delta_ci95(cand_hits, inc_hits)
+
+    cand_denom = int(candidate["grounded_tp"]) + int(candidate["grounded_fp"])
+    inc_denom = int(incumbent["grounded_tp"]) + int(incumbent["grounded_fp"])
+    cand_prec = (int(candidate["grounded_tp"]) / cand_denom) if cand_denom > 0 else 0.0
+    inc_prec = (int(incumbent["grounded_tp"]) / inc_denom) if inc_denom > 0 else 0.0
+
+    total_calls = max(1, int(candidate["total_calls"]))
+    malformed_rate = int(candidate["malformed_after_retry"]) / total_calls
+    grounding_fail_rate = int(candidate["grounding_failures"]) / total_calls
+
+    checks: dict[str, dict[str, Any]] = {
+        "recall_within_5pp_ci95": {
+            "passed": ci_lo >= -MAX_RECALL_DROP,
+            "delta": round(delta, 4),
+            "ci95": [round(ci_lo, 4), round(ci_hi, 4)],
+            "floor": -MAX_RECALL_DROP,
+        },
+        "grounded_precision_ge_incumbent": {
+            "passed": cand_prec >= inc_prec,
+            "candidate": round(cand_prec, 4),
+            "incumbent": round(inc_prec, 4),
+        },
+        "malformed_after_retry_le_0_5pct": {
+            "passed": malformed_rate <= MAX_MALFORMED_RATE,
+            "rate": round(malformed_rate, 6),
+            "cap": MAX_MALFORMED_RATE,
+        },
+        "grounding_failure_le_1pct": {
+            "passed": grounding_fail_rate <= MAX_GROUNDING_FAILURE_RATE,
+            "rate": round(grounding_fail_rate, 6),
+            "cap": MAX_GROUNDING_FAILURE_RATE,
+        },
+    }
+    promoted = all(bool(c["passed"]) for c in checks.values())
+    return {"promoted": promoted, "checks": checks}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Evaluate paired candidate vs incumbent promotion gate")
+    parser.add_argument("--candidate", type=Path, required=True, help="Candidate summary JSON")
+    parser.add_argument("--incumbent", type=Path, required=True, help="Incumbent summary JSON")
+    args = parser.parse_args(argv)
+    result = evaluate_promotion_gate(
+        json.loads(args.candidate.read_text(encoding="utf-8")),
+        json.loads(args.incumbent.read_text(encoding="utf-8")),
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if result["promoted"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

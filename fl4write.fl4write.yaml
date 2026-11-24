@@ -12,13 +12,16 @@ model:
   # LAN endpoint is launcher-provided (nucbox exports FL4WRITE_MODEL_ENDPOINT,
   # same pattern as FL4WRITE_TRUSTED_MODEL_ENDPOINTS); the tracked config keeps
   # a placeholder so no host address rides the public repo.
-  # Primary: Inkling-2-Mini (UD-Q4_K_XL + DSpark on AMD HRX Loom, :46378).
+  # Primary: Inkling-2-Mini (AMD HRX Loom 0.2.0 + DSpark, :46378, 16k ctx in leased windows).
+  # Per CS ruling RULING-fl4write-nucbox-20261123.md: temp 0.7 (not 1.0 default)
+  # and 1 capped malformed-JSON retry; promotion gated on frozen >=50 reliability sweep.
   endpoint: ${FL4WRITE_MODEL_ENDPOINT}
   model: Inkling-2-Mini
   key_env: ''
-  temperature: 1.0
+  temperature: 0.7
   max_tokens: 6000
   reasoning_effort: low
+  malformed_retries: 1
 fallback_model:
   endpoint: http://127.0.0.1:8908/v1/chat/completions
   model: Qwen3.8-27B
@@ -26,14 +29,16 @@ fallback_model:
   temperature: 0.2
   max_tokens: 8000
 screen_model:
-  # Lever 2 cascade: LiquidAI d1-2b System-1 decision model (/v1/systemone,
-  # 16k ubatch on :46408) scores each whole-file chunk with calibrated noul
-  # probability and zero output tokens; chunks >= screen_threshold go to
-  # Inkling-2-Mini for deep review.
-  endpoint: http://127.0.0.1:46408/v1/systemone
+  # Lever 2 cascade: LiquidAI d1-2b System-1 decision model (/v1/systemone).
+  # Per CS ruling RULING-fl4write-nucbox-20261123.md: PR-diff screening ONLY
+  # until whole-file held-out window calibration passes; 1400-char diff-sized
+  # windows with max aggregation fit inside the shared :46406 (-ub 512) service.
+  endpoint: http://127.0.0.1:46406/v1/systemone
   model: d1-2b
   key_env: ''
   protocol: systemone
+  screen_modes: [pr]
+  screen_window_chars: 1400
   screen_threshold: 0.15
   temperature: 0.0
   max_tokens: 1

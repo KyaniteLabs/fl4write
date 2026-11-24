@@ -68,12 +68,16 @@ class TestSystemOneConfig:
         monkeypatch.setenv("FL4WRITE_MODEL_ENDPOINT", "http://127.0.0.1:46378/v1/chat/completions")
         cfg = load_config(Path(__file__).resolve().parents[1] / "fl4write.fl4write.yaml")
         assert cfg.model.model == "Inkling-2-Mini"
+        assert cfg.model.temperature == pytest.approx(0.7)
         assert cfg.model.reasoning_effort == "low"
+        assert cfg.model.malformed_retries == 1
         assert cfg.model.protocol == "chat"
         assert cfg.screen_model is not None
         assert cfg.screen_model.model == "d1-2b"
         assert cfg.screen_model.protocol == "systemone"
-        assert cfg.screen_model.endpoint == "http://127.0.0.1:46408/v1/systemone"
+        assert cfg.screen_model.screen_modes == ["pr"]
+        assert cfg.screen_model.screen_window_chars == 1400
+        assert cfg.screen_model.endpoint == "http://127.0.0.1:46406/v1/systemone"
 
 
 class TestSystemOneProtocol:

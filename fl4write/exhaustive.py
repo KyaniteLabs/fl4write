@@ -764,7 +764,9 @@ def _run_round(ctx: _RunContext) -> bool:
             args.chunk_chars,
             getattr(args, "_fake_responses", None),
             state_dir / "recon-checkpoints" / f"round-{state['round']+1:04d}-{head}.json",
-            screen_route=config.screen_model,
+            screen_route=(config.screen_model
+                          if config.screen_model is not None and "file" in config.screen_model.screen_modes
+                          else None),
             concurrency=getattr(config, "concurrency", 1),
         )
     common = _round_common(ctx, pending, manifest, coverage, budget, usage, findings)

@@ -54,9 +54,12 @@ def round_transport(args, config, budget_path, request_sha):
     budget = RoundBudget(budget_path, request_sha, args.max_model_calls, args.max_output_tokens)
     previous = os.environ.get("FL4WRITE_MODEL_PROXY_SOCKET")
     try:
+        _screen = (config.screen_model
+                   if config.screen_model is not None and "file" in config.screen_model.screen_modes
+                   else None)
         with ModelProxy(config.model, max_calls=args.max_model_calls,
                         max_output_tokens=args.max_output_tokens, reserve=budget.reserve,
-                        screen_route=config.screen_model) as proxy:
+                        screen_route=_screen) as proxy:
             args._model_proxy = proxy
             os.environ["FL4WRITE_MODEL_PROXY_SOCKET"] = str(proxy.socket_path)
             yield budget

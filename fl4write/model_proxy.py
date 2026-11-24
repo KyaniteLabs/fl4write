@@ -246,6 +246,8 @@ class ModelProxy:
             expected["thinking"] = {"type": route.thinking}
         if route.reasoning_effort is not None:
             expected["reasoning_effort"] = route.reasoning_effort
+        if route.json_mode:
+            expected["response_format"] = {"type": "json_object"}
         return (isinstance(payload, dict)
                 and set(payload) == set(expected) | {"messages"}
                 and all(

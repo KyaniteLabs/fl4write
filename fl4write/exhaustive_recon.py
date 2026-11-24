@@ -113,24 +113,32 @@ class ReconProgress:
             self.save()
 
     def _charged_call(self, request, route, prompt, call, system, envelope):
-        """Charge one attempt (call slot + reserved output tokens) before dispatch."""
+        """Charge one attempt (call slot + reserved output tokens) before dispatch.
+
+        When ``route.malformed_retries > 0`` on a findings pass, a malformed-JSON
+        ValueError triggers at most one additional charged retry (never free).
+        """
         from .analyzer import extract_json
         from .exhaustive_core import Deferred
 
-        with self.lock:
-            if (self.value["attempts"] >= request["max_calls"]
-                    or (self.value["attempts"] + 1) * self.attempt_tokens > request["max_tokens"]):
-                raise Deferred("model call or reserved output-token budget exhausted before full coverage")
-            self.value["attempts"] += 1
-            self.save()
-        try:
-            return extract_json(call(route, prompt, "file", system), envelope_key=envelope)
-        except Exception as exc:
-            from .telemetry import TelemetryCustodyError
-            from .writeguard import OutOfBoundsWrite
-            if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
-                raise
-            raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
+        retries = int(getattr(route, "malformed_retries", 0)) if envelope == "findings" else 0
+        for attempt in range(1 + retries):
+            with self.lock:
+                if (self.value["attempts"] >= request["max_calls"]
+                        or (self.value["attempts"] + 1) * self.attempt_tokens > request["max_tokens"]):
+                    raise Deferred("model call or reserved output-token budget exhausted before full coverage")
+                self.value["attempts"] += 1
+                self.save()
+            try:
+                return extract_json(call(route, prompt, "file", system), envelope_key=envelope)
+            except Exception as exc:
+                from .telemetry import TelemetryCustodyError
+                from .writeguard import OutOfBoundsWrite
+                if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
+                    raise
+                if isinstance(exc, ValueError) and attempt < retries:
+                    continue
+                raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
 
     def response(self, index, prompt, request, route, call, system):
         from .exhaustive_core import Deferred
@@ -262,6 +270,28 @@ class _ConcurrentPass:
     def _call_for(self, ordinal: int):
         return _fake_call(self.fake_queue, ordinal) if self.fake_queue is not None else self.caller
 
+    def _await_findings_leg(self, future: Future[dict[Any, Any]], prompt: str, *, keep_deferred: bool) -> dict[Any, Any]:
+        """Resolve a deep findings leg, applying at most one charged retry on malformed JSON."""
+        from .exhaustive_core import Deferred, _RECON_SYSTEM
+
+        try:
+            return future.result()
+        except Exception as exc:
+            if isinstance(exc, ValueError) and int(getattr(self.route, "malformed_retries", 0)) > 0:
+                retry_call = self._call_for(self.fresh_dispatched)
+                self.fresh_dispatched += 1
+                one_shot = self.route.model_copy(update={"malformed_retries": 0})
+                return self.progress._charged_call(
+                    self.request, one_shot, prompt, retry_call, _RECON_SYSTEM, "findings",
+                )
+            if keep_deferred and isinstance(exc, Deferred):
+                raise
+            from .telemetry import TelemetryCustodyError
+            from .writeguard import OutOfBoundsWrite
+            if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
+                raise
+            raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
+
     def plain_window(self, window: list[_Task], admissible: int) -> None:
         from .exhaustive_core import Deferred, _RECON_SYSTEM, _validated
 
@@ -275,13 +305,13 @@ class _ConcurrentPass:
             futures.append(self.pool.submit(
                 _invoke, self._call_for(self.fresh_dispatched + offset), self.route, prompt,
                 _RECON_SYSTEM, "findings"))
+        self.fresh_dispatched += admissible
         for offset, future in enumerate(futures):
             path, source, digest, start, end, prompt = window[offset]
-            value = _await_leg(future, keep_deferred=False)
+            value = self._await_findings_leg(future, prompt, keep_deferred=False)
             self.findings += _validated(value, path, start, end, source)
             self.progress.accept(prompt, value)
             self.coverage.append(_coverage_row(path, source, digest, start, end))
-        self.fresh_dispatched += admissible
         if admissible < len(window):
             # The window clipped on a ceiling: the admissible chunks above
             # completed and accepted, the remainder is refused — the same
@@ -330,7 +360,7 @@ class _ConcurrentPass:
         # and entries are held, never written here, so the window's accepts
         # stay strictly in index order.
         for offset, future in deeps:
-            rows[offset] = _await_leg(future, keep_deferred=True)
+            rows[offset] = self._await_findings_leg(future, window[offset][5], keep_deferred=True)
         self._accept_cascade_rows(window, rows)
 
     def _accept_cascade_rows(self, window: list[_Task],
