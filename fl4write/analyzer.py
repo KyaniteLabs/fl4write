@@ -198,6 +198,10 @@ def _system_prompt(mode: str = "pr") -> str:
 
 
 def _model_payload(route: ModelRoute, prompt: str, mode: str = "pr", system: str | None = None) -> dict:
+    if route.protocol == "systemone":
+        from .systemone import build_payload
+
+        return build_payload(prompt, system if system is not None else _SCREEN_SYSTEM)
     payload: dict = {
         "model": route.model,
         "messages": [
@@ -211,7 +215,40 @@ def _model_payload(route: ModelRoute, prompt: str, mode: str = "pr", system: str
         payload["seed"] = route.seed
     if route.thinking is not None:
         payload["thinking"] = {"type": route.thinking}
+    if route.reasoning_effort is not None:
+        payload["reasoning_effort"] = route.reasoning_effort
     return payload
+
+
+def _extract_model_output(route: ModelRoute, data: dict) -> tuple[str, dict]:
+    if route.protocol == "systemone":
+        from .systemone import decode_flag_response
+
+        try:
+            return decode_flag_response(data, route.screen_threshold)
+        except ValueError as exc:
+            raise _ModelBadPayload(f"route {route.model}: {exc} (payload-assert failed)") from exc
+    choices = data.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    msg = choice.get("message")
+    content = msg.get("content", "") if isinstance(msg, dict) else ""
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    if not isinstance(content, str):
+        # F10-A01: truthy non-string content (numbers, dicts) crashed the
+        # JSON scan with an uncaught TypeError and skipped the fallback
+        raise _ModelBadPayload("model returned non-string content (payload-assert failed)")
+    if not content:
+        # F9-001: outcome events must carry ok — the caller emits ok=False;
+        # an inconclusive event used to default 'healthy' in calibration
+        raise _ModelBadPayload("model returned empty content (payload-assert failed)")
+    if choice.get("finish_reason") == "length":
+        raise _ModelBadPayload(
+            f"route {route.model}: completion truncated at max_tokens={route.max_tokens} "
+            "(finish_reason=length) — raise max_tokens or split the diff"
+        )
+    return content, usage
 
 
 def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | None = None) -> str:
@@ -247,26 +284,7 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
     _lat = max(0.0, time.monotonic() - _t0)
     if not isinstance(data, dict):
         raise _ModelBadPayload("model returned non-object JSON envelope (payload-assert failed)")
-    choices = data.get("choices")
-    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
-    msg = choice.get("message")
-    content = msg.get("content", "") if isinstance(msg, dict) else ""
-    _usage = data.get("usage")
-    if not isinstance(_usage, dict):
-        _usage = {}
-    if not isinstance(content, str):
-        # F10-A01: truthy non-string content (numbers, dicts) crashed the
-        # JSON scan with an uncaught TypeError and skipped the fallback
-        raise _ModelBadPayload("model returned non-string content (payload-assert failed)")
-    if not content:
-        # F9-001: outcome events must carry ok — the caller emits ok=False;
-        # an inconclusive event used to default 'healthy' in calibration
-        raise _ModelBadPayload("model returned empty content (payload-assert failed)")
-    if choice.get("finish_reason") == "length":
-        raise _ModelBadPayload(
-            f"route {route.model}: completion truncated at max_tokens={route.max_tokens} "
-            "(finish_reason=length) — raise max_tokens or split the diff"
-        )
+    content, _usage = _extract_model_output(route, data)
     # success recorded ONLY after every validation passed (Sol#6: empty/
     # truncated responses used to count ok, then count again as failures)
     from . import telemetry as _tel_ok

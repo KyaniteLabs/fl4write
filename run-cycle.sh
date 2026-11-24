@@ -142,7 +142,7 @@ fi
 # endpoint from the environment (${FL4WRITE_MODEL_ENDPOINT} placeholder).
 # Without it the hourly scheduler alert-fallbacks this repo every cycle.
 if [ -z "${FL4WRITE_MODEL_ENDPOINT:-}" ]; then
-    export FL4WRITE_MODEL_ENDPOINT=http://127.0.0.1:46399/v1/chat/completions
+    export FL4WRITE_MODEL_ENDPOINT=http://127.0.0.1:46378/v1/chat/completions
 fi
 
 # Telemetry custody (card t_dd1d922a; enforced F1, card t_1030735e):

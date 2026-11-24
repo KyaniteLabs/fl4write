@@ -236,25 +236,38 @@ class ModelProxy:
             with self.lock:
                 self.children.discard(child)
 
+    @staticmethod
+    def _matches_chat_payload(route, payload) -> bool:
+        expected = {"model": route.model, "temperature": route.temperature,
+                    "max_tokens": route.max_tokens}
+        if route.seed is not None:
+            expected["seed"] = route.seed
+        if route.thinking is not None:
+            expected["thinking"] = {"type": route.thinking}
+        if route.reasoning_effort is not None:
+            expected["reasoning_effort"] = route.reasoning_effort
+        return (isinstance(payload, dict)
+                and set(payload) == set(expected) | {"messages"}
+                and all(
+                    (payload[k] == v and (
+                        type(payload[k]) is type(v)
+                        or (k == "temperature" and type(payload[k]) in (int, float) and type(v) in (int, float))
+                    ))
+                    for k, v in expected.items()
+                ))
+
     def _selected(self, value):
         """The (route, key) pair a request matches exactly; None when it matches none."""
+        from .systemone import validate_payload
+
+        payload = value["payload"]
         for route, key in self._pairs:
-            payload = value["payload"]
-            expected = {"model": route.model, "temperature": route.temperature,
-                        "max_tokens": route.max_tokens}
-            if route.seed is not None:
-                expected["seed"] = route.seed
-            if route.thinking is not None:
-                expected["thinking"] = {"type": route.thinking}
-            if (value["endpoint"] == route.endpoint and isinstance(payload, dict)
-                    and set(payload) == set(expected) | {"messages"}
-                    and all(
-                        (payload[k] == v and (
-                            type(payload[k]) is type(v)
-                            or (k == "temperature" and type(payload[k]) in (int, float) and type(v) in (int, float))
-                        ))
-                        for k, v in expected.items()
-                    )):
+            if value["endpoint"] != route.endpoint:
+                continue
+            if route.protocol == "systemone":
+                if validate_payload(payload):
+                    return route, key
+            elif self._matches_chat_payload(route, payload):
                 return route, key
         return None
 
@@ -265,12 +278,13 @@ class ModelProxy:
         if selected is None:
             raise ProxyError("model request differs from selected route")
         route, key = selected
-        messages = value["payload"]["messages"]
-        if (not isinstance(messages, list) or len(messages) != 2
-                or any(not isinstance(m, dict) or set(m) != {"role", "content"}
-                       or m["role"] != role or not isinstance(m["content"], str)
-                       for m, role in zip(messages, ("system", "user")))):
-            raise ProxyError("invalid model messages")
+        if route.protocol == "chat":
+            messages = value["payload"]["messages"]
+            if (not isinstance(messages, list) or len(messages) != 2
+                    or any(not isinstance(m, dict) or set(m) != {"role", "content"}
+                           or m["role"] != role or not isinstance(m["content"], str)
+                           for m, role in zip(messages, ("system", "user")))):
+                raise ProxyError("invalid model messages")
         with self.lock:
             if (self.closed or self.calls >= self.max_calls
                     or self.reserved_output_tokens + self.charge > self.max_output_tokens):

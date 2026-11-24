@@ -192,6 +192,9 @@ class ModelRoute(_StrictModel):
     max_tokens: int = Field(default=4000, ge=1, le=1_048_576)
     seed: int | None = None  # reproducibility for regression triage
     thinking: typing.Literal["enabled", "disabled"] | None = None
+    reasoning_effort: typing.Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
+    protocol: typing.Literal["chat", "systemone"] = "chat"
+    screen_threshold: float = Field(default=0.15, ge=0.0, le=1.0)
 
 
 class FixLaneConfig(_StrictModel):
@@ -648,9 +651,24 @@ class RepoConfig(_StrictModel):
             raise ValueError(f"severity_vocab must be {_SEVERITY_ORDER} (renderer is vocab-hardcoded)")
         return v
 
+    @field_validator("model")
+    @classmethod
+    def _primary_is_chat(cls, v: ModelRoute) -> ModelRoute:
+        if v.protocol != "chat":
+            raise ValueError(
+                f"model route must use protocol='chat', got {v.protocol!r} "
+                "(protocol='systemone' is only valid for screen_model)"
+            )
+        return v
+
     @field_validator("fallback_model")
     @classmethod
     def _fallback_differs(cls, v: ModelRoute | None, info) -> ModelRoute | None:
+        if v is not None and v.protocol != "chat":
+            raise ValueError(
+                f"fallback_model route must use protocol='chat', got {v.protocol!r} "
+                "(protocol='systemone' is only valid for screen_model)"
+            )
         primary = info.data.get("model")
         if v is not None and primary is not None and (v.endpoint, v.model) == (primary.endpoint, primary.model):
             log.warning(
