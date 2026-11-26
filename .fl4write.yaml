@@ -46,3 +46,69 @@ retro_audit:
   enabled: true
   lookback_days: 90
   max_per_cycle: 5
+gate:
+  schema_version: 3
+  repo: git.kyanitelabs.tech/KyaniteLabs/fl4write
+  merger: fl4write
+  approver: kyanite-factory
+  repo_scope:
+    organizations:
+      github.com: KyaniteLabs
+      git.kyanitelabs.tech: KyaniteLabs
+    additional_repositories:
+      - git.kyanitelabs.tech/simon/fleet
+  gates: [ci, security, code_review, adversarial, ultraqa, visual, operator_paths]
+  ci_contexts: ["ci / test (pull_request)"]
+  ci_producers:
+    "ci / test (pull_request)": forgejo-actions
+  required_paths: [run-cycle]
+  old_required_paths: []
+  visual_states: [headless]
+  freshness_seconds: 86400
+  producers:
+    ci: forgejo-actions
+    security: security
+    code_review: engineering
+    adversarial: security
+    ultraqa: product
+    visual: design
+    operator_paths: engineering
+  risk:
+    paths:
+      high:
+        - .fl4write.yaml
+        - .github/workflows/**
+        - .forgejo/workflows/**
+        - fl4write/appauth.py
+        - fl4write/forges.py
+        - fl4write/executor.py
+        - fl4write/gatekeeper.py
+        - fl4write/telemetry.py
+        - fl4write/scrub.py
+        - fl4write/writeguard.py
+        - fl4write/mergepolicy.py
+        - fl4write/fixlane.py
+        - fl4write/exhaustive_fix.py
+        - fl4write/config.py
+      medium:
+        - fl4write/**
+        - tests/**
+        - run-cycle.sh
+      low:
+        - docs/**
+        - README.md
+        - CHANGELOG.md
+        - CONTRIBUTING.md
+        - "**/*.md"
+      additive_flagged: []
+    documentation_paths: [README.md, CHANGELOG.md, CONTRIBUTING.md, docs/**, "**/*.md"]
+    rendered_paths: []
+    low_max_lines: 200
+    medium_max_lines: 1000
+    low_max_files: 10
+  identities:
+    simon: human
+    simongonzalezdc: human
+    fl4write: agent
+    kyanite-factory: agent
+  trusted_authors: []
