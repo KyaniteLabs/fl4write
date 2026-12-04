@@ -364,7 +364,7 @@ def _retro_review_pr(
     """One retro review: same pipeline as post-merge, plus the freshness gate.
     Returns 'reviewed' | 'shadow' | 'deferred' (deferred = retried later)."""
     from . import engine_omni as _eo
-    from .analyzer import ModelPlaneDown, ModelUnavailable, analyze
+    from .analyzer import ModelPlaneDown, ModelTruncated, ModelUnavailable, analyze
     from . import gatekeeper
 
     if getattr(report, "_plane_down", False):
@@ -390,6 +390,10 @@ def _retro_review_pr(
         report.model_parked += 1
         report._plane_down = True
         return ReviewStep.DEFERRED
+    except ModelTruncated:
+        # Row 50: answered but truncated at the token budget — not model-down.
+        report.model_truncated += 1
+        return ReviewStep.DEFERRED  # retry is free in retro; no model-down count
     except ModelUnavailable:
         report.model_unavailable += 1
         return ReviewStep.DEFERRED  # retro never caps: the cursor already passed it; retry is free

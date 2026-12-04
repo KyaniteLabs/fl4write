@@ -192,17 +192,19 @@ def _bump_model_failures(st: dict[str, Any], pr: PullRequest) -> int:
 def _unavailable_after_deterministic(pr: PullRequest, deterministic: list[Finding],
                                      config: RepoConfig, primary: ForgeAdapter,
                                      shadow_sink: ShadowSink | None, st: dict[str, Any],
-                                     report: CycleReport, post_merge: bool) -> ReviewStep:
+                                     report: CycleReport, post_merge: bool,
+                                     truncated: bool = False) -> ReviewStep:
     # MECE round-6 (luna-max F6-C007): the deterministic verify
     # finding must never be swallowed by a model outage — post it now
     # (verify evidence is model-independent), then mark reviewed
     _post_deterministic(pr, deterministic, config, primary, shadow_sink, post_merge)
     report.reviewed += 1
+    _label = "completion truncated" if truncated else "model unavailable"
     if config.shadow:
         report.alerts.append(
-            f"#{pr.number}: model unavailable — deterministic verify finding "
+            f"#{pr.number}: {_label} — deterministic verify finding "
             f"posted to the shadow sink (live retries under its own cap)")
-        return ReviewStep.MODEL_UNAVAILABLE
+        return ReviewStep.DEFERRED if truncated else ReviewStep.MODEL_UNAVAILABLE
     # F11-C003 (reopened F6-C007): posting the deterministic finding
     # must NOT terminalize the SHA — the old mark_reviewed made
     # 'reviewed:1' and needs_review False, so the deferred model
@@ -212,32 +214,40 @@ def _unavailable_after_deterministic(pr: PullRequest, deterministic: list[Findin
     # idempotent while only the deterministic finding exists.
     fails = _bump_model_failures(st, pr)
     report.alerts.append(
-        f"#{pr.number}: model unavailable — deterministic verify finding posted "
+        f"#{pr.number}: {_label} — deterministic verify finding posted "
         f"(model analysis deferred; attempt {fails}/{MODEL_FAILURE_CAP} at this SHA)")
     if fails >= MODEL_FAILURE_CAP:
         state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.MODEL_FAILED_CAP)
         report.alerts.append(
-            f"#{pr.number}: model failed {fails}x at this SHA after the "
+            f"#{pr.number}: model analysis failed {fails}x at this SHA after the "
             f"deterministic finding — needs human look")
         return ReviewStep.MODEL_FAILED_CAP
-    return ReviewStep.MODEL_UNAVAILABLE
+    return ReviewStep.DEFERRED if truncated else ReviewStep.MODEL_UNAVAILABLE
 
 
 def _on_model_unavailable(pr: PullRequest, findings: list[Finding], config: RepoConfig,
                           primary: ForgeAdapter, shadow_sink: ShadowSink | None,
                           st: dict[str, Any], report: CycleReport, post_merge: bool,
-                          exc: Exception) -> ReviewStep:
+                          exc: Exception, truncated: bool = False) -> ReviewStep:
     deterministic = [f for f in findings if f.category == "CI"]
     if deterministic:
         return _unavailable_after_deterministic(
-            pr, deterministic, config, primary, shadow_sink, st, report, post_merge)
-    report.model_unavailable += 1
+            pr, deterministic, config, primary, shadow_sink, st, report, post_merge,
+            truncated=truncated)
+    # Row 50: an answered-but-truncated completion is NOT model-down — it gets
+    # its own counter so `model_down` stays a truthful outage signal.
+    if truncated:
+        report.model_truncated += 1
+    else:
+        report.model_unavailable += 1
     # MECE round-6 (luna-max F6-C005): shadow runs must not consume the
-    # LIVE model-failure counters or reach the live model-failed-cap — the
-    # live cutover then never retries the SHA
+    # LIVE model-failure counters or reach the live model-failed-cap —
+    # the live cutover then never retries the SHA
     if config.shadow:
-        log.warning("model unavailable for %s#%s (shadow): %s", config.repo, pr.number, exc)
-        return ReviewStep.MODEL_UNAVAILABLE
+        log.warning("%s for %s#%s (shadow): %s",
+                    "completion truncated" if truncated else "model unavailable",
+                    config.repo, pr.number, exc)
+        return ReviewStep.DEFERRED if truncated else ReviewStep.MODEL_UNAVAILABLE
     fails = _bump_model_failures(st, pr)
     if fails >= MODEL_FAILURE_CAP:
         # Terminal: stop retrying this SHA (the alert asks for a human);
@@ -245,6 +255,12 @@ def _on_model_unavailable(pr: PullRequest, findings: list[Finding], config: Repo
         state.mark_reviewed(st, pr.number, pr.head_sha, ReviewMark.MODEL_FAILED_CAP)
         report.alerts.append(f"#{pr.number}: model failed {fails}x at this SHA — needs human look")
         return ReviewStep.MODEL_FAILED_CAP
+    if truncated:
+        report.alerts.append(
+            f"#{pr.number}: completion truncated at the token budget (not model-down) — "
+            f"retried and deferred; attempt {fails}/{MODEL_FAILURE_CAP} at this SHA: {exc}")
+        log.warning("completion truncated for %s#%s: %s", config.repo, pr.number, exc)
+        return ReviewStep.DEFERRED
     log.warning("model unavailable for %s#%s: %s", config.repo, pr.number, exc)
     return ReviewStep.MODEL_UNAVAILABLE
 

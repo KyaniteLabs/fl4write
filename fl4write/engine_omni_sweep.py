@@ -416,7 +416,7 @@ def _omni_analyze_file(
 ) -> tuple[ReviewDoc | None, bool]:
     """Review one file. Returns (doc, stop): doc None + stop False = file
     skipped (unscannable), stop True = end this cycle's scan."""
-    from .analyzer import ModelPlaneDown, ModelUnavailable, analyze
+    from .analyzer import ModelPlaneDown, ModelTruncated, ModelUnavailable, analyze
 
     synth = PullRequest(
         forge=primary.name, number=0, repo=config.repo,
@@ -434,6 +434,11 @@ def _omni_analyze_file(
         report._plane_down = True
         log.warning("omnisweep model plane down at %s (parked, no counters): %s", path, exc)
         return None, True
+    except ModelTruncated as exc:
+        # Row 50: the route answered but the completion was cut off at the
+        # token budget — not model-down. Counted separately, same retry-then-
+        # skip walk (cursor never live-locks on one oversized file).
+        return None, _omni_model_unavailable(st, report, path, exc, truncated=True)
     except ModelUnavailable as exc:
         return None, _omni_model_unavailable(st, report, path, exc)
     return doc, False
@@ -441,10 +446,14 @@ def _omni_analyze_file(
 
 def _omni_model_unavailable(
     st: dict[str, Any], report: CycleReport, path: str, exc: Exception,
+    truncated: bool = False,
 ) -> bool:
     """Count a model failure on one file; True = stop (one retry next cycle,
     cursor holds), False = skipped and recorded as unscannable."""
-    report.model_unavailable += 1
+    if truncated:
+        report.model_truncated += 1
+    else:
+        report.model_unavailable += 1
     fails = int(st.setdefault("omni_file_fails", {}).get(path, 0)) + 1
     st["omni_file_fails"][path] = fails
     # A linear tree walk must never LIVeLOCK on one file (live-caught:
@@ -457,7 +466,8 @@ def _omni_model_unavailable(
         st["omni_cursor"] = path
         log.warning("omnisweep: %s unscannable after %d attempts — skipped, recorded", path, fails)
         return False
-    log.warning("omnisweep model unavailable at %s (attempt %d): %s", path, fails, exc)
+    log.warning("omnisweep %s at %s (attempt %d): %s",
+                "completion truncated" if truncated else "model unavailable", path, fails, exc)
     return True  # one retry next cycle, cursor holds
 
 

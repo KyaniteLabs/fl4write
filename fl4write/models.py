@@ -86,6 +86,7 @@ class CycleReport:
     mirror_dedup: int = 0
     fix_escalations: int = 0
     model_unavailable: int = 0
+    model_truncated: int = 0  # row 50: answered but cut off at the token budget — NOT model-down
     model_parked: int = 0  # t_0a2166a1: reviews parked by a dead model plane
     _plane_down: bool = False  # t_0a2166a1: cycle latch set on first ModelPlaneDown
     shadow_only: bool = False

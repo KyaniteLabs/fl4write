@@ -106,7 +106,7 @@ def _review_pr(
     "model-unavailable", "model-parked", "deferred", "fix-deferred") for
     later retry.
     Dependency filtering occurs separately before this function is called."""
-    from .analyzer import ModelPlaneDown, ModelUnavailable, analyze
+    from .analyzer import ModelPlaneDown, ModelTruncated, ModelUnavailable, analyze
 
     if getattr(report, "_plane_down", False):
         # t_0a2166a1: a sibling review this cycle already classified the
@@ -132,6 +132,12 @@ def _review_pr(
     except ModelPlaneDown as exc:
         return _park_plane_down(pr, findings, config, primary, shadow_sink, report,
                                 post_merge, exc)
+    except ModelTruncated as exc:
+        # Row 50: the provider answered but every completion was cut off at
+        # the token budget (reasoning models). NOT model-down — counted in
+        # model_truncated and deferred for a later cycle.
+        return _on_model_unavailable(pr, findings, config, primary, shadow_sink, st,
+                                     report, post_merge, exc, truncated=True)
     except ModelUnavailable as exc:
         return _on_model_unavailable(pr, findings, config, primary, shadow_sink, st,
                                      report, post_merge, exc)

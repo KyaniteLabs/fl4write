@@ -464,7 +464,7 @@ def format_cycle_line(report, config) -> str:
         f"omni={report.omni_scanned}/{report.omni_findings}f "
         f"ci_red={report.ci_red_heads} ci_fix={report.ci_fix_prs_opened} "
         f"ci_esc={report.ci_escalations} "
-        f"already_done={report.already_done} mirror_dedup={report.mirror_dedup} dep_skipped={report.skipped_dependency} model_down={report.model_unavailable} "
+        f"already_done={report.already_done} mirror_dedup={report.mirror_dedup} dep_skipped={report.skipped_dependency} model_down={report.model_unavailable} model_truncated={report.model_truncated} "
         f"model_parked={report.model_parked} "
         f"mirror_degraded={report.mirror_degraded} listing_failures={report.listing_failures} "
         f"gate_dropped={report.gatekeeper_dropped} gate_fail={report.gatekeeper_failed} "
