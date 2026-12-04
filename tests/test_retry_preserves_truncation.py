@@ -21,6 +21,10 @@ Contract pinned here:
 - a two-PR cycle in which PR#1 truncates and its retry fails still reviews
   PR#2: the plane is NOT parked, `model_down` stays 0, the truncation is
   counted as `model_truncated`, and PR#1's SHA stays retryable.
+
+The characterised reply fixtures and the scripted-response helper live in
+`tests/test_reasoning_truncation.py` (same ledger row) and are imported here
+rather than re-declared.
 """
 
 from __future__ import annotations
@@ -34,54 +38,17 @@ from fl4write import analyzer, cli, state
 from fl4write.analyzer import analyze
 from fl4write.engine import run_cycle
 from test_fl4write import FakeForge, make_config, make_pr
+from test_reasoning_truncation import REVIEWED, TRUNCATED, _Resp
 
-
-# The exact characterised reply shape (content empty, reasoning ate the budget).
-TRUNCATED = {
-    "choices": [{
-        "message": {"role": "assistant", "content": "", "reasoning_content": "r" * 16_547},
-        "finish_reason": "length",
-    }],
-    "usage": {
-        "prompt_tokens": 912,
-        "completion_tokens": 4000,
-        "completion_tokens_details": {"reasoning_tokens": 3999},
-    },
-}
-
-REVIEWED = {
-    "choices": [{"message": {"content": json.dumps({"findings": []})}, "finish_reason": "stop"}],
-    "usage": {"prompt_tokens": 912, "completion_tokens": 14},
-}
+# The marker the scripted provider keys on. It travels in the prompt, so the
+# same script serves the analyzer-level and the cycle-level cases.
+MARKER = "DIFF-MARKER"
 
 # A plain empty reply: no reasoning signal, no length finish.
 PLAIN_EMPTY = {"choices": [{"message": {"content": ""}}]}
 
 # A body that is not JSON at all.
 MALFORMED = "this is not json"
-
-# The marker the scripted provider keys on. It travels in the prompt, so the
-# same script serves the analyzer-level and the cycle-level cases.
-MARKER = "DIFF-MARKER"
-
-
-class _Resp:
-    def __init__(self, body):
-        if isinstance(body, (bytes, bytearray)):
-            self._body = bytes(body)
-        elif isinstance(body, str):
-            self._body = body.encode()
-        else:
-            self._body = json.dumps(body).encode()
-
-    def read(self, n=None):
-        return self._body if n is None else self._body[:n]
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
 
 
 def _transport_error() -> Exception:
