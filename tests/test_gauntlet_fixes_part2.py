@@ -236,7 +236,10 @@ class TestMECESolPins:
     def test_single_dash_flags_refused(self):
         from fl4write.cli import _unknown_flags
         assert _unknown_flags(["c", "cfg.yaml", "-lvie"]) == ["-lvie"]
-        assert _unknown_flags(["c", "cfg.yaml", "-h"]) == ["-h"]
+        # GH #55: -h/--help are now known (tests/test_cli_help.py); the
+        # single-dash rule itself is unchanged — any other one-dash flag
+        # is still refused
+        assert _unknown_flags(["c", "cfg.yaml", "-o"]) == ["-o"]
         assert _unknown_flags(["c", "cfg.yaml", "-"]) == []
         assert _unknown_flags(["c", "cfg.yaml", "--live", "-fixes"]) == ["-fixes"]
 

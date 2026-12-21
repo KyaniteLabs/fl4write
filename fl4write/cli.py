@@ -195,6 +195,38 @@ _KNOWN_FLAGS = ("--live", "--fixes", "--issues", "--omni")
 # known. MECE round-6 (luna-max F6-301): shadow is CONFIGURED per repo
 # (schema default false; the fleet sets it explicitly) — --live is the
 # explicit live belt, never implied by the absence of a flag.
+# GH #55: -h/--help are acted on too (usage printed, exit 0), so the typo
+# guard must not refuse them — `python3 -m fl4write.cli --help` used to
+# exit 2 with only "unknown flag(s): --help".
+_HELP_FLAGS = ("-h", "--help")
+
+_USAGE = """usage: python3 -m fl4write.cli <config.yaml> [--live] [--fixes] [--issues] [--omni]
+
+Run one fl4write review cycle for the repository named in <config.yaml>.
+
+positional arguments:
+  config.yaml           the repository's config file (.fl4write.yaml); exactly one
+
+options:
+  --live                post reviews and fixes for real (default: shadow mode,
+                        which records what would be posted and writes nothing)
+  --fixes               run the fix lane this cycle (patch PRs for findings)
+  --issues              run issue triage this cycle
+  --omni                run the omnisweep (whole-tree pass) this cycle with
+                        the per-cycle file cap raised to 50
+  -h, --help            show this message and exit
+
+environment:
+  FL4WRITE_CYCLE_BUDGET_S   wall-clock budget per cycle in seconds
+                            (default 840, max 86400)
+""".rstrip("\n")
+
+
+def _print_usage(file=None) -> None:
+    # file=None lets print() resolve sys.stdout at CALL time (a default of
+    # `file=sys.stdout` would bind the interpreter's original stream at import
+    # and dodge test capture / redirects)
+    print(_USAGE, file=file)
 
 
 def _is_flag_token(arg: str) -> bool:
@@ -208,8 +240,9 @@ def _unknown_flags(argv: list[str]) -> list[str]:
     """Flags the CLI does not know. MECE round-1 (sol F1-006): unknown
     arguments were silently ignored — a typo like --lvie for --live ran the
     cycle in the WRONG mode (silent mis-operation, and worse for shadow-mode
-    typos). Every flag must be explicit."""
-    return [a for a in argv[1:] if _is_flag_token(a) and a not in _KNOWN_FLAGS]
+    typos). Every flag must be explicit. -h/--help are known (GH #55)."""
+    return [a for a in argv[1:] if _is_flag_token(a)
+            and a not in _KNOWN_FLAGS and a not in _HELP_FLAGS]
 
 
 def _cycle_budget_s() -> int | None:
@@ -235,7 +268,13 @@ def _cycle_budget_s() -> int | None:
 
 def _parse_argv(argv: list[str]) -> tuple[str, bool, bool, bool, bool] | None:
     """Typo guard + positional contract. None = refuse (message printed,
-    caller exits 2). Returns (config_path, live, run_fixes, run_issues, omni)."""
+    caller exits 2). Returns (config_path, live, run_fixes, run_issues, omni).
+    -h/--help prints the usage to stdout and raises SystemExit(0) — the
+    argparse convention the sibling entry points already follow (GH #55):
+    help outranks the typo guard, like `--help` does for argparse."""
+    if any(a in _HELP_FLAGS for a in argv[1:]):
+        _print_usage()
+        raise SystemExit(0)
     unknown = _unknown_flags(argv)
     if unknown:
         print(f"unknown flag(s): {', '.join(unknown)} — refusing to run (typo guard)",
