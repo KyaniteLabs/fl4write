@@ -17,7 +17,7 @@ BLOCK = _SOURCE.split(
     1)[0].split("\n", 1)[1]
 
 
-def _run_block(tmp_path, lines, *, mode=0o600, preset=None, create=True):
+def _run_block(tmp_path, lines, *, mode=0o600, preset=None, create=True, path_prepend=None):
     home = tmp_path / "home"
     cfg_dir = home / ".config" / "fl4write"
     cfg_dir.mkdir(parents=True)
@@ -32,8 +32,12 @@ def _run_block(tmp_path, lines, *, mode=0o600, preset=None, create=True):
     script.append(BLOCK)
     script.append('printf "TOK=%s\\n" "${CODESITTER_FORGEJO_TOKEN:-}"')
     script.append('printf "KEY=%s\\n" "${CODESITTER_DEEPSEEK_KEY:-}"')
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+    if path_prepend is not None:
+        # the fake `stat` must shadow the host's: this directory goes first
+        path = f"{path_prepend}{os.pathsep}{path}"
     proc = subprocess.run(
-        ["env", "-i", "PATH=" + os.environ.get("PATH", "/usr/bin:/bin"),
+        ["env", "-i", "PATH=" + path,
          "bash", "-c", "\n".join(script)],
         capture_output=True, text=True, timeout=20)
     assert proc.returncode == 0, proc.stderr
@@ -89,3 +93,70 @@ class TestInteractiveContractUntouched:
             hits = [ln for ln in BLOCK.splitlines()
                     if needle in ln and not ln.lstrip().startswith("#")]
             assert all("${" in ln or "grep" in ln or "$1" in ln for ln in hits), hits
+
+
+def _fake_stat(tmp_path, bsd_mode):
+    """A `stat` that behaves like BSD/macOS stat: GNU `-c` is an illegal
+    option (exit 1), `-f %Lp` prints the given mode. ``bsd_mode=None`` makes
+    BOTH forms fail (a stat we cannot read a mode from at all). The shim
+    shadows the host stat through PATH, so the block's fallback is exercised
+    on Linux CI exactly as a macOS runner would hit it."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "stat"
+    shim.write_text(
+        "#!/bin/sh\n"
+        '# fake BSD/macOS stat (GH #54 regression)\n'
+        'if [ "$1" = "-c" ]; then\n'
+        '    echo "stat: illegal option -- c" >&2\n'
+        '    exit 1\n'
+        'fi\n'
+        'if [ "$1" = "-f" ] && [ "$2" = "%Lp" ] && [ -n "' + (bsd_mode or "") + '" ]; then\n'
+        '    echo "' + (bsd_mode or "") + '"\n'
+        '    exit 0\n'
+        'fi\n'
+        'echo "stat: usage: stat [-FlLnqrsx] [-f format] file ..." >&2\n'
+        "exit 1\n")
+    shim.chmod(0o755)
+    return bin_dir
+
+
+class TestBsdStatFallback:
+    """GH #54: `stat -c %a` is GNU-only. On macOS/BSD it fails, the mode read
+    '?' and every 0600 env file was refused as not owner-private — the
+    credentials silently never loaded. The block must fall back to the BSD
+    form and keep refusing anything it cannot read as owner-private."""
+
+    def test_bsd_stat_fallback_loads_private_file(self, tmp_path):
+        fake_bin = _fake_stat(tmp_path, "600")
+        out, log = _run_block(
+            tmp_path, ["CODESITTER_FORGEJO_TOKEN=tok-bsd-123\n"],
+            path_prepend=fake_bin)
+        assert out["TOK"] == "tok-bsd-123"
+        assert "env-file: CODESITTER_FORGEJO_TOKEN loaded" in log
+        assert "not owner-private" not in log
+
+    def test_bsd_stat_fallback_still_refuses_permissive_file(self, tmp_path):
+        fake_bin = _fake_stat(tmp_path, "644")
+        out, log = _run_block(
+            tmp_path, ["CODESITTER_FORGEJO_TOKEN=tok-leak\n"],
+            path_prepend=fake_bin)
+        assert out["TOK"] == ""
+        assert "mode 644 is not owner-private" in log and "NOT read" in log
+        assert "tok-leak" not in log
+
+    def test_unreadable_mode_is_refused_fail_closed(self, tmp_path):
+        # neither stat form answers: the mode is unknown, so the file is NOT
+        # read (an unknown mode is never treated as owner-private)
+        fake_bin = _fake_stat(tmp_path, None)
+        out, log = _run_block(
+            tmp_path, ["CODESITTER_FORGEJO_TOKEN=tok-unknown\n"],
+            path_prepend=fake_bin)
+        assert out["TOK"] == ""
+        assert "mode ? is not owner-private" in log
+        assert "tok-unknown" not in log
+
+    def test_block_names_both_stat_forms(self):
+        # tripwire: the fallback is the BSD form, tried after the GNU one
+        assert "stat -c %a" in BLOCK and "stat -f %Lp" in BLOCK
+        assert BLOCK.index("stat -c %a") < BLOCK.index("stat -f %Lp")

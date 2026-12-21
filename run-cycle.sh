@@ -95,7 +95,15 @@ _bashrc_export() {  # $1 = VAR name; prints the unquoted value or nothing
 FL4WRITE_ENV_FILE=${FL4WRITE_ENV_FILE:-$HOME/.config/fl4write/env}
 _ENV_FILE_USABLE=no
 if [ -f "$FL4WRITE_ENV_FILE" ]; then
-    _env_mode=$(stat -c %a "$FL4WRITE_ENV_FILE" 2>/dev/null || echo '?')
+    # `stat -c %a` is GNU-only (Linux). BSD/macOS stat rejects -c and prints
+    # the same low-three-digit octal mode with `stat -f %Lp`, so try that
+    # second (GH #54: on macOS the first form failed, the mode read '?' and
+    # every 0600 env file was refused as "not owner-private" — credentials
+    # silently never loaded). Neither form answering still reads '?' and the
+    # file is REFUSED below: an unreadable mode is never owner-private.
+    _env_mode=$(stat -c %a "$FL4WRITE_ENV_FILE" 2>/dev/null \
+        || stat -f %Lp "$FL4WRITE_ENV_FILE" 2>/dev/null \
+        || echo '?')
     case "$_env_mode" in
         600|400) _ENV_FILE_USABLE=yes ;;
         *)
