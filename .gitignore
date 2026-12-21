@@ -11,5 +11,11 @@ logs/
 .omx/
 .omx-state-locks.identity.json
 
+# Secrets never land in the tree (CY-SECRET-003, GH #56): local env files and
+# private-key material. `.env.example` / `*.pem.md` style docs are unaffected.
+.env
+*.pem
+*.key
+
 # Mutation testing (mutmut)
 mutants/

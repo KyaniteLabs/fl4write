@@ -122,7 +122,11 @@ def _combined_status(config: RepoConfig, sha: str) -> str | None:
         combined = _ex._gh_api("GET", f"/repos/{config.repo}/commits/{sha}/status")
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception:  # noqa: BLE001 - status probe failure = not green
+    except Exception as exc:  # noqa: BLE001 - status probe failure = not green
+        # GH #56: fail-closed is right, but a refused merge with no reason in
+        # the log reads like a red CI; name the probe failure
+        log.warning("combined-status probe failed for %s@%s (%s: %s) — treated as not green",
+                    config.repo, sha[:12], type(exc).__name__, exc)
         return None
     return (combined or {}).get("state") if isinstance(combined, dict) else None
 

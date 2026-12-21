@@ -276,7 +276,11 @@ def _probe_head(primary: ForgeAdapter, repo: str) -> str | None:
     import re as _re_sha
     try:
         _h = primary.head_check_runs(repo)
-    except Exception:  # noqa: BLE001 - probing never blocks a sweep
+    except Exception as exc:  # noqa: BLE001 - probing never blocks a sweep
+        # GH #56: used to vanish silently — the sweep then ran on the
+        # commit-sha fallback (or unanchored) with nothing in the log
+        log.warning("omni head probe failed on %s (%s: %s) — trying the commit-sha anchor",
+                    repo, type(exc).__name__, exc)
         _h = None
     if isinstance(_h, (tuple, list)) and len(_h) == 2 \
             and isinstance(_h[0], str) and _re_sha.fullmatch(r"[0-9a-f]{40}", _h[0]):
@@ -290,7 +294,11 @@ def _probe_head(primary: ForgeAdapter, repo: str) -> str | None:
     if callable(_hs):
         try:
             _sha = _hs(repo)
-        except Exception:  # noqa: BLE001 - probing never blocks a sweep
+        except Exception as exc:  # noqa: BLE001 - probing never blocks a sweep
+            # GH #56: both probes failing used to return None silently; a
+            # live sweep then deferred (or restarted) with no reason logged
+            log.warning("omni commit-sha probe failed on %s (%s: %s) — no trusted HEAD anchor this cycle",
+                        repo, type(exc).__name__, exc)
             return None
         if isinstance(_sha, str) and _re_sha.fullmatch(r"[0-9a-f]{40}", _sha):
             return _sha

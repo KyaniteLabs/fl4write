@@ -157,8 +157,11 @@ class _VerifyRecorder:
             _tel.emit("verify_tests", repo=self.pr.repo, head=self.pr.head_sha[:10],
                       cmd=cmd, files=self.test_files, ok=False,
                       unverified=True, unverified_kind=kind, reason=str(reason)[:80], **extra)
-        except Exception:  # noqa: BLE001 - telemetry never blocks
-            pass
+        except Exception as exc:  # noqa: BLE001 - telemetry never blocks
+            # GH #56: contained, but logged — the unverified outcome is
+            # already recorded in the result; the sink failure is named too
+            log.warning("telemetry emit verify_tests failed for %s#%s (%s: %s)",
+                        self.pr.repo, self.pr.number, type(exc).__name__, exc)
 
 
 def _expired(deadline: float | None) -> bool:
@@ -221,8 +224,9 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
             rec.unverified(f"infra: {type(exc).__name__}")
         except TelemetryCustodyError:
             raise
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001 — the infra failure itself is logged above
+            log.warning("verify_diff_tests: unverified record failed for %s#%s (%s: %s)",
+                        pr.repo, pr.number, type(exc).__name__, exc)
         return None
     finally:
         for e in verify_askpass:  # MECE round-1 (luna F1-04): drop on every path

@@ -79,8 +79,10 @@ class _FixAttempt:
                       latency_s=round(time.monotonic() - self._t0, 1))
         except TelemetryCustodyError:
             raise
-        except Exception:  # noqa: BLE001 — telemetry never aborts the attempt
-            pass
+        except Exception as exc:  # noqa: BLE001 — telemetry never aborts the attempt
+            # GH #56: contained, but logged — an undercounting sink is visible
+            log.warning("telemetry emit fix_attempt failed for %s#%s (%s: %s)",
+                        self.pr.repo, self.pr.number, type(exc).__name__, exc)
         out: dict[str, Any] = {"status": status, "reason": reason}
         out.update(extra)
         return out

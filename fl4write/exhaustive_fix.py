@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -29,6 +30,7 @@ from .config import ForgeBinding, RepoConfig
 from . import forge_urls, git_client, http_client, mergepolicy, writeguard
 from .fixlane import FixLaneBlocked, merge_own_pr
 from .telemetry import TelemetryCustodyError
+
 # The local half (patch -> proved commit) lives in exhaustive_fix_patch; its
 # names are re-exported here so callers, tests and monkeypatch seams keep
 # resolving through this module.
@@ -51,6 +53,8 @@ from .exhaustive_fix_patch import (  # noqa: F401 — re-exports
     _verify_unchanged as _verify_unchanged,
     _write_file as _write_file,
 )
+
+log = logging.getLogger("fl4write.exhaustive_fix")
 
 
 _NoRedirect = http_client.NoRedirectHandler  # back-compat alias
@@ -453,7 +457,12 @@ def _protected_decision(forge, config: RepoConfig, number: int, head: str):
         files = forge.changed_files(config.repo, number)
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception:  # noqa: BLE001 — unreadable changed-file list = fail closed
+    except Exception as exc:  # noqa: BLE001 — unreadable changed-file list = fail closed
+        # GH #56: the refusal is recorded downstream (files_unavailable), but
+        # the CAUSE used to vanish; a merge refused for no visible reason
+        # reads like a policy decision rather than a transport failure
+        log.warning("changed-file list unreadable for %s#%s (%s: %s) — merge treated as protected",
+                    config.repo, number, type(exc).__name__, exc)
         files = None
     return mergepolicy.decide(repo=config.repo, pr=number, head=head,
                               changed_files=files, gate_policy=config.gate)

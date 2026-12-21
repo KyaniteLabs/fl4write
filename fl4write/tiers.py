@@ -27,6 +27,7 @@ scheduler ALSO prints the aggregate plan line for runner.log.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -35,6 +36,8 @@ from pathlib import Path
 
 from . import forge_urls, http_client, scrub, writeguard
 from .timestamps import parse_iso
+
+log = logging.getLogger("fl4write.tiers")
 
 TIER_CADENCE_S = {"hot": 3600, "warm": 4 * 3600, "cold": 24 * 3600}
 STATE_DIR = Path.home() / ".fl4write"
@@ -190,7 +193,11 @@ def _probe_pushed(owner_type: str, owner: str, token_env: str = "CODESITTER_GITH
             if dt is not None and isinstance(name, str) and name:
                 out[name] = dt.timestamp()
         return out
-    except Exception:  # noqa: BLE001 — probe failure never blocks scheduling
+    except Exception as exc:  # noqa: BLE001 — probe failure never blocks scheduling
+        # GH #56: an empty result reads as "no pushes" and silently reorders
+        # the cadence; schedule anyway, but say why the probe was empty
+        log.warning("pushed_at probe failed (%s: %s) — scheduling on stale timestamps",
+                    type(exc).__name__, exc)
         return {}
 
 

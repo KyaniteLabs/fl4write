@@ -150,8 +150,11 @@ def _sandbox_env_for(home: str) -> dict[str, str]:
         if real_user.is_dir():
             prev = out.get("PYTHONPATH")
             out["PYTHONPATH"] = str(real_user) + (os.pathsep + prev if prev else "")
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 — the sandbox env still builds without it
+        # GH #56: this used to be a silent `pass`, so a sandboxed subprocess
+        # losing pytest (user-site not re-exposed) had no trace in the log
+        log.warning("sandbox env: user-site packages not re-exposed (%s: %s)",
+                    type(exc).__name__, exc)
     for k in list(out):
         if any(s in k.upper() for s in _SECRET_ENV_KEYS):
             out.pop(k, None)

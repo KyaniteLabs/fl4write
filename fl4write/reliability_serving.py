@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -102,8 +105,11 @@ def _gather_local_serving_state():
             continue
         try:
             files.append((p, Path(p).read_text()))
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 — skip, but never silently
+            # GH #56: behaviour unchanged (the remote probe script skips the
+            # same way); the omitted drop-in is now visible in the log
+            log.warning("unit fragment %s unreadable (%s: %s) — manifest omits it", p,
+                        type(exc).__name__, exc)
 
     proc = Path('/proc') / str(pid)
     try:

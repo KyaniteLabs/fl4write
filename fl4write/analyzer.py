@@ -725,8 +725,11 @@ def _screen_says_skip(pr: PullRequest, diff_text: str, config: RepoConfig, mode:
     try:
         from . import telemetry as _tel_screen
         _tel_screen.emit("screen_skipped", repo=pr.repo, pr=pr.number, model=route.model)
-    except Exception:  # noqa: BLE001 — telemetry never gates a review
-        pass
+    except Exception as exc:  # noqa: BLE001 — telemetry never gates a review
+        # GH #56: contained, but no longer silent (a telemetry sink that is
+        # down must show up in the log, not only as an undercount)
+        log.warning("telemetry emit screen_skipped failed for %s#%s (%s: %s)",
+                    pr.repo, pr.number, type(exc).__name__, exc)
     return True
 
 
