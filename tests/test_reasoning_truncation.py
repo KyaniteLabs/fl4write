@@ -200,3 +200,96 @@ def test_persistent_truncation_counts_truncated_not_model_down(monkeypatch, tmp_
     assert forge.posts == []
     assert state.load_state(tmp_path / "state.json")["prs"] == {}  # retried later
     assert any("not model-down" in alert for alert in report.alerts)
+
+
+# ---------------------------------------------------------------- exhaustive recon (GH #53)
+
+def _recon_request(tmp_path, source="alpha\nbeta\n"):
+    """A one-chunk recon request over the review config's model route."""
+    from fl4write import exhaustive
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "value.txt").write_text(source)
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text("{}")
+    route = make_config().model
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({
+        "tree": str(tree), "ledger": str(ledger), "result": str(tmp_path / "result.json"),
+        "route": route.model_dump(), "chunk_chars": 48000,
+        "max_calls": 3, "max_tokens": 3 * route.max_tokens,
+    }))
+    return exhaustive, request
+
+
+def test_recon_defers_a_truncation_as_truncation_not_model_unavailable(tmp_path):
+    """The recon worker used to fold a truncated completion into the generic
+    'model unavailable or returned unusable output' deferral — the operator
+    chased a dead model that had answered. The cause is now named."""
+    from fl4write.exhaustive_core import Deferred
+
+    exhaustive, request = _recon_request(tmp_path)
+    calls = []
+
+    def model(route, prompt, mode, system):
+        calls.append(route.max_tokens)
+        raise analyzer._ModelTruncated(
+            "route test-model: completion truncated at max_tokens=4000 "
+            "(finish_reason=length; completion_tokens=4000, reasoning_content=16547 chars) — raise max_tokens or split the diff")
+    with pytest.raises(Deferred) as ei:
+        exhaustive._worker(request, caller=model)
+    msg = str(ei.value)
+    assert msg.startswith("model completion truncated at the token budget (not a model outage;")
+    assert "max_tokens=4000" in msg and "--max-output-tokens" in msg
+    assert "model unavailable" not in msg
+    assert len(calls) == 1  # one charged call; a truncated prompt is not re-sent blind
+
+
+def test_recon_default_caller_never_retries_inside_a_charged_call(tmp_path, monkeypatch):
+    """The analyzer's raised-budget truncation retry must not run inside a
+    recon call: the recon reserves the route's configured window per attempt,
+    so a 2x request would spend an unaccounted reservation. One request, then
+    the deferral carries the cause."""
+    from fl4write.exhaustive_core import Deferred
+
+    exhaustive, request = _recon_request(tmp_path)
+    sent = _script(monkeypatch, [TRUNCATED])  # every attempt would truncate
+    with pytest.raises(Deferred) as ei:
+        exhaustive._worker(request)  # caller=None -> the real _call_model
+    assert "model completion truncated at the token budget" in str(ei.value)
+    budget = make_config().model.max_tokens
+    assert [b["max_tokens"] for b in sent] == [budget]  # exactly one, unraised request
+
+
+def test_recon_still_defers_a_dead_route_as_unavailable(tmp_path):
+    """Classification is not blanket: a transport failure keeps the generic
+    'model unavailable' deferral."""
+    from fl4write.exhaustive_core import Deferred
+
+    exhaustive, request = _recon_request(tmp_path)
+    with pytest.raises(Deferred, match="model unavailable or returned unusable output"):
+        exhaustive._worker(request, caller=lambda *a: (_ for _ in ()).throw(ConnectionError("refused")))
+
+
+def test_response_cache_wrapper_forwards_the_retry_optout(monkeypatch):
+    """reliability.install_cached_call wraps _call_model for eval runs; the
+    recon-style opt-out must reach the real call through the wrapper, and the
+    default path must still retry once with a raised budget."""
+    from fl4write.reliability import ResponseCache, install_cached_call
+
+    sent = _script(monkeypatch, [TRUNCATED])
+    uninstall = install_cached_call(ResponseCache(None))
+    try:
+        with pytest.raises(analyzer._ModelTruncated):
+            analyzer._call_model(make_config().model, "opted out", retry_truncation=False)
+    finally:
+        uninstall()
+    assert len(sent) == 1  # the opt-out reached the real call: no raised-budget retry
+    uninstall = install_cached_call(ResponseCache(None))
+    try:
+        with pytest.raises(analyzer._ModelTruncated):
+            analyzer._call_model(make_config().model, "default path")
+    finally:
+        uninstall()
+    assert len(sent) == 3  # 1 + 2: the default still retries once at double budget

@@ -197,6 +197,14 @@ class ModelRoute(_StrictModel):
     seed: int | None = None  # reproducibility for regression triage
     thinking: typing.Literal["enabled", "disabled"] | None = None
     reasoning_effort: typing.Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
+    # GH #53 (v0.4.0 dogfood, local thinking models): the OpenAI-compatible
+    # servers used for qwen4-35b-a3b / cascade-3-30b-a3b ignore `thinking` and
+    # `reasoning_effort`; they take the controls through the chat template:
+    #   chat_template_kwargs: {enable_thinking: false}   (vLLM / llama.cpp / SGLang)
+    #   reasoning_budget: 0                              (llama.cpp: 0 = thinking off, n > 0 = cap, -1 = unlimited)
+    # Both are optional and stay ABSENT from the request when unset.
+    chat_template_kwargs: dict[str, bool | int | float | str | None] | None = None
+    reasoning_budget: int | None = Field(default=None, ge=-1, le=1_048_576)
     json_mode: bool = False
     malformed_retries: int = Field(default=0, ge=0, le=1)
     protocol: typing.Literal["chat", "systemone"] = "chat"

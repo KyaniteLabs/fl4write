@@ -41,6 +41,11 @@ from .capabilities import RISK_SEVERITY_MAP
 from .config import ModelRoute, RepoConfig
 from .models import Finding, PullRequest, ReviewDoc
 from .diff_texts import _diff_path_texts, _git_diff_path as _git_diff_path, _split_lines  # Cycle-2 leaf re-import; _git_diff_path re-exported for tests
+from .analyzer_reply import _MAX_MODEL_RESPONSE_BYTES as _MAX_MODEL_RESPONSE_BYTES
+from .analyzer_reply import _TRUNCATION_BUDGET_CAP as _TRUNCATION_BUDGET_CAP
+from .analyzer_reply import _ModelBadPayload as _ModelBadPayload
+from .analyzer_reply import _ModelTruncated as _ModelTruncated
+from .analyzer_reply import _extract_model_output as _extract_model_output
 # Split modules (structure pass): the hostile-input envelope parser and the
 # semantic severity gates. Names are re-exported so `from fl4write.analyzer
 # import X` keeps working for siblings and tests.
@@ -66,30 +71,12 @@ log = logging.getLogger("fl4write.analyzer")
 
 MAX_DIFF_CHARS = 60_000
 MAX_FILE_BYTES = 200_000
-_MAX_MODEL_RESPONSE_BYTES = 4 * 1024 * 1024
 _ORIG_URLOPEN = urllib.request.urlopen
 _NoRedirect = http_client.NoRedirectHandler
 
 
 def _urlopen(req: urllib.request.Request, timeout: float = 180):
     return http_client.urlopen(req, timeout=timeout, module_urlopen=_ORIG_URLOPEN)
-
-
-class _ModelBadPayload(RuntimeError):
-    """The model endpoint physically answered, but returned an unusable payload."""
-
-
-_TRUNCATION_BUDGET_CAP = 1_048_576  # config.max_tokens upper bound; a retry never exceeds it
-
-
-class _ModelTruncated(_ModelBadPayload):
-    """The endpoint answered HTTP 200 but the completion was cut off by the
-    token budget (audit ledger row 50): reasoning models spend the whole
-    max_tokens on message.reasoning_content and finish with empty FINAL
-    content + finish_reason=length. Truncation is an ANSWERED completion, not
-    a dead model: _call_model retries it once with a raised budget, and
-    analyze() surfaces a surviving truncation as ModelTruncated instead of
-    classifying the route as unavailable ("model down")."""
 
 
 def _diff_line_spans(diff_text: str) -> dict[str, list[tuple[int, int]]]:
@@ -230,68 +217,23 @@ def _model_payload(route: ModelRoute, prompt: str, mode: str = "pr", system: str
         payload["thinking"] = {"type": route.thinking}
     if route.reasoning_effort is not None:
         payload["reasoning_effort"] = route.reasoning_effort
+    # GH #53: the OpenAI-compatible servers the dogfood used (vLLM, llama.cpp,
+    # SGLang) take thinking controls through the chat template, not through
+    # Anthropic-style `thinking` or OpenAI's `reasoning_effort`:
+    #   chat_template_kwargs: {"enable_thinking": false}  (vLLM / llama.cpp / SGLang)
+    #   reasoning_budget: 0                                   (llama.cpp: 0 = off, n > 0 = cap)
+    # Both stay ABSENT when unset, so a default route keeps a byte-identical request.
+    if route.chat_template_kwargs is not None:
+        payload["chat_template_kwargs"] = dict(route.chat_template_kwargs)
+    if route.reasoning_budget is not None:
+        payload["reasoning_budget"] = route.reasoning_budget
     if route.json_mode:
         payload["response_format"] = {"type": "json_object"}
     return payload
 
 
-def _extract_model_output(route: ModelRoute, data: dict, max_tokens: int | None = None) -> tuple[str, dict]:
-    if route.protocol == "systemone":
-        from .systemone import decode_flag_response
-
-        try:
-            return decode_flag_response(data, route.screen_threshold)
-        except ValueError as exc:
-            raise _ModelBadPayload(f"route {route.model}: {exc} (payload-assert failed)") from exc
-    choices = data.get("choices")
-    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
-    msg = choice.get("message")
-    content = msg.get("content", "") if isinstance(msg, dict) else ""
-    if content is None:
-        # JSON null is the provider's spelling of "no final content" (common on
-        # reasoning models) — treat it as empty, not as a non-string payload.
-        content = ""
-    # Row 50: reasoning models report their internal draft in
-    # message.reasoning_content. A completion can spend the entire budget
-    # there and still finish with empty FINAL content. The reasoning text is
-    # never parsed as final content (F11-A2), but its presence is what
-    # distinguishes a budget truncation from a provider outage.
-    _reasoning = msg.get("reasoning_content") if isinstance(msg, dict) else None
-    _reasoning_chars = len(_reasoning) if isinstance(_reasoning, str) else 0
-    _budget = route.max_tokens if max_tokens is None else max_tokens
-    usage = data.get("usage")
-    if not isinstance(usage, dict):
-        usage = {}
-    if not isinstance(content, str):
-        # F10-A01: truthy non-string content (numbers, dicts) crashed the
-        # JSON scan with an uncaught TypeError and skipped the fallback
-        raise _ModelBadPayload("model returned non-string content (payload-assert failed)")
-    if choice.get("finish_reason") == "length":
-        # Row 50: this check MUST precede the empty-content assert. A
-        # reasoning-heavy truncated completion has empty content; the old
-        # empty-content error fired first and made this truncation error
-        # unreachable, so the lane classified a live 200 as model-down.
-        raise _ModelTruncated(
-            f"route {route.model}: completion truncated at max_tokens={_budget} "
-            f"(finish_reason=length; completion_tokens={usage.get('completion_tokens')!r}, "
-            f"reasoning_content={_reasoning_chars} chars) — raise max_tokens or split the diff"
-        )
-    if not content:
-        if _reasoning_chars:
-            # Row 50: the route answered with reasoning but no final content.
-            # Still not a dead model — surface it as the same retryable class.
-            raise _ModelTruncated(
-                f"route {route.model}: reasoning-only answer — empty final content with "
-                f"reasoning_content={_reasoning_chars} chars "
-                f"(finish_reason={choice.get('finish_reason')!r})"
-            )
-        # F9-001: outcome events must carry ok — the caller emits ok=False;
-        # an inconclusive event used to default 'healthy' in calibration
-        raise _ModelBadPayload("model returned empty content (payload-assert failed)")
-    return content, usage
-
-
-def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | None = None) -> str:
+def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | None = None,
+                *, retry_truncation: bool = True) -> str:
     proxy = os.environ.get("FL4WRITE_MODEL_PROXY_SOCKET")
     key = os.environ.get(route.key_env, "") if route.key_env else ""
     if route.key_env and not key and not proxy:
@@ -343,7 +285,12 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
             content, _usage = _extract_model_output(route, data, _budget)
         except _ModelTruncated as _trunc:
             _raised = min(max(_budget * 2, _budget + 1024), _TRUNCATION_BUDGET_CAP)
-            if _attempt or route.protocol == "systemone" or _raised <= _budget:
+            # GH #53: callers that account for every call themselves (the
+            # exhaustive recon charges each attempt against a reservation sized
+            # on the route's configured window) opt out with retry_truncation=False
+            # — a raised-budget retry inside a charged call would ride on a
+            # reservation nobody accounted for.
+            if _attempt or not retry_truncation or route.protocol == "systemone" or _raised <= _budget:
                 raise  # exactly one retry; no budget headroom left
             log.warning(
                 "route %s: completion truncated at max_tokens=%s — retrying once with max_tokens=%s",

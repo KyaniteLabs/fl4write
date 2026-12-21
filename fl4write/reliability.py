@@ -210,17 +210,21 @@ def install_cached_call(cache: ResponseCache | None) -> Callable[[], None]:
         cache.put(key, content)
         return content
 
-    def _produce(route: ModelRoute, prompt: str, mode: str, system: str | None):
-        # arity guard: 3-arg monkeypatched stubs must keep working
+    def _produce(route: ModelRoute, prompt: str, mode: str, system: str | None,
+                 retry_truncation: bool = True) -> str:
+        # arity guard: 3-arg monkeypatched stubs must keep working, so the
+        # GH #53 keyword only rides when it leaves the default
+        if retry_truncation:
+            return real(route, prompt, mode) if system is None else real(route, prompt, mode, system)
         if system is None:
-            return real(route, prompt, mode)
-        return real(route, prompt, mode, system)
+            return real(route, prompt, mode, retry_truncation=False)
+        return real(route, prompt, mode, system, retry_truncation=False)
 
     def cached(route: ModelRoute, prompt: str, mode: str = "pr",
-               system: str | None = None) -> str:
+               system: str | None = None, *, retry_truncation: bool = True) -> str:
         sys_prompt = system if system is not None else _system_prompt(mode)
         key = ResponseCache.key(route, sys_prompt, prompt)
-        return _fetch(key, lambda: _produce(route, prompt, mode, system))
+        return _fetch(key, lambda: _produce(route, prompt, mode, system, retry_truncation))
 
     def cached_sample(route: ModelRoute, prompt: str, mode: str = "pr",
                       system: str | None = None, slot: int = 0) -> str:

@@ -246,6 +246,13 @@ class ModelProxy:
             expected["thinking"] = {"type": route.thinking}
         if route.reasoning_effort is not None:
             expected["reasoning_effort"] = route.reasoning_effort
+        # GH #53: thinking controls bound to the selected route like the rest —
+        # an isolated caller cannot switch thinking back on (or off) by adding
+        # or changing these keys in its payload
+        if route.chat_template_kwargs is not None:
+            expected["chat_template_kwargs"] = route.chat_template_kwargs
+        if route.reasoning_budget is not None:
+            expected["reasoning_budget"] = route.reasoning_budget
         if route.json_mode:
             expected["response_format"] = {"type": "json_object"}
         return (isinstance(payload, dict)

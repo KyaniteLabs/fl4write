@@ -132,10 +132,22 @@ class ReconProgress:
             try:
                 return extract_json(call(route, prompt, "file", system), envelope_key=envelope)
             except Exception as exc:
+                from .analyzer import _ModelTruncated
                 from .telemetry import TelemetryCustodyError
                 from .writeguard import OutOfBoundsWrite
                 if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
                     raise
+                if isinstance(exc, _ModelTruncated):
+                    # GH #53: the model ANSWERED and spent its budget on
+                    # reasoning — not an outage. Defer the round with the
+                    # actionable cause (the operator raises the route's
+                    # max_tokens within the token budget, or lowers
+                    # chunk_chars); the old generic branch labelled it
+                    # "model unavailable" and sent the operator chasing a
+                    # dead model that was not dead.
+                    raise Deferred(f"model completion truncated at the token budget (not a model outage; "
+                                   f"raise the route's max_tokens within --max-output-tokens or lower "
+                                   f"--chunk-chars): {exc}") from exc
                 if isinstance(exc, ValueError) and attempt < retries:
                     continue
                 raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
@@ -451,9 +463,16 @@ def worker(request_path, caller=None):
             return json.dumps(fake_queue.pop(0))
     else:
         if caller is None:
+            from functools import partial
+
             from .analyzer import _call_model
 
-            caller = _call_model
+            # GH #53: every recon call is charged against a reservation sized
+            # on the route's configured window, so the analyzer's raised-budget
+            # truncation retry must not run inside a charged call — a
+            # truncation defers the round with the actionable cause instead
+            # (see ReconProgress._charged_call).
+            caller = partial(_call_model, retry_truncation=False)
         call = caller
     if request.get("concurrency", 1) > 1:
         findings, coverage = _concurrent_pass(
