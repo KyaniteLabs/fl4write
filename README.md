@@ -1,6 +1,8 @@
 # FL4WRITE (`fl4write`)
 
-<p align="center"><img src="branding/fl4write-512.png" alt="FL4WRITE icon: a raw fluorite octahedron with phantom growth and a healed seam" width="160"></p>
+<p align="center">
+  <img src="branding/fl4write-hero.webp" alt="FL4WRITE — capability-grounded multi-forge code review bot by KyaniteLabs" width="100%">
+</p>
 
 **Capability-grounded review:** findings ground in the configured rule set (the org's own CheckYourself capabilities merge into every config); the ``general`` rule remains the bounded fallback for defects no capability names (F2-004 doc truth). Readiness score per repo.
 
