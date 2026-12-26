@@ -37,9 +37,53 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
+      - name: Skip nightly schedule if HEAD already has a green mutation-score status
+        id: already-green
+        if: ${{ github.event_name == 'schedule' }}
+        env:
+          CI_STATUS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          out_path = os.environ["GITHUB_OUTPUT"]
+          skip = "false"
+          try:
+              url = f"{os.environ['API']}/repos/{os.environ['REPO']}/commits/{os.environ['SHA']}/statuses"
+              req = urllib.request.Request(url, headers={
+                  "Authorization": f"token {os.environ['CI_STATUS_TOKEN']}",
+                  "User-Agent": "fl4write-mutation-guard",
+              })
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  statuses = json.loads(r.read())
+              for st in statuses:
+                  ctx = str(st.get("context") or "")
+                  if "mutation-score" in ctx and st.get("status") == "success":
+                      skip = "true"
+                      break
+          except Exception as exc:
+              print(f"mutation-guard: failing open to run mutmut ({exc})")
+          print(f"mutation-guard: skip={skip}")
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"skip={skip}\n")
+          PY
+      - name: Restore pip download cache
+        if: ${{ steps.already-green.outputs.skip != 'true' }}
+        id: pip-cache
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/pip
+          key: fl4write-pip-v2-${{ runner.arch }}-${{ hashFiles('pyproject.toml', 'constraints/dev.txt') }}
+          restore-keys: |
+            fl4write-pip-v2-${{ runner.arch }}-
       - name: Install deps and pinned mutmut
-        run: python3 -m pip install --no-cache-dir -c constraints/dev.txt -e ".[dev]" mutmut==3.8.1
+        if: ${{ steps.already-green.outputs.skip != 'true' }}
+        run: python3 -m pip install -c constraints/dev.txt -e ".[dev]" mutmut==3.8.1
       - name: Mutation score of the gatekeeper (break below 99%)
+        if: ${{ steps.already-green.outputs.skip != 'true' }}
         run: |
           mutmut run
           mutmut export-cicd-stats
@@ -56,7 +100,7 @@ jobs:
           assert score >= 99.0, f"mutation score {score:.1f}% is below the 99% floor"
           PY
       - name: Retain the mutation stats
-        if: ${{ always() }}
+        if: ${{ always() && steps.already-green.outputs.skip != 'true' }}
         uses: https://code.forgejo.org/forgejo/upload-artifact@a8a3f3ad30e3422c9c7b888a15615d19a852ae32 # v3
         with:
           name: mutation-stats
