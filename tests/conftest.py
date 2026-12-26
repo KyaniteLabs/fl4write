@@ -2,8 +2,11 @@
 a fixture is unaffected, so existing modules keep their local helpers."""
 from __future__ import annotations
 
+import atexit
 import json
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -64,6 +67,27 @@ def sample_repo_config():
     return build
 
 
+_GIT_DIR_TEMPLATE: Path | None = None
+
+
+def _ensure_git_dir_template() -> Path:
+    global _GIT_DIR_TEMPLATE
+    if _GIT_DIR_TEMPLATE is not None and _GIT_DIR_TEMPLATE.is_dir():
+        return _GIT_DIR_TEMPLATE
+    tdir = Path(tempfile.mkdtemp(prefix="fl4write-gitdir-tpl-"))
+    atexit.register(shutil.rmtree, tdir, True)
+    subprocess.run(["git", "init", "-q"], cwd=tdir, check=True, capture_output=True)
+    for k, v in (
+        ("user.name", "Test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ):
+        subprocess.run(["git", "config", k, v], cwd=tdir, check=True, capture_output=True)
+    _GIT_DIR_TEMPLATE = tdir / ".git"
+    return _GIT_DIR_TEMPLATE
+
+
 @pytest.fixture
 def git_repo_factory(tmp_path):
     """Factory for isolated git repositories with hooks and signing disabled.
@@ -79,11 +103,7 @@ def git_repo_factory(tmp_path):
     def make(files: dict[str, str] | None = None, name: str = "repo") -> Path:
         repo = tmp_path / name
         repo.mkdir()
-        git(repo, "init", "-q")
-        git(repo, "config", "user.name", "Test")
-        git(repo, "config", "user.email", "test@example.invalid")
-        git(repo, "config", "commit.gpgsign", "false")
-        git(repo, "config", "core.hooksPath", "/dev/null")
+        shutil.copytree(_ensure_git_dir_template(), repo / ".git")
         for rel, text in (files or {"README.md": "fixture\n"}).items():
             target = repo / rel
             target.parent.mkdir(parents=True, exist_ok=True)

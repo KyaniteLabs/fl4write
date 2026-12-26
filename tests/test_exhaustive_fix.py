@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import atexit
 import contextlib
 import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -23,17 +25,34 @@ def _run(*args: str, cwd: Path) -> str:
     return p.stdout.strip()
 
 
-def _repo(tmp_path: Path) -> tuple[Path, str]:
-    repo = tmp_path / "repo"
-    repo.mkdir(parents=True)
-    _run("git", "init", "-b", "main", cwd=repo)
-    (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n")
-    (repo / "tests").mkdir()
-    (repo / "tests" / "test_old.py").write_text("def test_old(): assert True\n")
-    _run("git", "add", ".", cwd=repo)
+_REPO_TEMPLATE: tuple[Path, str] | None = None
+
+
+def _ensure_repo_template() -> tuple[Path, str]:
+    global _REPO_TEMPLATE
+    if _REPO_TEMPLATE is not None and (_REPO_TEMPLATE[0] / ".git").is_dir():
+        return _REPO_TEMPLATE
+    tdir = Path(tempfile.mkdtemp(prefix="fl4write-repo-tpl-"))
+    atexit.register(shutil.rmtree, tdir, True)
+    tpl = tdir / "repo"
+    tpl.mkdir(parents=True)
+    _run("git", "init", "-b", "main", cwd=tpl)
+    (tpl / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+    (tpl / "tests").mkdir()
+    (tpl / "tests" / "test_old.py").write_text("def test_old(): assert True\n")
+    _run("git", "add", ".", cwd=tpl)
     _run("git", "-c", "user.name=T", "-c", "user.email=t@invalid",
-         "commit", "-m", "initial", cwd=repo)
-    return repo, _run("git", "rev-parse", "HEAD", cwd=repo)
+         "commit", "-m", "initial", cwd=tpl)
+    head = _run("git", "rev-parse", "HEAD", cwd=tpl)
+    _REPO_TEMPLATE = (tpl, head)
+    return _REPO_TEMPLATE
+
+
+def _repo(tmp_path: Path) -> tuple[Path, str]:
+    tpl, head = _ensure_repo_template()
+    repo = tmp_path / "repo"
+    shutil.copytree(tpl, repo)
+    return repo, head
 
 
 def _config(*, github: bool = True, enabled: bool = True) -> RepoConfig:

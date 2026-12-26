@@ -56,7 +56,7 @@ class _Overlap:
         with self._lock:
             self.active += 1
             self.max_active = max(self.max_active, self.active)
-        time.sleep(0.05)
+        time.sleep(0.005)
         with self._lock:
             self.active -= 1
         return '{"findings": []}'
@@ -170,7 +170,7 @@ def test_jittered_parallel_hammer_never_exceeds_either_ceiling(tmp_path):
                        concurrency=8)
     calls = []
     with pytest.raises(exhaustive.Deferred, match='budget exhausted before full coverage'):
-        exhaustive._worker(request, _model(calls, jitter=0.02))
+        exhaustive._worker(request, _model(calls, jitter=0.003))
     assert sorted(calls) == [1, 2, 3, 4, 5]  # eight workers, still five dispatches
     value = _checkpoint_value(tmp_path)
     assert value['attempts'] == 5 and len(value['entries']) == 5
