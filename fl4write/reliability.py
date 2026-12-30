@@ -43,26 +43,28 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import hashlib
 import json
 import math
-import os
 import sys
-import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from . import reliability_corpus as corpus
-from .analyzer import ModelUnavailable, _failure_claimed, _system_prompt, analyze
+from .analyzer import ModelUnavailable, _failure_claimed, analyze
 from .analyzer import verdict_signature  # canonical home: analyzer (re-export)
 from .config import ModelRoute, RepoConfig, load_config
 from .models import PullRequest
 
-# Transport evidence, serving identity and receipt building live in sibling
-# modules; re-exported here so `from fl4write.reliability import ...` (tests,
-# tools/reliability-cadence.sh) keeps working.
+# Transport evidence, serving identity, receipt building and the raw-response
+# cache live in sibling modules; re-exported here so
+# `from fl4write.reliability import ...` (tests, tools/reliability-cadence.sh)
+# keeps working.
+from .reliability_cache import (  # noqa: F401  (re-export)
+    ResponseCache,
+    install_cached_call,
+)
 from .reliability_receipt import (  # noqa: F401  (re-export)
     _save_artifact,
     build_receipt_row,
@@ -144,122 +146,6 @@ def run_case(case: dict, config: RepoConfig) -> dict:
 
 # verdict_signature lives in analyzer (the post-time signature-vote needs
 # the same identity); it is re-exported above for harness callers.
-
-
-# ---------------------------------------------------------------------------
-# honest cache: raw model content keyed by route+prompt; gates re-run local
-# ---------------------------------------------------------------------------
-
-class ResponseCache:
-    """Disk cache of RAW model content. Key = endpoint|model|temperature|
-    seed|max_tokens|system-hash|prompt-hash. A hit returns the recorded
-    content — parse + grounding gates re-run in-process, so gate or parser
-    changes always re-measure from cached content without new spend."""
-
-    def __init__(self, dirpath: Path | None):
-        self.dir = dirpath
-        # call accounting; reset by install_cached_call for each run
-        self.real_calls = 0
-        self.hits = 0
-        self.misses = 0
-        if self.dir is not None:
-            self.dir.mkdir(parents=True, exist_ok=True)
-
-    @staticmethod
-    def key(route: ModelRoute, system: str, prompt: str) -> str:
-        h = hashlib.sha256()
-        for part in (route.endpoint, route.model, repr(route.temperature),
-                     repr(route.seed), repr(route.max_tokens),
-                     repr(route.thinking),
-                     hashlib.sha256(system.encode()).hexdigest(),
-                     hashlib.sha256(prompt.encode()).hexdigest()):
-            raw = part.encode() if isinstance(part, str) else repr(part).encode()
-            h.update(f"{len(raw)}:".encode() + raw + b"\x00")
-        return h.hexdigest()
-
-    def get(self, key: str) -> str | None:
-        if self.dir is None:
-            return None
-        p = self.dir / f"{key}.txt"
-        try:
-            return p.read_text(encoding="utf-8")
-        except OSError:
-            return None
-
-    def put(self, key: str, content: str) -> None:
-        if self.dir is None:
-            return
-        tmp: Path | None = None
-        try:
-            fd, tmp_name = tempfile.mkstemp(prefix=".cache-", suffix=".tmp", dir=str(self.dir))
-            tmp = Path(tmp_name)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(content)
-            os.replace(tmp, self.dir / f"{key}.txt")
-        except OSError:
-            if tmp is not None:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-
-def install_cached_call(cache: ResponseCache | None) -> Callable[[], None]:
-    """Wrap analyzer._call_model/_call_sample with the cache (None =
-    pass-through). Returns an uninstall callable. Real-call accounting is
-    exposed via cache.real_calls for budget receipts.
-
-    Signature-vote samples key by ``key#slot``: N vote samples are N
-    INDEPENDENT recorded responses. Slot-blind caching would serve sample
-    1's content N times and fabricate a unanimous vote (the same defect as
-    a cached determinism repeat)."""
-    from . import analyzer as _an
-
-    real = _an._call_model
-    real_sample = _an._call_sample
-    if cache is None:
-        cache = ResponseCache(None)
-    cache.real_calls = 0
-    cache.hits = 0
-    cache.misses = 0
-
-    def _fetch(key: str, produce) -> str:
-        hit = cache.get(key)
-        if hit is not None:
-            cache.hits += 1
-            return hit
-        cache.misses += 1
-        cache.real_calls += 1
-        content = produce()
-        cache.put(key, content)
-        return content
-
-    def _produce(route: ModelRoute, prompt: str, mode: str, system: str | None):
-        # arity guard: 3-arg monkeypatched stubs must keep working
-        if system is None:
-            return real(route, prompt, mode)
-        return real(route, prompt, mode, system)
-
-    def cached(route: ModelRoute, prompt: str, mode: str = "pr",
-               system: str | None = None) -> str:
-        sys_prompt = system if system is not None else _system_prompt(mode)
-        key = ResponseCache.key(route, sys_prompt, prompt)
-        return _fetch(key, lambda: _produce(route, prompt, mode, system))
-
-    def cached_sample(route: ModelRoute, prompt: str, mode: str = "pr",
-                      system: str | None = None, slot: int = 0) -> str:
-        sys_prompt = system if system is not None else _system_prompt(mode)
-        key = ResponseCache.key(route, sys_prompt, prompt) + f"#{slot}"
-        return _fetch(key, lambda: _produce(route, prompt, mode, system))
-
-    _an._call_model = cached
-    _an._call_sample = cached_sample
-
-    def uninstall() -> None:
-        _an._call_model = real
-        _an._call_sample = real_sample
-
-    return uninstall
 
 
 # ---------------------------------------------------------------------------

@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib.util
+import io
 import re
 import sys
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -446,6 +449,71 @@ def test_junit_parse_encodings_guards_and_contradictions(
         junit_parse.parse_junit(dual)
 
 
+# ---------------------------------------------------------------------------
+# diff-mutmut pins for junit_parse.py (floor 45.6%). Its score moved between
+# 45.5% and 46.8% across five runs on identical code: the deterministic tests
+# above are thin, and random hypothesis inputs supplied the rest by luck.
+# These explicit documents pin those kills.
+# ---------------------------------------------------------------------------
+
+
+def _junit(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "report.xml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_junit_parse_single_namespace_document_is_green_with_ids(tmp_path: Path) -> None:
+    ids, green, sha, counts = junit_parse.parse_junit(_junit(tmp_path,
+        '<testsuite xmlns="https://junit.invalid/v1" tests="1" failures="0" errors="0" skipped="0">'
+        '<testcase classname="pkg.TestThing" name="it_works" status="passed"/></testsuite>'))
+    assert ids == {"pkg.TestThing::it_works"}
+    assert green is True
+    assert len(sha) == 64
+    assert counts == {"tests": 1, "failures": 0, "errors": 0, "skipped": 0, "disabled": 0, "ignored": 0}
+
+
+def test_junit_parse_outcome_children_count_failures_errors_and_skips(tmp_path: Path) -> None:
+    ids, green, _sha, counts = junit_parse.parse_junit(_junit(tmp_path,
+        '<testsuite tests="3" failures="1" errors="1" skipped="1">'
+        '<testcase classname="c" name="a"><failure message="boom">stack</failure></testcase>'
+        '<testcase classname="c" name="b"><error message=" kaboom">trace</error></testcase>'
+        '<testcase classname="c" name="c"><skipped/></testcase>'
+        "</testsuite>"))
+    assert ids == {"c::a", "c::b", "c::c"}
+    assert green is False
+    assert (counts["tests"], counts["failures"], counts["errors"], counts["skipped"]) == (3, 1, 1, 1)
+
+
+def test_junit_parse_tolerates_properties_and_output_children(tmp_path: Path) -> None:
+    path = _junit(tmp_path,
+        '<testsuite tests="1"><properties><property name="p" value="v"/></properties>'
+        "<testcase classname=\"c\" name=\"t\"><properties/><system-out>log</system-out>"
+        "<system-err>err</system-err></testcase><system-out>out</system-out><system-err>err</system-err>"
+        "</testsuite>")
+    assert junit_parse.parse_junit(path)[1] is True
+
+
+def test_junit_parse_nested_suites_aggregate_and_share_the_id_set(tmp_path: Path) -> None:
+    path = _junit(tmp_path,
+        '<testsuites tests="2" failures="1"><testsuite tests="1"><testcase classname="c" name="a"/></testsuite>'
+        '<testsuites tests="1" failures="1"><testsuite tests="1" failures="1"><testcase classname="c" name="b">'
+        "<failure/></testcase></testsuite></testsuites></testsuites>")
+    ids, green, _sha, counts = junit_parse.parse_junit(path)
+    assert ids == {"c::a", "c::b"}
+    assert green is False
+    assert (counts["tests"], counts["failures"]) == (2, 1)
+
+
+def test_junit_parse_status_attribute_fails_and_empty_suite_is_rejected(tmp_path: Path) -> None:
+    failed = _junit(tmp_path, '<testsuite tests="1"><testcase classname="c" name="t" status=" Failed "/></testsuite>')
+    ids, green, _sha, counts = junit_parse.parse_junit(failed)
+    assert ids == {"c::t"} and green is False and counts["failures"] == 0
+
+    with pytest.raises(junit_parse.JUnitParseError, match="JUnit has no test cases"):
+        junit_parse.parse_junit(_junit(tmp_path, '<testsuite tests="0"/>'))
+
+
 def test_config_trust_forge_invalid_and_assert_rejects_untrusted_loopback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -466,3 +534,148 @@ def test_config_trust_forge_invalid_and_assert_rejects_untrusted_loopback(
     })
     with pytest.raises(ValueError, match="untrusted forge api_base"):
         config_trust.assert_credential_endpoints_trusted(cfg, source="test")
+
+
+# ---------------------------------------------------------------------------
+# diff-mutmut pins for http_client.py (floor 61.6%). The HTTP-400 body-snippet
+# lane and the leaf helpers had no asserting test in the mutation selection,
+# so the module measured 60.2% after its stamp. Every test here is offline.
+# ---------------------------------------------------------------------------
+
+
+class _RaisingOpener:
+    """Opener stand-in: records the timeout it was given, then raises."""
+
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+        self.timeouts: list[float | None] = []
+
+    def open(self, _req, timeout=None):
+        self.timeouts.append(timeout)
+        raise self.exc
+
+
+def test_http_client_urlopen_400_captures_bounded_decoded_snippet_and_closes(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = b'{"error":"bad request"}' + b"\xff\xfe" * 300
+    fp = io.BytesIO(body)
+    err = urllib.error.HTTPError("https://example.invalid/api", 400, "Bad Request", {"h": "v"}, fp)
+    monkeypatch.setattr(http_client, "_NO_REDIRECT_OPENER", _RaisingOpener(err))
+
+    with pytest.raises(urllib.error.HTTPError) as info:
+        http_client.urlopen(urllib.request.Request("https://example.invalid/api"))
+    assert info.value is err
+    snippet = err._fl4write_body_snippet
+    assert snippet == body[:512].decode("utf-8", errors="replace")
+    assert len(snippet) == 512 and "\ufffd" in snippet
+    assert fp.closed
+
+
+def test_http_client_urlopen_400_snippet_is_empty_when_body_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Unreadable:
+        closed = False
+
+        def read(self, _n: int) -> bytes:
+            raise OSError("body already consumed")
+
+        def close(self) -> None:
+            self.closed = True
+
+    fp = _Unreadable()
+    err = urllib.error.HTTPError("https://example.invalid/api", 400, "Bad Request", {}, fp)
+    monkeypatch.setattr(http_client, "_NO_REDIRECT_OPENER", _RaisingOpener(err))
+
+    with pytest.raises(urllib.error.HTTPError):
+        http_client.urlopen(urllib.request.Request("https://example.invalid/api"))
+    assert err._fl4write_body_snippet == ""
+    assert fp.closed
+
+
+@pytest.mark.parametrize("status", [301, 404, 500])
+def test_http_client_urlopen_non_400_reraises_closed_without_snippet(
+    status: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fp = io.BytesIO(b"no snippet for this status")
+    err = urllib.error.HTTPError("https://example.invalid/api", status, "x", {}, fp)
+    monkeypatch.setattr(http_client, "_NO_REDIRECT_OPENER", _RaisingOpener(err))
+
+    with pytest.raises(urllib.error.HTTPError) as info:
+        http_client.urlopen(urllib.request.Request("https://example.invalid/api"))
+    assert info.value is err and err.code == status
+    assert not hasattr(err, "_fl4write_body_snippet")
+    assert fp.closed
+
+
+def test_http_client_redirect_refusal_keeps_status_target_and_headers() -> None:
+    url = "https://api.example.invalid/resource"
+    fp = io.BytesIO(b"")
+    headers = {"Location": "https://other.example/steal"}
+    with pytest.raises(urllib.error.HTTPError) as info:
+        http_client.NoRedirectHandler().redirect_request(urllib.request.Request(url), fp, 302, "Found", headers,
+                                                         "https://other.example/steal")
+    err = info.value
+    assert (err.url, err.code, err.msg) == (url, 302, "redirect refused (302)")
+    assert err.headers == headers
+    assert err.fp is fp
+
+
+def test_http_client_safe_opener_installs_explicit_handlers_and_no_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    opener = http_client._build_safe_opener()
+    # ProxyHandler({}) registers no protocol hook, so it never joins the list;
+    # with environment proxies present a real proxy handler would appear.
+    assert sorted(type(h).__name__ for h in opener.handlers) == [
+        "HTTPDefaultErrorHandler", "HTTPErrorProcessor", "HTTPHandler", "HTTPSHandler", "NoRedirectHandler",
+    ]
+    assert sorted(opener.handle_open) == ["http", "https"]
+    assert all(len(hooks) == 1 for hooks in opener.handle_open.values())
+
+
+@pytest.mark.parametrize(("url", "scheme"), [
+    ("ftp://example.invalid/x", "ftp"),
+    ("file:///etc/passwd", "file"),
+    ("//example.invalid/x", ""),
+])
+def test_http_client_urlopen_refuses_non_http_string_url_before_transport(
+    url: str, scheme: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _unreachable(*_args, **_kwargs):
+        raise AssertionError("transport must not be reached")
+
+    monkeypatch.setattr(http_client._NO_REDIRECT_OPENER, "open", _unreachable)
+    monkeypatch.setattr(urllib.request, "urlopen", _unreachable)
+    with pytest.raises(ValueError, match=rf"refused non-HTTP\(S\) URL scheme: '{scheme}'"):
+        http_client.urlopen(url)
+
+
+def test_http_client_urlopen_default_timeout_and_module_seam_use_safe_opener(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[float | None] = []
+
+    class _Resp:
+        pass
+
+    class _Recorder:
+        def open(self, _req, timeout=None):
+            seen.append(timeout)
+            return _Resp()
+
+    def _unreachable(*_args, **_kwargs):
+        raise AssertionError("neither the stdlib opener nor the seam may be called directly")
+
+    monkeypatch.setattr(http_client, "_NO_REDIRECT_OPENER", _Recorder())
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", _unreachable)
+    req = urllib.request.Request("https://example.invalid/a")
+
+    opened = http_client.urlopen(req)
+    assert seen == [30] and opened._fl4write_read_timeout == 30.0
+
+    class _Seam:
+        def __call__(self, *_args, **_kwargs):
+            raise AssertionError("a matching module_urlopen must route through the safe opener")
+
+    seam = _Seam()
+    monkeypatch.setattr(urllib.request, "urlopen", seam)
+    opened = http_client.urlopen(req, timeout=7.5, module_urlopen=seam)
+    assert seen == [30, 7.5] and opened._fl4write_read_timeout == 7.5
