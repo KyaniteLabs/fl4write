@@ -23,6 +23,7 @@ PROTECTED_SECURITY_MODULES: tuple[str, ...] = (
     "fl4write/analyzer_gates.py",
     "fl4write/junit_parse.py",
     "fl4write/static_checks.py",
+    "fl4write/static_checks_ast.py",
     "fl4write/comorbidity.py",
 )
 TOLERANCE = 0.15
@@ -146,8 +147,10 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
 
 
 def _git_diff(diff_base: str) -> str | None:
+    if not diff_base or diff_base.startswith("-"):
+        return None
     verify = subprocess.run(
-        ["git", "rev-parse", "--verify", "--", diff_base],
+        ["git", "rev-parse", "--verify", f"{diff_base}^{{commit}}"],
         capture_output=True, text=True, timeout=15,
     )
     if verify.returncode != 0:
@@ -184,7 +187,9 @@ def main(argv: list[str] | None = None) -> int:
     problems = compare_baseline(measured, baseline)
     if args.diff_base:
         diff_text = _git_diff(args.diff_base)
-        if diff_text is not None:
+        if diff_text is None:
+            problems.append(f"diff-base {args.diff_base!r} could not be resolved or diffed")
+        else:
             problems.extend(check_diff_coverage(cov_data, diff_text))
     if problems:
         for msg in problems:

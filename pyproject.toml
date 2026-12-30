@@ -60,7 +60,21 @@ pythonpath = ["."]
 
 [tool.mutmut]
 source_paths = ["fl4write"]
-only_mutate = ["*gatekeeper.py", "*writeguard.py", "*mergepolicy.py", "*junit_parse.py"]
+pytest_add_cli_args = [
+    "-k",
+    "not test_plan_contains_zero_non_allowlisted_repos and not test_comorbidity_cli_json_exits_zero_on_fl4write_runtime and not test_fl4write_runtime_has_zero_critical_or_major_comorbidity_findings",
+]
+only_mutate = [
+    "*gatekeeper.py",
+    "*writeguard.py",
+    "*mergepolicy.py",
+    "*junit_parse.py",
+    "*http_client.py",
+    "*analyzer_gates.py",
+    "*static_checks.py",
+    "*static_checks_ast.py",
+    "*config_trust.py",
+]
 pytest_add_cli_args_test_selection = [
     "tests/test_gatekeeper_behavior.py",
     "tests/test_gatekeeper_path_identity.py",
@@ -68,5 +82,26 @@ pytest_add_cli_args_test_selection = [
     "tests/test_mutation_pins_gatekeeper.py",
     "tests/test_writeguard.py",
     "tests/test_mergepolicy.py",
+    "tests/test_lane1_transport_forgejo_docker.py",
+    "tests/test_gauntlet_fixes_part7.py",
+    "tests/test_self_dogfood_audit.py",
+    "tests/test_stage2_wiring.py",
+    "tests/test_zoomout_hardening.py",
+    "tests/test_property_fuzz_boundaries.py",
+    "tests/test_fl4write.py",
+    "tests/test_adjudication_carveout.py",
+    "tests/test_exhaustive_cascade.py",
+    "tests/test_glm54_review_fixes.py",
 ]
-also_copy = ["tests"]
+also_copy = [
+    "tests",
+    "tools",
+    "constraints",
+    ".forgejo",
+    ".github",
+    "pyproject.toml",
+    "fl4write.fl4write.yaml",
+    "kinocut.fj.fl4write.yaml",
+    "parked-forks",
+    "check-dirty.sh",
+]

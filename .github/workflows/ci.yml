@@ -29,7 +29,9 @@ jobs:
       - name: Install checkout runtime
         run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs shellcheck
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with: {persist-credentials: false}
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
       - name: Install editable package and pinned dev dependencies
         run: pip install -c constraints/dev.txt -e ".[dev]"
       - name: Shellcheck runner and CI scripts

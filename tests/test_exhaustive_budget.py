@@ -10,6 +10,11 @@ from fl4write.model_proxy import ModelProxy, ProxyError, request
 from test_exhaustive import _args, _repo
 
 
+@pytest.fixture(autouse=True)
+def _trust_fixture_forge_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FL4WRITE_FORGEJO_API_BASE", "http://127.0.0.1:9/api")
+
+
 def _answer(payload):
     return {"choices": [{"message": {"content": '{"findings": []}'}, "finish_reason": "stop"}]}
 

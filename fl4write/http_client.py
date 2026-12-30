@@ -73,7 +73,13 @@ def urlopen(req: urllib.request.Request, timeout: float = 30,
     original = module_urlopen if module_urlopen is not None else STDLIB_URLOPEN
     try:
         if urllib.request.urlopen is original:
-            return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+            resp = _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+            if timeout is not None:
+                try:
+                    resp._fl4write_read_timeout = float(timeout)  # type: ignore[attr-defined]
+                except (AttributeError, TypeError):
+                    pass
+            return resp
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
         if exc.code == 400:
@@ -87,19 +93,49 @@ def urlopen(req: urllib.request.Request, timeout: float = 30,
         raise
 
 
+_READ_CHUNK_BYTES = 65536
+
+
 def bounded_read(resp: Any, limit: int = DEFAULT_MAX_BODY,
                  *, timeout: float | None = None) -> bytes:
     """Read at most ``limit`` bytes within optional total ``timeout`` seconds."""
-    deadline = (time.monotonic() + timeout) if timeout is not None else None
-    try:
-        data = resp.read(limit + 1)
-    except TypeError:
-        raw = resp.read()
-        data = raw
-    if deadline is not None and time.monotonic() > deadline:
-        raise TimeoutError(f"response body read exceeded {timeout}s deadline")
-    if isinstance(data, str):
-        data = data.encode("utf-8")
-    if len(data) > limit:
+    eff_timeout = timeout if timeout is not None else getattr(resp, "_fl4write_read_timeout", None)
+    if eff_timeout is None:
+        try:
+            data = resp.read(limit + 1)
+        except TypeError:
+            data = resp.read()
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        if len(data) > limit:
+            raise ResponseTooLarge(f"response exceeds {limit} bytes")
+        return data
+    deadline = time.monotonic() + eff_timeout
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"response body read exceeded {eff_timeout}s deadline")
+        want = min(_READ_CHUNK_BYTES, (limit + 1) - total)
+        try:
+            piece = resp.read(want)
+        except TypeError:
+            piece = resp.read()
+            if isinstance(piece, str):
+                piece = piece.encode("utf-8")
+            chunks.append(piece)
+            total += len(piece)
+            break
+        if isinstance(piece, str):
+            piece = piece.encode("utf-8")
+        if not piece:
+            break
+        chunks.append(piece)
+        total += len(piece)
+        if total > limit:
+            raise ResponseTooLarge(f"response exceeds {limit} bytes")
+    if time.monotonic() > deadline:
+        raise TimeoutError(f"response body read exceeded {eff_timeout}s deadline")
+    if total > limit:
         raise ResponseTooLarge(f"response exceeds {limit} bytes")
-    return data
+    return b"".join(chunks)

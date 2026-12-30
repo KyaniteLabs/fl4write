@@ -9,6 +9,11 @@ import pytest
 from fl4write import exhaustive
 
 
+@pytest.fixture(autouse=True)
+def _trust_fixture_forge_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FL4WRITE_FORGEJO_API_BASE", "http://127.0.0.1:9/api")
+
+
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=repo, text=True, capture_output=True, check=True).stdout.strip()
 

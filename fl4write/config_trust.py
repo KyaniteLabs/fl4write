@@ -102,21 +102,9 @@ def _trust_entry(entry: str) -> tuple[str | None, str, int | None] | None:
     return "https", host, 443
 
 
-def credential_endpoint_trusted(endpoint: str, trusted: str | None = None) -> bool:
-    """May the host send an environment credential to `endpoint`?
-
-    Fail-closed and destination-keyed (the credential NAME cannot be
-    enumerated — any host secret is a valid `key_env`). Loopback is trusted
-    implicitly; anything else must appear in FL4WRITE_TRUSTED_MODEL_ENDPOINTS.
-    `trusted` overrides the environment list (test seam)."""
+def _matches_trusted_list(scheme: str, host: str, port: int | None, trusted: str | None) -> bool:
     import os
 
-    destination = _endpoint_destination(endpoint)
-    if destination is None:
-        return False
-    scheme, host, port = destination
-    if _loopback_host(host):
-        return True
     raw = os.environ.get(TRUSTED_MODEL_ENDPOINTS_ENV) if trusted is None else trusted
     for entry in (raw or "").replace(",", " ").split():
         parsed = _trust_entry(entry)
@@ -128,6 +116,22 @@ def credential_endpoint_trusted(endpoint: str, trusted: str | None = None) -> bo
         if entry_host == host and (entry_port is None or entry_port == port):
             return True
     return False
+
+
+def credential_endpoint_trusted(endpoint: str, trusted: str | None = None) -> bool:
+    """May the host send an environment credential to `endpoint`?
+
+    Fail-closed and destination-keyed (the credential NAME cannot be
+    enumerated — any host secret is a valid `key_env`). Loopback is trusted
+    implicitly; anything else must appear in FL4WRITE_TRUSTED_MODEL_ENDPOINTS.
+    `trusted` overrides the environment list (test seam)."""
+    destination = _endpoint_destination(endpoint)
+    if destination is None:
+        return False
+    scheme, host, port = destination
+    if _loopback_host(host):
+        return True
+    return _matches_trusted_list(scheme, host, port, trusted)
 
 
 def _trusted_forge_origins() -> set[tuple[str, str, int]]:
@@ -151,11 +155,9 @@ def forge_endpoint_trusted(api_base: str, trusted: str | None = None) -> bool:
     if dest is None or dest[2] is None:
         return False
     scheme, host, port = dest
-    if _loopback_host(host):
-        return True
     if (scheme, host, port) in _trusted_forge_origins():
         return True
-    return credential_endpoint_trusted(api_base, trusted=trusted)
+    return _matches_trusted_list(scheme, host, port, trusted)
 
 
 def assert_credential_endpoints_trusted(config: RepoConfig, *, source: str) -> None:

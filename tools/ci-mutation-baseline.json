@@ -1,0 +1,15 @@
+{
+  "gatekeeper_min_score": 99.0,
+  "modules": {
+    "fl4write/analyzer_gates.py": 49.9,
+    "fl4write/config_trust.py": 64.1,
+    "fl4write/gatekeeper.py": 99.7,
+    "fl4write/http_client.py": 62.6,
+    "fl4write/junit_parse.py": 46.6,
+    "fl4write/mergepolicy.py": 53.3,
+    "fl4write/static_checks.py": 67.5,
+    "fl4write/static_checks_ast.py": 54.6,
+    "fl4write/writeguard.py": 52.2
+  },
+  "tolerance": 1.0
+}

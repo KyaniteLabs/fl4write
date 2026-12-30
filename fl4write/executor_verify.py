@@ -466,7 +466,9 @@ def _red_is_infra(junit: Path, returncode: int, cmd: str, t0: float,
             rec.unverified(f"junit shows errors only ({_errs})", "infra", cmd,
                            latency_s=round(time.monotonic() - t0, 1))
             return True
-    except (JUnitParseError, Exception) as exc:  # noqa: BLE001
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
+    except (JUnitParseError, Exception) as exc:  # noqa: BLE001 — unreadable JUnit degrades to infra UNVERIFIED
         log.warning("verify_diff_tests: junit unreadable (%s) — "
                     "infra UNVERIFIED, no finding", exc)
         rec.unverified(f"junit unreadable: {type(exc).__name__}", "infra", cmd,

@@ -12,6 +12,11 @@ from fl4write.exhaustive_publication import PublicationError, ledger_body
 from test_exhaustive import _args, _git, _repo, _responses, _state
 
 
+@pytest.fixture(autouse=True)
+def _trust_fixture_forge_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FL4WRITE_FORGEJO_API_BASE", "http://127.0.0.1:9/api")
+
+
 FINDING = {"path": "value.py", "line": 1, "evidence": "VALUE = 1", "severity": "Major", "message": "bad value"}
 
 
