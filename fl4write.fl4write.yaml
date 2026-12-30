@@ -20,6 +20,7 @@ model:
   key_env: ''
   temperature: 0.7
   max_tokens: 6000
+  max_diff_chars: 28000
   reasoning_effort: low
   malformed_retries: 1
 fallback_model:

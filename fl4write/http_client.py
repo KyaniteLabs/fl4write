@@ -76,6 +76,13 @@ def urlopen(req: urllib.request.Request, timeout: float = 30,
             return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            try:
+                raw_err = exc.read(512)
+            except (OSError, ValueError, AttributeError):
+                raw_err = b""
+            if isinstance(raw_err, (bytes, bytearray)):
+                exc._fl4write_body_snippet = raw_err.decode("utf-8", errors="replace")  # type: ignore[attr-defined]
         exc.close()
         raise
 

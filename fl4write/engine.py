@@ -127,6 +127,11 @@ def _review_pr(
     if deferred is not None:
         return deferred
     _run_static_gate(pr, config, primary, diff_files, diff_text, findings, report)
+    if config.static_only:
+        findings, dropped_here = _gate_findings(findings, [], config, report)
+        _publish_review(pr, findings, False, dropped_here, config, primary,
+                        shadow_sink, st, report, post_merge)
+        return ReviewStep.SHADOW if config.shadow else ReviewStep.REVIEWED
 
     try:
         doc = analyze(pr, diff_files, diff_text, config)

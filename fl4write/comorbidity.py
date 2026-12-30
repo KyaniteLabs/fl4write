@@ -29,6 +29,18 @@ _MECHANISM_NEIGHBORS: dict[str, tuple[str, ...]] = {
 }
 _ALL_PATTERNS = tuple(f"MP{i}" for i in range(1, 10))
 _SEV_RANK = {"Critical": 3, "Major": 2, "Minor": 1}
+_SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+_RULE_SUMMARIES: dict[str, str] = {
+    "MP1": "Silent swallowed exception",
+    "MP2": "Raw urllib transport bypassing proxy/redirect guards",
+    "MP3": "Unsafe XML parsing bypassing safe root helper",
+    "MP4": "Unsafe subprocess shell or missing git -- separator",
+    "MP5": "Non-atomic stateful artifact write",
+    "MP6": "Unsafe YAML deserialization or eval/exec",
+    "MP7": "Forgejo pagination short-page truncation",
+    "MP8": "Fail-open gate or policy default",
+    "MP9": "Public-mirror host, path, or secret leak",
+}
 
 
 def _diff_fallback_lines(chunk: str) -> tuple[str, set[int]]:
@@ -170,10 +182,41 @@ def _format_text(scorecard: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def to_sarif(scorecard: dict[str, Any]) -> dict[str, Any]:
+    """Convert a comorbidity scorecard into a SARIF 2.1.0 document."""
+    rules = [
+        {"id": pid, "shortDescription": {"text": _RULE_SUMMARIES[pid]}}
+        for pid in _ALL_PATTERNS
+    ]
+    results = [
+        {
+            "ruleId": str(item["pattern_id"]),
+            "level": "error" if item["severity"] in ("Critical", "Major") else "warning",
+            "message": {"text": str(item["message"])},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": str(item["path"])},
+                    "region": {"startLine": max(1, int(item["line"]))},
+                }
+            }],
+        }
+        for item in scorecard["findings"]
+    ]
+    return {
+        "version": "2.1.0",
+        "$schema": _SARIF_SCHEMA,
+        "runs": [{
+            "tool": {"driver": {"name": "fl4write.comorbidity", "rules": rules}},
+            "results": results,
+        }],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run recursive MP1-MP9 comorbidity audit.")
     parser.add_argument("repo_dir", type=Path, help="Directory to audit")
-    parser.add_argument("--json", action="store_true", help="Emit JSON scorecard")
+    parser.add_argument("--json", action="store_true", help="Emit JSON scorecard (alias for --format json)")
+    parser.add_argument("--format", choices=("text", "json", "sarif"), default="text", help="Output format")
     parser.add_argument("--include-tests", action="store_true", help="Run code checks inside tests/")
     parser.add_argument(
         "--fail-on",
@@ -186,7 +229,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"comorbidity error: directory not found: {args.repo_dir}", file=sys.stderr)
         return 2
     scorecard = run_comorbidity_audit(args.repo_dir, include_tests_code=args.include_tests)
-    if args.json:
+    fmt = "json" if args.json else args.format
+    if fmt == "sarif":
+        print(json.dumps(to_sarif(scorecard), indent=2, sort_keys=True))
+    elif fmt == "json":
         print(json.dumps(scorecard, indent=2, sort_keys=True))
     else:
         print(_format_text(scorecard))

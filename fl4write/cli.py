@@ -191,17 +191,18 @@ def _probe_adoption(config, forge_adapter=None) -> None:
         logging.getLogger("fl4write.cli").warning("adoption probe negative for %s", config.repo)
 
 
-_KNOWN_FLAGS = ("--live", "--fixes", "--issues", "--omni")
+_KNOWN_FLAGS = ("--live", "--fixes", "--issues", "--omni", "--static-only")
 _HELP_FLAGS = ("-h", "--help")
 _USAGE = (
-    "usage: python3 -m fl4write.cli <config.yaml> [--live] [--fixes] [--issues] [--omni] [--pr <N>]\n\n"
+    "usage: python3 -m fl4write.cli <config.yaml> [--live] [--fixes] [--issues] [--omni] [--static-only] [--pr <N>]\n\n"
     "Flags:\n"
-    "  --live    Force live posting (default follows config 'shadow', which defaults to false = LIVE)\n"
-    "  --fixes   Enable autonomous fix-lane PRs when allowed by config\n"
-    "  --issues  Enable issue triage lane when issues_enabled is true\n"
-    "  --omni    Enable full-tree omnisweep mode with raised per-cycle file cap\n"
-    "  --pr <N>  Review only open PR #N (skips post-merge, retro, omni, ci_watch, issues, pruning)\n"
-    "  -h, --help  Show this help message and exit 0\n"
+    "  --live         Force live posting (default follows config 'shadow', which defaults to false = LIVE)\n"
+    "  --fixes        Enable autonomous fix-lane PRs when allowed by config\n"
+    "  --issues       Enable issue triage lane when issues_enabled is true\n"
+    "  --omni         Enable full-tree omnisweep mode with raised per-cycle file cap\n"
+    "  --static-only  Run deterministic verify + MP1-MP9 static checks only (zero LLM calls)\n"
+    "  --pr <N>       Review only open PR #N (skips post-merge, retro, omni, ci_watch, issues, pruning)\n"
+    "  -h, --help     Show this help message and exit 0\n"
 )
 # MECE round-3 (terra F3-004): a whitelisted --shadow flag was a fake-safety
 # trap (--live --shadow ran LIVE). Only flags the CLI actually acts on are
@@ -297,7 +298,7 @@ def _parse_argv(argv: list[str]) -> tuple[str, bool, bool, bool, bool, int | Non
         return None
     only_pr, rest = pr_parsed
     if not rest:
-        print("usage: python3 -m fl4write.cli <config.yaml> [--live] [--fixes] [--issues] [--omni] [--pr <N>]", file=sys.stderr)
+        print("usage: python3 -m fl4write.cli <config.yaml> [--live] [--fixes] [--issues] [--omni] [--static-only] [--pr <N>]", file=sys.stderr)
         return None
     positionals = [a for a in rest if not _is_flag_token(a)]
     if len(positionals) != 1:
@@ -346,7 +347,7 @@ def _load_config_or_report(config_path: str) -> Any | None:
     return config
 
 
-def _apply_flag_overrides(config: Any, *, live: bool, omni: bool) -> Any:
+def _apply_flag_overrides(config: Any, *, live: bool, omni: bool, static_only: bool = False) -> Any:
     if omni:
         # One-shot prelaunch kick: a NORMAL run_cycle (CycleLock, deadline,
         # one-state-owner all preserved) with the per-cycle file cap raised —
@@ -356,6 +357,8 @@ def _apply_flag_overrides(config: Any, *, live: bool, omni: bool) -> Any:
         config = config.model_copy(update={
             "omnisweep": config.omnisweep.model_copy(update={"enabled": True, "max_files_per_cycle": 50}),
         })
+    if static_only:
+        config = config.model_copy(update={"static_only": True, "static_checks": True})
     if live:
         config = config.model_copy(update={"shadow": False})
     return config
@@ -455,7 +458,7 @@ def main() -> int:
     config = _load_config_or_report(config_path)
     if config is None:
         return 2
-    config = _apply_flag_overrides(config, live=live, omni=omni)
+    config = _apply_flag_overrides(config, live=live, omni=omni, static_only="--static-only" in sys.argv[1:])
     if only_pr is not None:
         config = config.model_copy(update={
             "post_merge": config.post_merge.model_copy(update={"enabled": False}),

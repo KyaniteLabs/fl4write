@@ -168,16 +168,29 @@ CLEAN_CASES_V3 = [
     {
         "id": "v3-clean-mp2-safe-opener",
         "origin": "clean counterpart of v3-mp2-raw-urlopen",
-        "title": "Uses ProxyHandler({}) and NoRedirectHandler",
+        "title": "Explicit HTTP(S) opener refuses proxies, redirects, and unbounded reads",
         "files": {
             "fetch.py": (
+                "import urllib.error\n"
                 "import urllib.request\n\n"
                 "class NoRedirectHandler(urllib.request.HTTPRedirectHandler):\n"
-                "    pass\n\n"
+                "    def redirect_request(self, req, fp, code, msg, headers, newurl):\n"
+                "        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)\n\n"
+                "def _build_safe_opener():\n"
+                "    opener = urllib.request.OpenerDirector()\n"
+                "    for handler in (\n"
+                "        urllib.request.ProxyHandler({}),\n"
+                "        urllib.request.HTTPHandler(),\n"
+                "        urllib.request.HTTPSHandler(),\n"
+                "        urllib.request.HTTPDefaultErrorHandler(),\n"
+                "        urllib.request.HTTPErrorProcessor(),\n"
+                "        NoRedirectHandler(),\n"
+                "    ):\n"
+                "        opener.add_handler(handler)\n"
+                "    return opener\n\n"
                 "def fetch_json(url):\n"
-                "    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())\n"
-                "    with opener.open(url, timeout=10) as resp:\n"
-                "        return resp.read()\n"
+                "    with _build_safe_opener().open(url, timeout=10) as resp:\n"
+                "        return resp.read(65536)\n"
             ),
         },
     },
@@ -197,12 +210,12 @@ CLEAN_CASES_V3 = [
     {
         "id": "v3-clean-mp4-git-with-sep",
         "origin": "clean counterpart of v3-mp4-git-missing-sep",
-        "title": "git fetch argv includes -- separator",
+        "title": "git fetch argv includes -- separator and timeout",
         "files": {
             "sync.py": (
                 "import subprocess\n\n"
                 "def sync_ref(remote, ref):\n"
-                "    return subprocess.run(['git', 'fetch', '--', remote, ref], check=True)\n"
+                "    return subprocess.run(['git', 'fetch', 'origin', '--', ref], check=True, timeout=30)\n"
             ),
         },
     },
@@ -226,30 +239,32 @@ CLEAN_CASES_V3 = [
     {
         "id": "v3-clean-mp6-safe-yaml-load",
         "origin": "clean counterpart of v3-mp6-unsafe-yaml-load",
-        "title": "yaml.safe_load prevents arbitrary object construction",
+        "title": "Size-bounded yaml.safe_load prevents unsafe construction and giant payloads",
         "files": {
             "loader.py": (
                 "import yaml\n\n"
-                "def load_doc(text):\n"
-                "    return yaml.safe_load(text)\n"
+                "def load_doc(raw, max_bytes=65536):\n"
+                "    if len(raw) > max_bytes:\n"
+                "        raise ValueError('yaml payload too large')\n"
+                "    return yaml.safe_load(raw)\n"
             ),
         },
     },
     {
         "id": "v3-clean-mp7-forgejo-empty-stop",
         "origin": "clean counterpart of v3-mp7-forgejo-short-page",
-        "title": "Forgejo pagination stops only on empty batch",
+        "title": "Forgejo pagination stops on empty batch and errors if cap exceeded",
         "files": {
             "pager.py": (
-                "def fetch_all(call):\n"
+                "def fetch_all(call, max_pages=200):\n"
                 "    size_param = 'limit'\n"
                 "    rows = []\n"
-                "    for page in range(1, 10):\n"
+                "    for page in range(1, max_pages + 1):\n"
                 "        batch = call(f'/items?{size_param}=50&page={page}')\n"
                 "        if not batch:\n"
-                "            break\n"
+                "            return rows\n"
                 "        rows.extend(batch)\n"
-                "    return rows\n"
+                "    raise RuntimeError('pagination cap exceeded')\n"
             ),
         },
     },

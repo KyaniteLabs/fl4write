@@ -211,6 +211,7 @@ class ModelRoute(_StrictModel):
     # (pydantic ge/le comparisons reject NaN by construction)
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4000, ge=1, le=1_048_576)
+    max_diff_chars: int | None = Field(default=None, ge=1000, le=500_000)
     seed: int | None = None  # reproducibility for regression triage
     thinking: typing.Literal["enabled", "disabled"] | None = None
     reasoning_effort: typing.Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
@@ -579,6 +580,7 @@ class RepoConfig(_StrictModel):
     gatekeeper: bool = True  # nit-filter second pass (fail-open)
     issues_enabled: bool = False  # issues-lane triage (comment-only)
     static_checks: bool = False  # opt-in deterministic MP1-MP9 static checks
+    static_only: bool = False  # deterministic-only mode: zero LLM calls
     comorbidity_sweep: bool = False  # opt-in recursive comorbidity twin-hunting sweep
     bot_login: str = Field(default="fl4write[bot]", min_length=1)  # the account comments post AS; the
     # hijack-defense author check must match this or we reject our own

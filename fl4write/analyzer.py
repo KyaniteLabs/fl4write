@@ -32,6 +32,7 @@ import math
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from dataclasses import dataclass
@@ -68,6 +69,13 @@ log = logging.getLogger("fl4write.analyzer")
 MAX_DIFF_CHARS = 60_000
 MAX_FILE_BYTES = 200_000
 _MAX_MODEL_RESPONSE_BYTES = 4 * 1024 * 1024
+_CONTEXT_OVERFLOW_MARKERS = (
+    "exceed_context_size",
+    "context_length_exceeded",
+    "maximum context length",
+    "context window",
+    "n_ctx",
+)
 _ORIG_URLOPEN = urllib.request.urlopen
 _NoRedirect = http_client.NoRedirectHandler
 
@@ -273,11 +281,21 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
         data = request(proxy, route.endpoint, payload)
     else:
         req = urllib.request.Request(route.endpoint, data=json.dumps(payload).encode(), headers=headers, method="POST")
-        with _urlopen(req, timeout=180) as resp:
-            try:
-                raw_bytes = resp.read(_MAX_MODEL_RESPONSE_BYTES + 1)
-            except TypeError:
-                raw_bytes = resp.read()
+        try:
+            with _urlopen(req, timeout=180) as resp:
+                try:
+                    raw_bytes = resp.read(_MAX_MODEL_RESPONSE_BYTES + 1)
+                except TypeError:
+                    raw_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400:
+                detail = f"{exc} {getattr(exc, '_fl4write_body_snippet', '')}".lower()
+                if any(marker in detail for marker in _CONTEXT_OVERFLOW_MARKERS):
+                    raise _ModelBadPayload(
+                        f"route {route.model}: context_overflow (HTTP 400) — "
+                        "lower model.max_diff_chars or use a larger-context fallback"
+                    ) from exc
+            raise
         if len(raw_bytes) > _MAX_MODEL_RESPONSE_BYTES:
             raise _ModelBadPayload(f"route {route.model}: response exceeds {_MAX_MODEL_RESPONSE_BYTES} bytes")
         try:
@@ -490,9 +508,16 @@ class _Grounding:
     file_line_count: int
 
 
+def _effective_diff_limit(config: RepoConfig) -> int:
+    route_cap = getattr(config.model, "max_diff_chars", None)
+    if isinstance(route_cap, int) and route_cap > 0:
+        return min(MAX_DIFF_CHARS, route_cap)
+    return MAX_DIFF_CHARS
+
+
 def _grounding_for(diff_files: set[str], diff_text: str, config: RepoConfig,
                    mode: str, source_limit: int) -> _Grounding:
-    diff_truncated = mode != "file" and len(diff_text or "") > MAX_DIFF_CHARS
+    diff_truncated = mode != "file" and len(diff_text or "") > source_limit
     # Cycle-1 fix: the gates below must judge the text the model actually
     # saw (the truncated slice), not the full diff — checking the full text
     # accepted findings on hunks that were never sent (inert guard).
@@ -641,7 +666,7 @@ def _analyze_once(
     sample fills (0 when voting is off)."""
     if mode == "file" and len(diff_text.encode("utf-8")) > MAX_FILE_BYTES:
         raise ModelUnavailable("whole-file source exceeds the supported byte bound")
-    source_limit = len(diff_text) if mode == "file" else MAX_DIFF_CHARS
+    source_limit = len(diff_text) if mode == "file" else _effective_diff_limit(config)
     prompt = _analysis_prompt(pr, diff_text, config, source_limit)
     raw = _sample_findings_envelope(pr, _model_routes(config), prompt, mode, slot)
 

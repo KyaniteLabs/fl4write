@@ -841,8 +841,8 @@ def _build_parser() -> argparse.ArgumentParser:
                     "best-of-N modal; 1 = single-shot)")
     ap.add_argument("--corpus", choices=("v2", "v3", "all"), default="v2",
                     help="corpus to evaluate (default: v2)")
-    ap.add_argument("--static-checks", action="store_true",
-                    help="enable deterministic MP1-MP9 static checks during evaluation")
+    ap.add_argument("--static-checks", action=argparse.BooleanOptionalAction, default=None,
+                    help="enable/disable deterministic MP1-MP9 static checks")
     ap.add_argument("--out", default=None, help="report output dir (default "
                     "~/.fl4write/reliability)")
     ap.add_argument("--cache-dir", default=None, help="response cache dir "
@@ -919,8 +919,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.vote_n is not None:
         config = config.model_copy(
             update={"signature_vote_n": max(1, min(9, args.vote_n))})
-    if args.static_checks:
-        config = config.model_copy(update={"static_checks": True})
+    if args.static_checks is not None:
+        config = config.model_copy(update={"static_checks": args.static_checks})
     out_dir = Path(args.out) if args.out else Path.home() / ".fl4write" / "reliability"
     cache_dir = None if (args.cache_dir == "none") else (
         Path(args.cache_dir) if args.cache_dir else Path.home() / ".fl4write" / "rel-cache")
