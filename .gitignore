@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
+.coverage*
+.hypothesis/
 *.egg-info/
 runner.log
 logs/
