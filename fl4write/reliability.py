@@ -92,6 +92,21 @@ def _pr(case_id: str) -> PullRequest:
                        title=f"eval: {case_id}", head_sha="0" * 40)
 
 
+def _corpus_sets(corpus_name: str) -> tuple[list[dict], list[dict], list[str]]:
+    from .reliability_corpus_v3 import CLEAN_CASES_V3, DEFECT_CASES_V3  # noqa: PLC0415
+
+    if corpus_name == "v2":
+        return list(corpus.DEFECT_CASES), list(corpus.CLEAN_CASES), list(corpus.DETERMINISM_SAMPLE)
+    v3_det = ["v3-mp1-silent-except", "v3-mp2-raw-urlopen", "v3-clean-mp1-propagates-guards"]
+    if corpus_name == "v3":
+        return list(DEFECT_CASES_V3), list(CLEAN_CASES_V3), v3_det
+    if corpus_name == "all":
+        return (list(corpus.DEFECT_CASES) + list(DEFECT_CASES_V3),
+                list(corpus.CLEAN_CASES) + list(CLEAN_CASES_V3),
+                list(corpus.DETERMINISM_SAMPLE) + v3_det)
+    raise ValueError(f"unknown corpus: {corpus_name!r}")
+
+
 def run_case(case: dict, config: RepoConfig) -> dict:
     """One analyze() call on one corpus case -> a verdict record.
 
@@ -100,7 +115,16 @@ def run_case(case: dict, config: RepoConfig) -> dict:
     """
     diff_files, diff_text = corpus.build_case_diff(case)
     doc = analyze(_pr(case["id"]), diff_files, diff_text, config)
-    findings = doc.findings
+    findings = list(doc.findings)
+    if config.static_checks:
+        from . import comorbidity  # noqa: PLC0415
+
+        seen = {(f.path, f.line, f.message) for f in findings}
+        for sf in comorbidity.scan_diff(diff_text, config, whole_file=config.comorbidity_sweep):
+            key = (sf.path, sf.line, sf.message)
+            if key not in seen:
+                seen.add(key)
+                findings.append(sf)
     return {
         "case_id": case["id"],
         "defect_class": case.get("defect_class", ""),
@@ -648,7 +672,8 @@ def _guarded_run(case: dict, config: RepoConfig) -> dict:
 def run_measurement(config: RepoConfig, runs: int = 5,
                     determinism_ids: list[str] | None = None,
                     cache_dir: Path | None = None,
-                    out_dir: Path | None = None) -> dict:
+                    out_dir: Path | None = None,
+                    corpus_name: str = "v2") -> dict:
     """Full measurement. Determinism lane: N FRESH calls per sample case,
     completely outside the cache (repeats must be independent samples —
     a cached repeat would fabricate stability). Recall/clean lanes: one
@@ -658,7 +683,9 @@ def run_measurement(config: RepoConfig, runs: int = 5,
     transport evidence from every actual HTTP call.  Cache hits produce
     no transport record — only real HTTP exchanges are observed.
     """
-    sample_ids = determinism_ids or corpus.DETERMINISM_SAMPLE
+    defect_cases, clean_cases, default_det = _corpus_sets(corpus_name)
+    by_id = {c["id"]: c for c in defect_cases + clean_cases}
+    sample_ids = determinism_ids or default_det
     vote_n = max(1, min(9, int(getattr(config, "signature_vote_n", 1) or 1)))
     cache = ResponseCache(cache_dir)
     collector = TransportCollector()
@@ -667,11 +694,7 @@ def run_measurement(config: RepoConfig, runs: int = 5,
         # --- determinism lane: bare calls, no wrapper installed at all ---
         det_records: list[dict] = []
         for cid in sample_ids:
-            try:
-                case = corpus.case_by_id(cid)
-            except KeyError:
-                # Cycle-3: a stale sample id must fail closed as error records,
-                # not crash the whole measurement out of _guarded_run's belt.
+            if cid not in by_id:
                 det_records.extend({
                     "case_id": cid, "defect_class": "", "kind": "clean",
                     "signature": [], "flag": "error", "actionable": False,
@@ -679,6 +702,7 @@ def run_measurement(config: RepoConfig, runs: int = 5,
                     "error": f"unknown determinism case id: {cid}",
                 } for _ in range(runs))
                 continue
+            case = by_id[cid]
             for _ in range(runs):
                 det_records.append(_guarded_run(case, config))
         det = determinism_metrics(det_records)
@@ -686,13 +710,15 @@ def run_measurement(config: RepoConfig, runs: int = 5,
         # --- recall + clean lanes: honest cache ---
         uninstall = install_cached_call(cache)
         try:
-            recall_records = [_guarded_run(c, config) for c in corpus.DEFECT_CASES]
-            clean_records = [_guarded_run(c, config) for c in corpus.CLEAN_CASES]
+            recall_records = [_guarded_run(c, config) for c in defect_cases]
+            clean_records = [_guarded_run(c, config) for c in clean_cases]
         finally:
             uninstall()
 
     report = {
         "measured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "corpus": corpus_name,
+        "static_checks": bool(config.static_checks),
         "route": {"endpoint": config.model.endpoint, "model": config.model.model,
                   "temperature": config.model.temperature,
                   "seed": config.model.seed, "max_tokens": config.model.max_tokens},
@@ -813,6 +839,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vote-n", type=int, default=None,
                     help="override config.signature_vote_n (posted-findings "
                     "best-of-N modal; 1 = single-shot)")
+    ap.add_argument("--corpus", choices=("v2", "v3", "all"), default="v2",
+                    help="corpus to evaluate (default: v2)")
+    ap.add_argument("--static-checks", action="store_true",
+                    help="enable deterministic MP1-MP9 static checks during evaluation")
     ap.add_argument("--out", default=None, help="report output dir (default "
                     "~/.fl4write/reliability)")
     ap.add_argument("--cache-dir", default=None, help="response cache dir "
@@ -889,11 +919,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.vote_n is not None:
         config = config.model_copy(
             update={"signature_vote_n": max(1, min(9, args.vote_n))})
+    if args.static_checks:
+        config = config.model_copy(update={"static_checks": True})
     out_dir = Path(args.out) if args.out else Path.home() / ".fl4write" / "reliability"
     cache_dir = None if (args.cache_dir == "none") else (
         Path(args.cache_dir) if args.cache_dir else Path.home() / ".fl4write" / "rel-cache")
     report = run_measurement(config, runs=args.runs, cache_dir=cache_dir,
-                             out_dir=out_dir)
+                             out_dir=out_dir, corpus_name=args.corpus)
     print(format_summary(report))
     print(f"\nreport: {out_dir / 'reliability-report.json'}")
 

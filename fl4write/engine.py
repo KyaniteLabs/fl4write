@@ -63,7 +63,7 @@ from .engine_steps import (_Cycle, _PMStep, _budget_short, _escalate_non_github,
                            _fixable_findings, _gate_findings, _is_dependency_skip,
                            _list_merged_guarded, _list_open_prs_guarded, _load_pm_shadow,
                            _merged_since, _on_model_unavailable, _park_plane_down,
-                           _pm_belt_hit, _publish_review, _run_verify_gate)
+                           _pm_belt_hit, _publish_review, _run_static_gate, _run_verify_gate)
 from .engine_steps import MODEL_FAILURE_CAP as MODEL_FAILURE_CAP  # noqa: F401 re-export
 from .engine_steps import _DIR_TEST_RE as _DIR_TEST_RE  # noqa: F401 re-export
 from .engine_steps import _TEST_FILE_RE as _TEST_FILE_RE  # noqa: F401 re-export
@@ -126,6 +126,7 @@ def _review_pr(
     deferred = _run_verify_gate(pr, config, primary, diff_files, findings, report, deadline)
     if deferred is not None:
         return deferred
+    _run_static_gate(pr, config, primary, diff_files, diff_text, findings, report)
 
     try:
         doc = analyze(pr, diff_files, diff_text, config)
@@ -676,6 +677,7 @@ def run_cycle(
     run_issues: bool = False,
     run_fixes: bool = False,
     deadline: float | None = None,
+    only_pr: int | None = None,
 ) -> CycleReport:
     """One poll-invariant cycle. `reason` is annotation only — the predicate
     in state.needs_review decides; nothing bypasses it. `get_diff` is
@@ -690,7 +692,14 @@ def run_cycle(
                        run_fixes, deadline)
             mirror_shas = _mirror_shas(mirrors, config.repo, report)
             prs, listing_failed = _list_open_prs_guarded(primary, config, report)
+            if only_pr is not None:
+                prs = [p for p in prs if p.number == only_pr]
             open_numbers, truncated_by_deadline = _open_pr_sweep(c, prs, mirror_shas, trigger_reason)
+
+            # Targeted single-PR invocation never touches unrelated lanes or state pruning.
+            if only_pr is not None:
+                state.save_state(state_path, st)
+                return report
 
             # F11-C011 (reopened F6-C016/C017): every post-review lane checks
             # the remaining budget BEFORE starting — the deadline used to stop

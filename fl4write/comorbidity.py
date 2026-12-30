@@ -6,9 +6,13 @@ import argparse
 import json
 import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from . import static_checks
+from .config import RepoConfig
+from .models import Finding
 from .static_checks import StaticFinding, scan_repo
 
 # Triggered mechanisms expand twin-hunting to sibling metapatterns sharing root causes.
@@ -25,6 +29,72 @@ _MECHANISM_NEIGHBORS: dict[str, tuple[str, ...]] = {
 }
 _ALL_PATTERNS = tuple(f"MP{i}" for i in range(1, 10))
 _SEV_RANK = {"Critical": 3, "Major": 2, "Minor": 1}
+
+
+def _diff_fallback_lines(chunk: str) -> tuple[str, set[int]]:
+    """Reconstruct added lines from a unified diff chunk with new-file line numbers."""
+    out_lines: list[str] = []
+    added: set[int] = set()
+    cur_line = 0
+    for raw in chunk.splitlines():
+        if raw.startswith("@@"):
+            plus = raw.split("+", 1)[1].split(" ", 1)[0] if "+" in raw else "1"
+            cur_line = int(plus.split(",", 1)[0])
+        elif raw.startswith("+") and not raw.startswith("+++"):
+            out_lines.append(raw[1:])
+            added.add(cur_line)
+            cur_line += 1
+        elif raw.startswith(" "):
+            out_lines.append(raw[1:])
+            cur_line += 1
+    return "\n".join(out_lines), added
+
+
+def _static_rule_id(config: RepoConfig) -> str:
+    if "security" in config.review:
+        return "security"
+    if "security-threat" in config.review:
+        return "security-threat"
+    return "general"
+
+
+def scan_diff(
+    diff_text: str,
+    config: RepoConfig,
+    *,
+    file_loader: Callable[[str], str | None] | None = None,
+    whole_file: bool = False,
+) -> list[Finding]:
+    """Scan changed files in a unified diff for MP1-MP9 findings."""
+    from .analyzer import _diff_line_spans  # noqa: PLC0415
+    from .diff_texts import _diff_path_texts  # noqa: PLC0415
+
+    spans = _diff_line_spans(diff_text)
+    chunks = _diff_path_texts(diff_text)
+    rule_id = _static_rule_id(config)
+    seen: set[tuple[str, int, str]] = set()
+    results: list[Finding] = []
+    for path, chunk in sorted(chunks.items()):
+        if "tests" in Path(path).parts or not path.endswith((".py", ".sh", ".yaml", ".yml", ".json", ".toml", ".md")):
+            continue
+        loaded = file_loader(path) if file_loader is not None else None
+        if loaded is not None:
+            content, allowed_lines = loaded, None
+        else:
+            content, allowed_lines = _diff_fallback_lines(chunk)
+        for sf in static_checks.scan_text(content, path):
+            if not whole_file:
+                in_span = any(lo <= sf.line <= hi for lo, hi in spans.get(path, []))
+                if not in_span and not (allowed_lines and sf.line in allowed_lines):
+                    continue
+            msg = f"[{sf.pattern_id}] {sf.message}"
+            key = (sf.path, sf.line, msg)
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(Finding(rule_id=rule_id, severity=sf.severity, path=sf.path,
+                                   line=sf.line, category="Static", message=msg))
+    return results
 
 
 def _dedupe_key(finding: StaticFinding) -> tuple[str, str, int, str]:

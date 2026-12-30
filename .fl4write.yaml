@@ -41,6 +41,8 @@ ci_watch:
   enabled: false  # v1 CI-watch execution is GitHub-only.
   escalate_issues: true
 shadow: false
+static_checks: true
+comorbidity_sweep: true
 bot_login: fl4write
 retro_audit:
   enabled: true
