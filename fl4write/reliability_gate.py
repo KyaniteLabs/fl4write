@@ -1,4 +1,4 @@
-"""Paired model promotion gate (CS ruling RULING-fl4write-nucbox-20261123.md).
+"""Paired model promotion gate (ruling 2026-11-23).
 
 Evaluates a candidate model against the incumbent on the frozen >= 50-defect
 reliability corpus across paired runs and enforces all four promotion criteria:

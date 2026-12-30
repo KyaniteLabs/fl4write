@@ -9,7 +9,6 @@ import hashlib
 import json
 import logging
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -112,9 +111,17 @@ def _pack(repo: Path, head: str, output: Path) -> tuple[Path, Path]:
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
     }
+    empty_tree = subprocess.run(
+        ["git", "hash-object", "-t", "tree", "--stdin"],
+        cwd=repo, env=env, input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+    )
+    archive_cmd = ["git", "-c", f"core.hooksPath={os.devnull}"]
+    if empty_tree.returncode == 0 and _valid_sha(empty_tree.stdout.decode("ascii", "ignore").strip()):
+        archive_cmd += ["-c", f"attr.tree={empty_tree.stdout.decode('ascii').strip()}"]
+    archive_cmd += ["archive", "--format=tar", head]
     with archive.open("wb") as stream:
         result = subprocess.run(
-            ["git", "-c", f"core.hooksPath={os.devnull}", "archive", "--format=tar", head],
+            archive_cmd,
             cwd=repo, env=env, stdout=stream, stderr=subprocess.PIPE, timeout=120,
         )
     if result.returncode:
@@ -242,7 +249,7 @@ def _recon(
 
 
 def _test(command: list[str], tree: Path, evidence: Path, timeout: int, *, isolation="process", image=None,
-          model_proxy=None):
+          model_proxy=None, recovery_path: Path | None = None):
     # Cycle-1: the evidence token may also ride embedded in an argument
     # (e.g. --junit-xml={junit}.xml); it must still appear exactly once in
     # the substituted argv so the runner knows where evidence lands.
@@ -254,7 +261,11 @@ def _test(command: list[str], tree: Path, evidence: Path, timeout: int, *, isola
         from .exhaustive_sandbox import SandboxCleanupPending, SandboxUnavailable, run_isolated
 
         try:
-            options = {"model_proxy": model_proxy} if model_proxy is not None else {}
+            options: dict[str, Any] = {}
+            if model_proxy is not None:
+                options["model_proxy"] = model_proxy
+            if recovery_path is not None:
+                options["recovery_path"] = recovery_path
             done = run_isolated(command, tree, evidence, timeout, image, **options)
         except SandboxCleanupPending as exc:
             # P2c: the report is already written, so the run's own verdict
@@ -284,7 +295,7 @@ def _test(command: list[str], tree: Path, evidence: Path, timeout: int, *, isola
     return ids, digest
 
 
-def _suite_runner(args):
+def _suite_runner(args, recovery_path: Path | None = None):
     if getattr(args, "isolation", "docker") == "process":
         return _test
     from functools import partial
@@ -294,8 +305,14 @@ def _suite_runner(args):
         model_proxy = getattr(args, "_model_proxy", None)
         if model_proxy is None:
             raise Deferred("live model tests require the active round transport")
-    return partial(_test, isolation="docker", image=getattr(args, "test_image", None),
-                   model_proxy=model_proxy)
+    kwargs: dict[str, Any] = {
+        "isolation": "docker",
+        "image": getattr(args, "test_image", None),
+        "model_proxy": model_proxy,
+    }
+    if recovery_path is not None:
+        kwargs["recovery_path"] = recovery_path
+    return partial(_test, **kwargs)
 
 
 def _escalate(path: Path, reason: str, state: dict[str, Any]):
@@ -346,7 +363,7 @@ def _request_owned_fixes(repo, config, head, findings, args, evidence_dir):
         selection["base_branch"] = args.base_branch
     result = attempt_fix_with_regression_pin(
         repo, config, head, findings, args.test_command, evidence_dir,
-        verify_suite=_suite_runner(args),
+        verify_suite=_suite_runner(args, recovery_path=evidence_dir / "active-container.json"),
         test_timeout=args.test_timeout,
         **selection,
     )
@@ -435,15 +452,28 @@ def _bind_request_identity(state: dict[str, Any], request_path: Path, request_sh
         raise Deferred("selected request differs from pending or clean-round evidence")
 
 
+def _publish_non_green(ctx: _RunContext, head: str, reason: str, evidence=None) -> None:
+    _non_green(ctx.state, ctx.state_path, head, reason, evidence)
+    if ctx.ledger_issue is not None:
+        from .exhaustive_transaction import publish_round
+
+        publish_round(ctx.repo, ctx.state_path, ctx.forge, ctx.config, ctx.ledger_issue, ctx.state)
+
+
 def _settle_head(state: dict[str, Any], state_dir: Path, state_path: Path, current: str) -> bool:
     """Reset counters when HEAD moved; True when ``current`` is already certified."""
     if state["head"] != current:
+        old_head = state["head"]
         if state["certified_sha"]:
             _atomic_json(
                 state_dir / "certification.json",
                 {"status": "invalidated", "reason": "HEAD moved",
                  "previous_sha": state["certified_sha"]},
             )
+        stale_budget = state_dir / "budgets" / f"round-{state['round'] + 1:04d}.json"
+        if old_head is not None and stale_budget.exists():
+            tag = str(old_head)[:12]
+            stale_budget.replace(state_dir / "budgets" / f"round-{state['round'] + 1:04d}-head-{tag}.json")
         state["head"] = current
         state["consecutive_green"] = 0
         state["green_sha"] = None
@@ -487,6 +517,14 @@ def _certify_complete(ctx: _RunContext, current: str) -> bool:
     state = ctx.state
     if not (state["consecutive_green"] == GREEN_REQUIRED and state["green_sha"] == current):
         return False
+    isolation = getattr(ctx.args, "isolation", "docker")
+    if isolation != "docker":
+        _atomic_json(
+            ctx.state_dir / "certification.json",
+            {"status": "local_evidence_green", "isolation": isolation,
+             "scope": "process isolation cannot certify on forge ledger", "sha": current},
+        )
+        raise Deferred("process isolation cannot publish certification; Docker isolation required")
     ledger_issue = ctx.ledger_issue
     if ledger_issue is None:
         raise Deferred("local rounds complete; owned ledger publication is required for certification")
@@ -499,7 +537,8 @@ def _certify_complete(ctx: _RunContext, current: str) -> bool:
     _atomic_json(ctx.state_path, state)
     _atomic_json(
         ctx.state_dir / "certification.json",
-        {"status": "forge_published", "scope": "archived text recon and configured full test command",
+        {"status": "forge_published", "isolation": isolation,
+         "scope": "archived text recon and configured full test command",
          "sha": current, "ledger_issue": ledger_issue},
     )
     return True
@@ -513,8 +552,8 @@ def _replay_pending(ctx: _RunContext, pending: dict[str, Any], head: str, manife
         if json.loads(paths["selected-request.json"].read_bytes()) != {"sha256": ctx.request_sha}:
             raise EvidenceError("pending selected request changed")
         if pending["reviewed_head"] != head:
-            _non_green(ctx.state, ctx.state_path, pending["reviewed_head"],
-                       "HEAD changed during pending round", pending)
+            _publish_non_green(ctx, pending["reviewed_head"],
+                               "HEAD changed during pending round", pending)
             return None
         old_manifest = json.loads(paths["manifest.json"].read_bytes())
         if old_manifest != json.loads(manifest.read_bytes()):
@@ -614,15 +653,16 @@ def _repair_findings(ctx: _RunContext, head: str, common: dict[str, Any], active
         raise Deferred("local refresh did not reach verified merged HEAD")
     refreshed, _ = _pack(ctx.repo, fix["merged_head"], rd / "post-fix")
     try:
-        _suite_runner(args)(args.test_command, refreshed, rd / "post-fix.xml", args.test_timeout)
+        _suite_runner(args, recovery_path=ctx.state_dir / "active-container.json")(
+            args.test_command, refreshed, rd / "post-fix.xml", args.test_timeout)
     except NonGreen as exc:
-        _non_green(state, state_path, head, "merged repair failed refreshed full suite",
-                   {**common, **exc.evidence, "fix": fix,
-                    "tested_head": fix["merged_head"]})
+        _publish_non_green(ctx, head, "merged repair failed refreshed full suite",
+                           {**common, **exc.evidence, "fix": fix,
+                            "tested_head": fix["merged_head"]})
         raise Deferred("merged repair failed refreshed full suite") from exc
     ctx.transports.close()
-    _non_green(state, state_path, head, "findings fixed and merged; fresh recon required",
-               {**common, "fix": fix})
+    _publish_non_green(ctx, head, "findings fixed and merged; fresh recon required",
+                       {**common, "fix": fix})
 
 
 def _repair_round(ctx: _RunContext, head: str, common: dict[str, Any], active_findings: list[dict],
@@ -635,11 +675,7 @@ def _repair_round(ctx: _RunContext, head: str, common: dict[str, Any], active_fi
         _repair_findings(ctx, head, common, active_findings, rd)
     except Deferred as exc:
         if not getattr(ctx.args, "enable_fixes", False):
-            _non_green(state, ctx.state_path, head, str(exc), common)
-            if ctx.ledger_issue is not None:
-                from .exhaustive_transaction import publish_round
-
-                publish_round(ctx.repo, ctx.state_path, ctx.forge, ctx.config, ctx.ledger_issue, state)
+            _publish_non_green(ctx, head, str(exc), common)
         raise
 
 
@@ -647,6 +683,7 @@ def _record_green(ctx: _RunContext, head: str, common: dict[str, Any], test_ids:
                   junit_hash: str) -> bool:
     """Append the green ledger row and publish; True once ``head`` is certified."""
     state, state_path, ledger_issue = ctx.state, ctx.state_path, ctx.ledger_issue
+    isolation = getattr(ctx.args, "isolation", "docker")
     common = _bind_evidence(common)
     state["pending_round"] = None
     state["round"] += 1
@@ -667,12 +704,13 @@ def _record_green(ctx: _RunContext, head: str, common: dict[str, Any], test_ids:
         }
     )
     locally_complete = state["consecutive_green"] == GREEN_REQUIRED
-    ready_to_certify = locally_complete and ledger_issue is not None
+    ready_to_certify = locally_complete and ledger_issue is not None and isolation == "docker"
     if locally_complete:
         _atomic_json(
             ctx.state_dir / "certification.json",
             {
                 "status": "forge_certification_pending" if ready_to_certify else "local_evidence_green",
+                "isolation": isolation,
                 "scope": "archived text recon and configured full test command",
                 "sha": head,
             },
@@ -683,6 +721,8 @@ def _record_green(ctx: _RunContext, head: str, common: dict[str, Any], test_ids:
         from .exhaustive_transaction import publish_round
 
         publish_round(ctx.repo, state_path, ctx.forge, ctx.config, ledger_issue, state, ready_to_certify)
+        if locally_complete and isolation != "docker":
+            raise Deferred("process isolation cannot publish certification; Docker isolation required")
     else:
         _atomic_json(state_path, state)
         if locally_complete:
@@ -695,19 +735,19 @@ def _test_round(ctx: _RunContext, head: str, common: dict[str, Any], tree: Path,
     args, state, state_path = ctx.args, ctx.state, ctx.state_path
     _atomic_json(state_path, state)
     try:
-        test_ids, junit_hash = _suite_runner(args)(args.test_command, tree, rd / "full-suite.xml", args.test_timeout)
+        test_ids, junit_hash = _suite_runner(args, recovery_path=ctx.state_dir / "active-container.json")(
+            args.test_command, tree, rd / "full-suite.xml", args.test_timeout)
     except NonGreen as exc:
-        _non_green(state, state_path, head, str(exc), {**common, **exc.evidence})
+        _publish_non_green(ctx, head, str(exc), {**common, **exc.evidence})
         raise Deferred(str(exc)) from exc
     ctx.transports.close()
     if _git(ctx.repo, "rev-parse", "HEAD") != head:
-        _non_green(state, state_path, head, "HEAD changed during tests", common)
+        _publish_non_green(ctx, head, "HEAD changed during tests", common)
         raise Deferred("HEAD changed during tests")
     regressions = _disappeared_regressions(state, head, test_ids)
     if regressions:
-        _non_green(
-            state,
-            state_path,
+        _publish_non_green(
+            ctx,
             head,
             "prior green test IDs disappeared",
             {
@@ -771,7 +811,7 @@ def _run_round(ctx: _RunContext) -> bool:
         )
     common = _round_common(ctx, pending, manifest, coverage, budget, usage, findings)
     if _git(repo, "rev-parse", "HEAD") != head:
-        _non_green(state, state_path, head, "HEAD changed during recon", common)
+        _publish_non_green(ctx, head, "HEAD changed during recon", common)
         raise Deferred("HEAD changed during recon")
     state["pending_round"] = {"reviewed_head": head, **_bind_evidence(common)}
     active_findings = _desk_adjudicate(ctx, head, common, findings, rd)
@@ -825,69 +865,7 @@ def run(args: argparse.Namespace) -> int:
         return 2
 
 
-def _split_command(raw: str) -> list[str]:
-    try:
-        argv = shlex.split(raw)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"invalid --test-command: {exc}") from exc
-    if not argv:
-        raise argparse.ArgumentTypeError("--test-command must not be empty")
-    return argv
-
-
-def _parser():
-    p = argparse.ArgumentParser()
-    p.add_argument("--repo", type=Path, required=True)
-    p.add_argument("--state-dir", type=Path, required=True)
-    p.add_argument("--config", type=Path)
-    p.add_argument("--test-command", type=_split_command, required=True)
-    p.add_argument("--max-rounds", type=int, default=1)
-    p.add_argument("--round-cap", type=int,
-                   help="hard per-repo round cap; default: exhaustive.round_cap (12)")
-    p.add_argument("--max-model-calls", type=int,
-                   help="per-round model-call bound; default: exhaustive.max_model_calls (64)")
-    p.add_argument("--max-output-tokens", type=int,
-                   help="per-round reserved output-token bound; default: exhaustive.max_output_tokens (100000)")
-    p.add_argument("--chunk-chars", type=int, default=DEFAULT_CHUNK_CHARS)
-    p.add_argument("--process-timeout", type=int, default=1800)
-    p.add_argument("--test-timeout", type=int, default=3600)
-    p.add_argument("--ledger-issue", type=int)
-    p.add_argument("--enable-fixes", action="store_true")
-    p.add_argument("--desk-adjudications", type=Path,
-                   help="explicitly trust source-bound desk decision files in this external directory")
-    p.add_argument("--base-branch", help="explicit existing repair target; defaults to the repository default branch")
-    p.add_argument("--isolation", choices=("docker", "process"), default="docker",
-                   help="Docker is required for automatic fixes; process is for trusted local diagnostics")
-    p.add_argument("--test-image", help="immutable image SHA-256 of the installed test runtime")
-    p.add_argument("--live-model-tests", action="store_true",
-                   help="allow live tests through the shared bounded model transport (Docker only)")
-    return p
-
-
-def main() -> int:
-    if len(sys.argv) == 3 and sys.argv[1] == "--trusted-worker":
-        try:
-            return _worker(Path(sys.argv[2]))
-        except Exception as exc:
-            print(scrub.inline(str(exc), 300), file=sys.stderr)
-            return 2
-    p = _parser()
-    args = p.parse_args()
-    for name in (
-        "max_rounds",
-        "round_cap",
-        "max_model_calls",
-        "max_output_tokens",
-        "chunk_chars",
-        "process_timeout",
-        "test_timeout",
-    ):
-        value = getattr(args, name)
-        if value is not None and value <= 0:
-            p.error(f"--{name.replace('_', '-')} must be positive")
-    if args.ledger_issue is not None and args.ledger_issue <= 0:
-        p.error("--ledger-issue must be positive")
-    return run(args)
+from .exhaustive_cli import _parser, _split_command, main  # noqa: E402,F401
 
 
 if __name__ == "__main__":

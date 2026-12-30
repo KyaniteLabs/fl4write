@@ -211,7 +211,6 @@ class _Forge:
 
     def pages(self, path: str, field: str | None = None) -> list[dict]:
         rows = []
-        short_page = 100 if self.github else 50
         for page in range(1, 101):
             param = "per_page" if self.github else "limit"
             value = self.call("GET", path + ("&" if "?" in path else "?")
@@ -220,7 +219,7 @@ class _Forge:
             if not isinstance(batch, list) or any(not isinstance(row, dict) for row in batch):
                 raise FixError("forge paginated response is malformed")
             rows.extend(batch)
-            if not batch or len(batch) < short_page:
+            if not batch or (self.github and len(batch) < 100):
                 if field and value.get("total_count") != len(rows):
                     raise FixError("forge paginated enumeration changed or is incomplete")
                 return rows
@@ -329,7 +328,10 @@ class _Forge:
         if (not isinstance(observed, dict) or observed.get("merged") is not True
                 or ((observed.get("head") or {}).get("sha") != sha)):
             return {}
-        return {"merged": True, "sha": observed.get("merge_commit_sha")}
+        merge_sha = observed.get("merge_commit_sha")
+        if not isinstance(merge_sha, str) or not _SHA.fullmatch(merge_sha):
+            return {}
+        return {"merged": True, "sha": merge_sha}
 
     def changed_files(self, repo: str, number: int) -> list[dict] | None:
         """The PR's changed-file list — the ONLY input to protected-path
@@ -337,7 +339,6 @@ class _Forge:
         COMPLETELY (transport error, non-list page, 20-page cap): partial
         evidence never authorizes a merge, so the caller fails closed."""
         rows: list[dict] = []
-        short_page = 100 if self.github else 50
         for page in range(1, 21):
             param = "per_page" if self.github else "limit"
             value = self.call(
@@ -345,7 +346,7 @@ class _Forge:
             if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
                 return None
             rows.extend(value)
-            if not value or len(value) < short_page:
+            if not value:
                 return rows
         return None
 
@@ -494,9 +495,22 @@ def _default_contains(forge, repo: str, default: str, merged: str) -> str:
     current = forge.head(repo, default)
     if current != merged:
         comparison = forge.call("GET", f"/repos/{repo}/compare/{merged}...{current}")
-        if (not isinstance(comparison, dict) or comparison.get("status") != "ahead"
-                or ((comparison.get("merge_base_commit") or {}).get("sha") != merged)):
-            raise FixError("default branch no longer contains the proved merge")
+        if forge.github:
+            if (not isinstance(comparison, dict) or comparison.get("status") != "ahead"
+                    or ((comparison.get("merge_base_commit") or {}).get("sha") != merged)):
+                raise FixError("default branch no longer contains the proved merge")
+        else:
+            commits = comparison.get("commits") if isinstance(comparison, dict) else None
+            if isinstance(comparison, dict) and comparison.get("status") == "ahead" \
+                    and ((comparison.get("merge_base_commit") or {}).get("sha") == merged):
+                pass
+            elif isinstance(commits, list) and commits:
+                rev = forge.call("GET", f"/repos/{repo}/compare/{current}...{merged}")
+                rev_commits = rev.get("commits") if isinstance(rev, dict) else None
+                if not isinstance(rev_commits, list) or rev_commits:
+                    raise FixError("default branch no longer contains the proved merge")
+            else:
+                raise FixError("default branch no longer contains the proved merge")
     if forge.head(repo, default) != current:
         raise FixError("default branch changed during merge recovery")
     return current
@@ -693,24 +707,24 @@ def _published_pr_refusal(pr: Any, proved: _Proved, rails: _Rails) -> dict | Non
 
 
 def _check_evidence_refusal(forge: _Forge, proved: _Proved, rails: _Rails, required: set[str],
-                            proof: dict, outcome: _Outcome) -> dict | None:
+                            proof: dict, outcome: _Outcome) -> tuple[dict | None, bool]:
     """Required checks green, base unmoved and check evidence unchanged right before merge."""
     repo, reviewed_head = proved.config.repo, proved.reviewed_head
     ci = forge.checks_green(repo, proved.commit_sha, required)
     if ci is None:
         return outcome.record(_result("pending", "required checks are pending or unqueryable",
-                                      reviewed_head, **proof))
+                                      reviewed_head, **proof)), False
     if ci is False:
-        return outcome.record(_result("blocked", "required checks failed", reviewed_head, **proof))
+        return outcome.record(_result("blocked", "required checks failed", reviewed_head, **proof)), False
     # Re-read every mutable authority field immediately before merge.
     if forge.head(repo, rails.default) != rails.base_sha:
         return outcome.record(_result("pending", "selected base branch drifted before merge",
-                                      reviewed_head, **proof))
-    if (forge.required_contexts(repo, rails.default) != required
-            or forge.checks_green(repo, proved.commit_sha, required) is not True):
+                                      reviewed_head, **proof)), False
+    fresh_ci = forge.checks_green(repo, proved.commit_sha, required)
+    if forge.required_contexts(repo, rails.default) != required or fresh_ci is not True:
         return outcome.record(_result("pending", "required-check evidence changed before merge",
-                                      reviewed_head, **proof))
-    return None
+                                      reviewed_head, **proof)), False
+    return None, fresh_ci is True
 
 
 def _request_merge(forge: _Forge, proved: _Proved, rails: _Rails, number: int, proof: dict,
@@ -739,7 +753,7 @@ def _gate_and_merge(forge: _Forge, proved: _Proved, rails: _Rails, number: int, 
     config, reviewed_head = proved.config, proved.reviewed_head
     required = forge.required_contexts(config.repo, rails.default)
     proof["required_contexts"] = sorted(required)
-    refusal = _check_evidence_refusal(forge, proved, rails, required, proof, outcome)
+    refusal, ci_green = _check_evidence_refusal(forge, proved, rails, required, proof, outcome)
     if refusal is not None:
         return refusal
     current = forge.find_pr(config.repo, proved.branch)
@@ -756,8 +770,9 @@ def _gate_and_merge(forge: _Forge, proved: _Proved, rails: _Rails, number: int, 
     merge_decision = _protected_decision(forge, config, number, proved.commit_sha)
     try:
         merge_own_pr(author=rails.author, bot_identity=config.bot_login,
-                     ci_green=True, config=config,
-                     merge_decision=merge_decision)
+                     ci_green=ci_green, config=config,
+                     merge_decision=merge_decision,
+                     expected_head=proved.commit_sha, expected_repo=config.repo)
     except FixLaneBlocked as exc:
         return outcome.record(_result("blocked", f"protected-merge policy: {exc}", reviewed_head, **proof))
     return _request_merge(forge, proved, rails, number, proof, outcome)
@@ -838,11 +853,14 @@ def attempt_fix_with_regression_pin(
         recovered = _recover_prior_merge(config, binding, reviewed_head, evidence_dir, base_branch)
         if recovered is not None:
             return recovered
-        files, regressions = _prepared_patch(config, reviewed_head, findings, repo, evidence_dir, test_command)
+        files, regressions = _prepared_patch(config, reviewed_head, findings, repo, evidence_dir,
+                                             test_command, persist=False)
         workspace = tempfile.TemporaryDirectory(prefix="fl4write-exhaustive-fix-")
         fixed, test_ids, junit_hash, _ = _prove_patch(
             repo, reviewed_head, files, regressions, test_command,
             evidence_dir, verify_suite, test_timeout, work_root=Path(workspace.name))
+        from .exhaustive_fix_patch import _save_prepared_patch
+        _save_prepared_patch(config, reviewed_head, findings, evidence_dir, test_command, files, regressions)
         changed, commit_sha = _commit_tested_patch(fixed, files, reviewed_head)
         proved = _Proved(config, reviewed_head, fixed, commit_sha, _fix_branch(reviewed_head, base_branch),
                          dict(changed_paths=sorted(changed), regression_paths=sorted(regressions),

@@ -24,6 +24,7 @@ def test_cli_keeps_persistent_comments_findable_for_effective_auth(monkeypatch, 
     monkeypatch.setattr(telemetry, "calibration_snapshot", lambda: None)
     monkeypatch.setattr(telemetry, "route_stats", lambda: {})
     monkeypatch.setenv("GHT", "fixture-pat-token")
+    monkeypatch.setenv("FL4WRITE_TRUSTED_MODEL_ENDPOINTS", "http://model")
 
     def mint(**kwargs):
         if not app_available:
@@ -63,6 +64,7 @@ def test_cli_refuses_the_pat_fallback_outside_the_allowlist(monkeypatch, tmp_pat
             fh.write(line + "\n")
 
     monkeypatch.setenv("FL4WRITE_TELEMETRY", "journald:fl4write-test")
+    monkeypatch.setenv("FL4WRITE_TRUSTED_MODEL_ENDPOINTS", "http://model")
     monkeypatch.setattr(telemetry, "_send_journald", _send)
     monkeypatch.setattr(telemetry, "_STREAM", None)
     monkeypatch.setattr(appauth, "install_token_to_env",

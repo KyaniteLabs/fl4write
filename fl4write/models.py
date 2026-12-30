@@ -20,6 +20,8 @@ class PullRequest(BaseModel):
     is_bot_author: bool = False
     state: str = "open"
     merged_at: str = ""  # ISO timestamp; "" = not merged (post-merge sweep key)
+    head_ref: str = ""
+    base_ref: str = ""
 
     @field_validator("number", mode="before")
     @classmethod

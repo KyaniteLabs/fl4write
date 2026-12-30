@@ -96,6 +96,9 @@ def merge_own_pr(
     ci_green: bool,
     config: RepoConfig,
     merge_decision: "mergepolicy.MergeDecision | None" = None,
+    *,
+    expected_head: str | None = None,
+    expected_repo: str | None = None,
 ) -> None:
     """THE merge gate. Config cannot open this: authorship is re-verified here.
 
@@ -108,6 +111,14 @@ def merge_own_pr(
     merge_precheck(author=author, bot_identity=bot_identity, ci_green=ci_green, config=config)
     if not isinstance(merge_decision, mergepolicy.MergeDecision):
         raise FixLaneBlocked("no protected-merge decision supplied — merge refused")
+    if expected_head is not None and merge_decision.head != expected_head:
+        raise FixLaneBlocked(
+            f"merge refused: decision head {merge_decision.head!r} != {expected_head!r}"
+        )
+    if expected_repo is not None and merge_decision.repo.casefold() != expected_repo.casefold():
+        raise FixLaneBlocked(
+            f"merge refused: decision repo {merge_decision.repo!r} != {expected_repo!r}"
+        )
     if merge_decision.allowed is not True:
         mergepolicy.record_block(merge_decision)
         raise FixLaneBlocked(f"merge refused: {merge_decision.describe()}")

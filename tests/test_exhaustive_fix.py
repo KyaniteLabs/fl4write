@@ -335,10 +335,12 @@ def test_actions_only_ci_can_be_green_without_legacy_status_contexts():
 
 def test_forgejo_ci_uses_latest_status_for_each_context():
     forge = ef._Forge(_config(github=False).forges["origin"], "synthetic-token")
-    forge.call = lambda *a: [
-        {"id": 2, "context": "tests", "status": "success"},
-        {"id": 1, "context": "tests", "status": "pending"},
-    ]
+    forge.call = lambda m, path, *a: (
+        [
+            {"id": 2, "context": "tests", "status": "success"},
+            {"id": 1, "context": "tests", "status": "pending"},
+        ] if "page=1" in path else []
+    )
     assert forge.checks_green("acme/widget", "a" * 40) is True
 
 
@@ -356,7 +358,7 @@ def test_required_forgejo_context_cannot_be_replaced_by_unrelated_green_status()
         if "/branches/" in path:
             return {"name": "main", "protected": True, "enable_status_check": True,
                     "status_check_contexts": ["required-suite"]}
-        return [{"id": 1, "context": "unrelated", "status": "success"}]
+        return [{"id": 1, "context": "unrelated", "status": "success"}] if "page=1" in path else []
     forge.call = call
     required = forge.required_contexts("acme/widget", "main")
     assert required == {"required-suite"}

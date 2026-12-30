@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 
@@ -43,7 +44,10 @@ def _sha256_file(path):
 # serving state (local /proc + systemd, or remote over SSH)
 # ---------------------------------------------------------------------------
 
-_ROUTE_PATH = Path('/home/simon/exp/CHAMPION-ROUTE-HASH')
+_ROUTE_PATH = Path(
+    os.environ.get("FL4WRITE_ROUTE_HASH_PATH", str(Path.home() / "exp" / "CHAMPION-ROUTE-HASH"))
+)
+_SERVING_UNIT = os.environ.get("FL4WRITE_SERVING_UNIT", "qwen27.service")
 
 
 def _gather_local_serving_state():
@@ -67,7 +71,7 @@ def _gather_local_serving_state():
     import subprocess
 
     _CANON = 'watchtower-effective/v1'
-    _UNIT = 'qwen27.service'
+    _UNIT = _SERVING_UNIT
 
     try:
         route_text = _ROUTE_PATH.read_text().strip()
@@ -197,7 +201,7 @@ def gather_remote_serving_state(host: str) -> dict:
     import subprocess
 
     _CANON = 'watchtower-effective/v1'
-    _UNIT = 'qwen27.service'
+    _UNIT = _SERVING_UNIT
     _ROUTE = str(_ROUTE_PATH)
 
     # Remote probe script — runs on the serving host, outputs JSON.

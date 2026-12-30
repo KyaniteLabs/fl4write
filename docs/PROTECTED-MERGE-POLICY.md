@@ -45,6 +45,22 @@ required behaviour, not a regression.
     "fl4write/mergepolicy*.py",
     "fl4write/fixlane*.py",
     "fl4write/exhaustive_fix*.py",
+    "fl4write/failure_loop*.py",
+    "fl4write/exhaustive*.py",
+    "fl4write/config*.py",
+    "fl4write/cli*.py",
+    "fl4write/engine*.py",
+    "fl4write/analyzer*.py",
+    "fl4write/state*.py",
+    "fl4write/renderer*.py",
+    "fl4write/static_checks*.py",
+    "fl4write/comorbidity*.py",
+    "fl4write/junit_parse*.py",
+    "tools/exhaustive-runtime/**",
+    "run-cycle.sh",
+    "check-dirty.sh",
+    "tests/**",
+    "pyproject.toml",
     ".fl4write.yaml"
   ]
 }

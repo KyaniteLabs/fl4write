@@ -106,22 +106,26 @@ def test_no_fleet_config_hardcodes_a_lan_host_address() -> None:
                     ip = ipaddress.ip_address(literal)
                 except ValueError:
                     continue
-                if ip.is_private and not ip.is_loopback:  # RFC1918 & co.; not CGNAT
+                if (ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10")) and not ip.is_loopback:
                     leaks.append(f"{path.name}:{lineno}: {literal}")
     assert not leaks, "LAN host addresses in tracked configs: " + "; ".join(leaks)
     # api_base admits NO IPv4 literal at all — hostnames and ${VAR}
-    # placeholders only. The check inspects PARSED scalar values, never raw
-    # lines: an inline `# comment` or quoting made the round-1 line regex
-    # skip the scalar entirely (security review, PR #26). Structural regex,
-    # never ipaddress.is_private: the CGNAT answer is Python-version-sensitive,
-    # and any host literal in api_base is topology exposure regardless of its
-    # address class.
+    # placeholders only — and Forgejo api_base must use ${FL4WRITE_FORGEJO_API_BASE}.
     api_base_leaks: list[str] = []
     for path in CONFIGS + [ROOT / ".fl4write.yaml"]:
         api_base_leaks += _api_base_ipv4_leaks(path.read_text(), path.name)
     assert not api_base_leaks, (
         "api_base values must be hostnames or ${VAR} placeholders, never IPv4 "
         "literals: " + "; ".join(api_base_leaks)
+    )
+    forgejo_hardcoded: list[str] = []
+    for path in CONFIGS + [ROOT / ".fl4write.yaml"]:
+        data = yaml.safe_load(path.read_text())
+        for loc, val in _api_base_values(data):
+            if "forgejo" in loc.casefold() and isinstance(val, str) and not val.startswith("${"):
+                forgejo_hardcoded.append(f"{path.name}:{loc}: {val}")
+    assert not forgejo_hardcoded, (
+        "Forgejo api_base must use ${FL4WRITE_FORGEJO_API_BASE}: " + "; ".join(forgejo_hardcoded)
     )
     # Controls (same parse+walk path as the fleet check): commented, quoted,
     # nested, and flow-style literals must be caught; hostnames and

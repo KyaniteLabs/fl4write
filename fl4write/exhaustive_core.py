@@ -18,7 +18,6 @@ import os
 import re
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -327,88 +326,64 @@ def _finding_fields(row: Any) -> tuple[Any, Any]:
     return line, row.get("evidence")
 
 
+def _is_malformed_row(row: Any, line: Any, evidence: Any, path: str,
+                      start: int, end: int, line_count: int) -> bool:
+    if not isinstance(row, dict) or row.get("path") != path or not line_count:
+        return True
+    if isinstance(line, bool) or not isinstance(line, int):
+        return True
+    if line < 1 or line < start or line > end or line > line_count:
+        return True
+    return not isinstance(evidence, str) or not evidence.strip()
+
+
+def _ground_finding_line(ev: str, claimed: int, lo: int, hi: int,
+                         lines: list[str]) -> int | None:
+    hi = min(hi, len(lines))
+    lo = max(1, lo)
+    if ev in lines[claimed - 1] or ev in lines[claimed - 1].strip():
+        return claimed
+    for probe in range(max(lo, claimed - 2), min(hi, claimed + 3)):
+        if ev in lines[probe - 1] or ev in lines[probe - 1].strip():
+            return probe
+    for k in range(1, 4):
+        window = "\n".join(s.strip() for s in lines[claimed - 1:min(hi, claimed + k)])
+        if ev in window:
+            return claimed
+    return None
+
+
 def _validated(value: Any, path: str, start: int, end: int, source: str):
     if not isinstance(value, dict) or set(value) != {"findings"} or not isinstance(value["findings"], list):
         raise Deferred("model returned malformed recon JSON")
     lines, out = _ascii_lines(source), []
+    dropped_malformed = 0
     for row in value["findings"]:
         line, evidence = _finding_fields(row)
-        # Off-chunk chatter: the model cites a file other than the chunk under
-        # review, or omits/mangles the line shape. Dropped, not fatal — every
-        # covered file gets its own chunk pass, so a real finding resurfaces
-        # there; killing the round for cross-file chatter made rounds coin-flips
-        # (2026-09-27: path=.fl4write.yaml line=None killed 6 consecutive rounds).
-        if (
-            not isinstance(row, dict)
-            or row.get("path") != path
-            or isinstance(line, bool)
-            or not isinstance(line, int)
-            or line < 1
-            or line < start
-            or line > end
-            or line > len(lines)
-            or not isinstance(evidence, str)
-            or not evidence
-            # P2d: an empty archived file reports one fabricated chunk line
-            # (1, 1, "") while splitlines() is empty — nothing can ground there.
-            or not lines
-        ):
+        if _is_malformed_row(row, line, evidence, path, start, end, len(lines)):
+            dropped_malformed += 1
             continue
-        # A well-formed claim about THIS chunk that misquotes it is the
-        # anti-hallucination gate — still fatal, now with the offending detail.
-        # Grounding (2026-09-27 Q10): the quote's CONTENT must appear verbatim
-        # in the chunk — whitespace-tolerant, multi-line quotes matched against
-        # up to 4 consecutive lines from the claim, and off-by-N citations
-        # self-corrected to the line that actually carries the quote. Fabricated
-        # content still fails everywhere and stays fatal.
-        ev = evidence.strip() if isinstance(evidence, str) else ""
-        claimed: int = line  # validated positive int above; fixed for _ground
-
-        def _ground(lo: int, hi: int) -> int | None:
-            hi = min(hi, len(lines))
-            lo = max(1, lo)
-            if ev and (ev in lines[claimed - 1] or ev in lines[claimed - 1].strip()):
-                return claimed
-            for probe in range(max(lo, claimed - 2), min(hi, claimed + 3)):
-                if ev and (ev in lines[probe - 1] or ev in lines[probe - 1].strip()):
-                    return probe
-            for k in range(1, 4):
-                top = min(hi, claimed + k)
-                window = "\n".join(source_line.strip() for source_line in lines[claimed - 1:top])
-                if ev and ev in window:
-                    return claimed
-            return None
-
-        grounded_line = _ground(start, end)
-        if grounded_line is None and _ground(1, len(lines)) is not None:
-            # Cycle-4: the quote is REAL (verbatim in source near the
-            # cited line) but straddles the chunk edge — a boundary
-            # artifact, not a hallucination. Drop the row (the defect's
-            # own chunk pass can still surface it) instead of killing
-            # the round. Content absent from source stays fatal below.
-            # Review round 2: debug-log the drop so sensitivity loss
-            # from edge-straddling quotes stays observable.
-            log.debug("recon boundary drop %s:%s (chunk %s-%s)",
-                      path, line, start, end)
+        ev = evidence.strip()
+        grounded_line = _ground_finding_line(ev, line, start, end, lines)
+        if grounded_line is None and _ground_finding_line(ev, line, 1, len(lines), lines) is not None:
+            log.debug("recon boundary drop %s:%s (chunk %s-%s)", path, line, start, end)
             continue
         if grounded_line is None:
-            from .scrub import redact_credentials
             raise Deferred(
                 "model finding is not grounded at its claimed archived line: "
                 f"path={row.get('path')} line={line} "
-                f"claimed={redact_credentials(str(evidence))[:70]!r} "
-                f"actual={redact_credentials(lines[line - 1])[:70]!r}"
+                f"claimed={scrub.redact_credentials(str(evidence))[:70]!r} "
+                f"actual={scrub.redact_credentials(lines[line - 1])[:70]!r}"
             )
-        line = grounded_line
         clean: dict[str, str | int] = {
             str(k): scrub.redact_credentials(scrub.scrub(str(v))) for k, v in row.items()}
-        # This is the already-grounded internal file identity, used by repair
-        # and evidence replay. Presentation text remains sanitized; the public
-        # ledger's allowlisted DTO excludes findings and source paths.
         clean["path"] = path
-        clean["line"] = line
+        clean["line"] = grounded_line
         clean.pop("absolute_line", None)
         out.append(clean)
+    if dropped_malformed:
+        log.debug("recon dropped %d malformed/short/off-chunk finding(s) in %s (%s-%s)",
+                  dropped_malformed, path, start, end)
     return out
 
 _RECON_SYSTEM = (
@@ -510,73 +485,11 @@ def _number(v: str | None, name: str) -> int:
     return int(v)
 
 def _junit(path: Path):
+    from .junit_parse import JUnitParseError, parse_junit
+
     try:
-        if path.is_symlink() or not path.is_file():
-            raise NonGreen("JUnit evidence is missing or not a regular file")
-        if path.stat().st_size > _MAX_JUNIT_BYTES:
-            raise NonGreen("JUnit evidence exceeds size cap")
-        with path.open("rb") as stream:
-            raw = stream.read(_MAX_JUNIT_BYTES + 1)
-        if len(raw) > _MAX_JUNIT_BYTES:
-            raise NonGreen("JUnit evidence exceeds size cap")
-        if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
-            raise NonGreen("JUnit document declarations are unsupported")
-        root = ET.fromstring(raw)
-    except (OSError, ET.ParseError) as exc:
-        raise NonGreen(f"JUnit evidence unreadable: {exc}") from exc
-    ids: set[str] = set()
-
-    def _local(tag: str) -> str:
-        # Cycle-1 fix: uniformly-namespaced documents (surefire et al.)
-        # parse as "{ns}testsuite", which the exact-match walk rejected —
-        # certification unwinnable. JUnit semantics live in the local name,
-        # but MIXED namespaces stay fatal: elements from two vocabularies
-        # in one document are ambiguous evidence, not a dialect.
-        return tag.rsplit("}", 1)[-1] if "}" in tag else tag
-
-    def _ns(tag: str) -> str:
-        return tag.rsplit("}", 1)[0] + "}" if "}" in tag else ""
-
-    seen_ns = {_ns(el.tag) for el in root.iter()}
-    if len(seen_ns) > 1:
-        raise NonGreen("JUnit mixed namespaces across elements")
-
-    def walk(node):
-        if _local(node.tag) not in {"testsuites", "testsuite"}:
-            raise NonGreen("JUnit unsupported root, namespace, or suite")
-        counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
-        for child in node:
-            if _local(child.tag) in {"testsuite", "testsuites"}:
-                subtotal = walk(child)
-                for key in counts:
-                    counts[key] += subtotal[key]
-            elif _local(child.tag) == "testcase" and _local(node.tag) == "testsuite":
-                name = child.get("name", "")
-                identity = f"{child.get('classname', '')}::{name}"
-                if not name.strip() or identity in ids:
-                    raise NonGreen("JUnit missing or duplicate test ID")
-                ids.add(identity)
-                counts["tests"] += 1
-                outcomes = []
-                for detail in child:
-                    if _local(detail.tag) in {"failure", "error", "skipped"}:
-                        outcomes.append(_local(detail.tag))
-                    elif _local(detail.tag) not in {"properties", "system-out", "system-err"}:
-                        raise NonGreen("JUnit unsupported testcase shape")
-                if len(outcomes) > 1:
-                    raise NonGreen("JUnit contradictory testcase outcomes")
-                for outcome in outcomes:
-                    counts[{"failure": "failures", "error": "errors", "skipped": "skipped"}[outcome]] += 1
-            elif _local(child.tag) not in {"properties", "system-out", "system-err"}:
-                raise NonGreen("JUnit unsupported suite child")
-        for key, actual in counts.items():
-            if key in node.attrib and _number(node.get(key), key) != actual:
-                raise NonGreen(f"JUnit contradictory {key} aggregate")
-        return counts
-
-    counts = walk(root)
-    if not counts["tests"]:
-        raise NonGreen("JUnit has no test cases")
-    green = not any(counts[k] for k in ("failures", "errors", "skipped"))
-    return ids, green, hashlib.sha256(raw).hexdigest()
+        ids, green, digest, _counts = parse_junit(path)
+    except JUnitParseError as exc:
+        raise NonGreen(str(exc)) from exc
+    return ids, green, digest
 

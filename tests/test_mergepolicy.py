@@ -90,7 +90,8 @@ class FakeGitHub:
         self.checks = checks if checks is not None else [
             {"status": "completed", "conclusion": "success"}]
         self.pr = {"number": pr_number, "title": title,
-                   "head": {"ref": "fl4write/fix-5-abc", "sha": HEAD},
+                   "head": {"ref": "fl4write/fix-5-abc", "sha": HEAD,
+                            "repo": {"full_name": "KyaniteLabs/kinocut"}},
                    "user": {"login": author}}
         self.calls: list[tuple[str, str, dict | None]] = []
         self.puts: list[tuple[str, dict | None]] = []
@@ -99,7 +100,7 @@ class FakeGitHub:
         self.calls.append((method, path, data))
         if method == "PUT":
             self.puts.append((path, data))
-            return {"merged": True, "sha": "m" * 40}
+            return {"merged": True, "sha": "b" * 40}
         assert method == "GET", (method, path)
         if "/pulls?state=open" in path:
             return [self.pr]

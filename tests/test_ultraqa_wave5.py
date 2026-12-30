@@ -225,7 +225,7 @@ def test_exhaustive_fix_forgejo_pagination_does_not_truncate_at_50(monkeypatch):
 
     def fake_call(method, path, data=None):
         page = int(path.split("page=")[1])
-        return pages[page]
+        return pages.get(page, [])
 
     monkeypatch.setattr(forge, "call", fake_call)
     files = forge.changed_files("acme/widget", 12)

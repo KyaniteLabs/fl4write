@@ -76,10 +76,12 @@ def _find_provider_api_key(node: object, provider_name: str) -> str | None:
 def _org_model_keys() -> None:
     """Populate model key envs from the org config store if unset (runtime
     key reading — keys are never inlined into prompts or configs)."""
-    store = Path.home() / ".sinter/config.json"
+    raw_path = os.environ.get("FL4WRITE_SINTER_CONFIG")
+    store = Path(raw_path) if raw_path else Path.home() / ".config/fl4write/models.json"
     try:
         cfg = json.loads(store.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        log.debug("org model store %s unavailable: %s", store, type(exc).__name__)
         return
     if not isinstance(cfg, dict):
         return
@@ -190,6 +192,16 @@ def _probe_adoption(config, forge_adapter=None) -> None:
 
 
 _KNOWN_FLAGS = ("--live", "--fixes", "--issues", "--omni")
+_HELP_FLAGS = ("-h", "--help")
+_USAGE = (
+    "usage: python3 -m fl4write.cli <config.yaml> [--live] [--fixes] [--issues] [--omni]\n\n"
+    "Flags:\n"
+    "  --live    Force live posting (default follows config 'shadow', which defaults to false = LIVE)\n"
+    "  --fixes   Enable autonomous fix-lane PRs when allowed by config\n"
+    "  --issues  Enable issue triage lane when issues_enabled is true\n"
+    "  --omni    Enable full-tree omnisweep mode with raised per-cycle file cap\n"
+    "  -h, --help  Show this help message and exit 0\n"
+)
 # MECE round-3 (terra F3-004): a whitelisted --shadow flag was a fake-safety
 # trap (--live --shadow ran LIVE). Only flags the CLI actually acts on are
 # known. MECE round-6 (luna-max F6-301): shadow is CONFIGURED per repo
@@ -283,8 +295,7 @@ def _load_config_or_report(config_path: str) -> Any | None:
         # F8-005: a missing/unreadable/malformed config is a concise CLI
         # error with exit 2 — never an uncaught traceback
         config = load_config(config_path)
-        if os.environ.get("FL4WRITE_TRUSTED_MODEL_ENDPOINTS") is not None:
-            assert_credential_endpoints_trusted(config, source=str(config_path))
+        assert_credential_endpoints_trusted(config, source=str(config_path))
     except Exception as exc:  # noqa: BLE001 — fail loudly but readably
         _detail = _config_error_detail(exc)
         # F14-D002: NEVER log the raw exception — pydantic embeds the
@@ -396,6 +407,9 @@ def _print_cycle_summary(report: Any, config: Any) -> None:
 def main() -> int:
     _install_sigterm_handler()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    if any(a in _HELP_FLAGS for a in sys.argv[1:]):
+        print(_USAGE, end="")
+        return 0
     parsed = _parse_argv(sys.argv)
     if parsed is None:
         return 2
@@ -406,7 +420,10 @@ def main() -> int:
     config = _apply_flag_overrides(config, live=live, omni=omni)
     # Diff getter is FORGE-AWARE: GitHub-primary keeps the gh-CLI path;
     # Forgejo-primary uses the adapter's native .diff endpoint.
-    primary_binding = next(b for b in config.forges.values() if b.role == "primary")
+    primary_binding = next((b for b in config.forges.values() if b.role == "primary"), None)
+    if primary_binding is None:
+        print("config error: exactly one primary forge binding is required", file=sys.stderr)
+        return 2
     from .forge_urls import is_github_base as _gh_host
 
     native = None
@@ -426,14 +443,22 @@ def main() -> int:
     budget_s = _cycle_budget_s()
     if budget_s is None:
         return 2  # error already printed by the helper
-    report = run_cycle(
-        config,
-        state_path,
-        get_diff=diff_getter,
-        run_fixes=run_fixes,
-        run_issues=run_issues,
-        deadline=time.monotonic() + budget_s,
-    )
+    try:
+        report = run_cycle(
+            config,
+            state_path,
+            get_diff=diff_getter,
+            run_fixes=run_fixes,
+            run_issues=run_issues,
+            deadline=time.monotonic() + budget_s,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:  # noqa: BLE001 — top-level CLI exit-1 boundary
+        log.error("cycle crashed for %s: %s: %s", config.repo, type(exc).__name__,
+                  scrub.inline(str(exc), 200))
+        print(f"ERROR: cycle crashed for {config.repo}: {type(exc).__name__}", file=sys.stderr)
+        return 1
     # Config-presence surveillance (learning 16) — FORGE-AWARE (2026-09-01):
     # the old gh-only probe 404'd every cycle on Forgejo-primary repos and
     # fired false "adoption lost" alerts, live-observed on the 23:00 cycle.

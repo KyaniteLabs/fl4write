@@ -842,7 +842,10 @@ class TestForgejoFailureLoop:
                                           branch="b", message="m")
 
     @pytest.mark.parametrize("forgejo,name", [(True, "forgejo"), (False, "github")])
-    def test_open_fix_pr_names_the_primary_forge(self, monkeypatch, forgejo, name):
+    def test_open_fix_pr_names_the_primary_forge(self, monkeypatch, tmp_path, forgejo, name):
+        policy = tmp_path / "protected-paths.json"
+        policy.write_text(json.dumps({"protected_paths": ["fl4write/writeguard.py"]}), encoding="utf-8")
+        monkeypatch.setenv("FL4WRITE_PROTECTED_PATHS", str(policy))
         seen = {}
         monkeypatch.setattr(executor, "attempt_fix",
                             lambda pr, finding, config, base=None, **k:
@@ -873,6 +876,22 @@ class TestForgejoFailureLoop:
 # ───────────────────── 4. opt-in Docker isolation ─────────────────────────
 
 def _junit_xml(tests=2, failures=0, errors=0, skipped=0, cases="") -> str:
+    if not cases and tests > 0:
+        parts = []
+        idx = 0
+        for _ in range(failures):
+            parts.append(f'<testcase classname="t" name="t{idx}"><failure message="f"/></testcase>')
+            idx += 1
+        for _ in range(errors):
+            parts.append(f'<testcase classname="t" name="t{idx}"><error message="e"/></testcase>')
+            idx += 1
+        for _ in range(skipped):
+            parts.append(f'<testcase classname="t" name="t{idx}"><skipped/></testcase>')
+            idx += 1
+        while idx < tests:
+            parts.append(f'<testcase classname="t" name="t{idx}"/>')
+            idx += 1
+        cases = "".join(parts)
     return (f'<testsuites><testsuite name="p" tests="{tests}" failures="{failures}" '
             f'errors="{errors}" skipped="{skipped}">{cases}</testsuite></testsuites>')
 

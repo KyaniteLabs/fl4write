@@ -50,7 +50,7 @@ def _fake_serving_state(runtime_id="stable", pid=1000, boot_id="boot-aaa"):
 
 def _unavailable_state(reason="ssh connection failed: timeout"):
     """Unavailable serving state (fail-closed sentinel)."""
-    return {"unavailable": True, "reason": reason, "host": "100.113.174.74"}
+    return {"unavailable": True, "reason": reason, "host": "192.0.2.74"}
 
 
 def _make_report():
@@ -163,16 +163,16 @@ class TestGatherRemoteServingState:
         """SSH timeout => unavailable dict, not an exception."""
         with patch("subprocess.run") as mock_run:
             mock_run.side_effect = subprocess.TimeoutExpired("ssh", 30)
-            result = gather_remote_serving_state("100.113.174.74")
+            result = gather_remote_serving_state("192.0.2.74")
         assert result["unavailable"] is True
         assert "ssh connection failed" in result["reason"]
-        assert result["host"] == "100.113.174.74"
+        assert result["host"] == "192.0.2.74"
 
     def test_ssh_os_error_returns_unavailable(self):
         """SSH OS error (binary not found) => unavailable dict."""
         with patch("subprocess.run") as mock_run:
             mock_run.side_effect = OSError("ssh not found")
-            result = gather_remote_serving_state("100.113.174.74")
+            result = gather_remote_serving_state("192.0.2.74")
         assert result["unavailable"] is True
         assert "ssh connection failed" in result["reason"]
 
@@ -182,7 +182,7 @@ class TestGatherRemoteServingState:
         mock_result.returncode = 255
         mock_result.stderr = "Permission denied (publickey)"
         with patch("subprocess.run", return_value=mock_result):
-            result = gather_remote_serving_state("100.113.174.74")
+            result = gather_remote_serving_state("192.0.2.74")
         assert result["unavailable"] is True
         assert "ssh probe exited 255" in result["reason"]
 
@@ -194,10 +194,10 @@ class TestGatherRemoteServingState:
         mock_result.returncode = 0
         mock_result.stdout = probe_output
         with patch("subprocess.run", return_value=mock_result):
-            result = gather_remote_serving_state("100.113.174.74")
+            result = gather_remote_serving_state("192.0.2.74")
         assert result["unavailable"] is True
         assert "unit not running" in result["reason"]
-        assert result["host"] == "100.113.174.74"
+        assert result["host"] == "192.0.2.74"
 
     def test_remote_probe_invalid_json_returns_unavailable(self):
         """Remote probe outputs garbage => unavailable dict."""
@@ -205,7 +205,7 @@ class TestGatherRemoteServingState:
         mock_result.returncode = 0
         mock_result.stdout = "NOT VALID JSON"
         with patch("subprocess.run", return_value=mock_result):
-            result = gather_remote_serving_state("100.113.174.74")
+            result = gather_remote_serving_state("192.0.2.74")
         assert result["unavailable"] is True
         assert "unparseable probe output" in result["reason"]
 
@@ -219,18 +219,18 @@ class TestGatherRemoteServingState:
             "manifest": {"canonicalization": "watchtower-effective/v1",
                          "unit": "qwen27.service"},
             "manifest_sha256": "d" * 64,
-            "endpoint": "100.113.174.74:46377",
+            "endpoint": "192.0.2.74:46377",
             "route_hash": "e" * 64,
         }
         mock_result = MagicMock()
         mock_result.returncode = 0
         mock_result.stdout = json.dumps(probe_state)
         with patch("subprocess.run", return_value=mock_result):
-            result = gather_remote_serving_state("100.113.174.74")
+            result = gather_remote_serving_state("192.0.2.74")
         assert "unavailable" not in result
         assert result["runtime"]["boot_id"] == "boot-remote"
         assert result["runtime"]["pid"] == 42
-        assert result["collected_from"] == "100.113.174.74"
+        assert result["collected_from"] == "192.0.2.74"
 
     def test_probe_transport_is_stdin_not_dash_c(self):
         """LAW 22: probe body travels via stdin (`python3 -`), never as a
@@ -242,7 +242,7 @@ class TestGatherRemoteServingState:
         mock_result.stdout = json.dumps({"unavailable": True,
                                          "reason": "unit not running"})
         with patch("subprocess.run", return_value=mock_result) as mock_run:
-            gather_remote_serving_state("nucbox")
+            gather_remote_serving_state("serving-host.example")
         argv = mock_run.call_args[0][0]
         kwargs = mock_run.call_args[1]
         assert argv[-2:] == ["python3", "-"]
@@ -268,8 +268,8 @@ class TestGatherRemoteServingState:
         """gather_serving_state(host=...) calls gather_remote_serving_state."""
         with patch("fl4write.reliability_serving.gather_remote_serving_state") as mock:
             mock.return_value = {"unavailable": True, "reason": "test"}
-            result = gather_serving_state(host="100.113.174.74")
-        mock.assert_called_once_with("100.113.174.74")
+            result = gather_serving_state(host="192.0.2.74")
+        mock.assert_called_once_with("192.0.2.74")
         assert result["unavailable"] is True
 
 
@@ -408,8 +408,8 @@ class TestCadenceOrchestrationOrdering:
         with patch("fl4write.reliability_serving.gather_remote_serving_state") as mock:
             mock.return_value = {"unavailable": True, "reason": "test"}
             # Non-localhost endpoint => should use remote collection
-            gather_serving_state(host="100.113.174.74")
-        mock.assert_called_once_with("100.113.174.74")
+            gather_serving_state(host="192.0.2.74")
+        mock.assert_called_once_with("192.0.2.74")
 
     def test_identity_check_in_receipt_row_catches_restart(self):
         """Full integration: build_receipt_row with a restart between

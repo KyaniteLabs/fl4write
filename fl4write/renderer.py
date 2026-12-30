@@ -31,6 +31,8 @@ MARKER = "fl4write:v1:{review_hash}"
 # Lookup must ALSO recognize pre-rename comments (posted as codesitter:v1)
 # or every open PR would get a duplicate review at the rename boundary.
 LEGACY_MARKER_PREFIXES = ("fl4write:v1:", "codesitter:v1:")
+MAX_COMMENT_CHARS = 60_000
+_PATH_DIGEST_RE = re.compile(r"^\\sha256:[0-9a-f]{64}$")
 
 _SEVERITY_EMOJI = {"Critical": "🔴", "Major": "🟠", "Minor": "🟡", "Nit": "🔵"}
 _URGENCY = {"Critical": "🚨 **Do NOT merge** until this is addressed."}
@@ -164,15 +166,16 @@ def path_display(path: str) -> str:
 def path_key(path: str) -> str:
     """F14-A04/A05 (reopened F13-A12/F12-A6): the LIFECYCLE identity form
     stored in finding lines. Credential-bearing paths use a one-way digest:
-    reversible escaping is not redaction. The reserved backslash prefix
-    cannot alias a literal filename, whose backslash is escaped by
-    _escape_path. Body round-trips return this exact string."""
-    out = _escape_path(path)
-    if scrub.redact_credentials(out) != out:
+    reversible escaping is not redaction. Idempotent on already-digested
+    keys, and scrubbed so HTML/Markdown filenames never break assert_clean."""
+    if isinstance(path, str) and _PATH_DIGEST_RE.fullmatch(path):
+        return path
+    escaped = _escape_path(path)
+    if scrub.redact_credentials(escaped) != escaped:
         import hashlib
 
-        return "\\sha256:" + hashlib.sha256(path.encode("utf-8")).hexdigest()
-    return out
+        return "\\sha256:" + hashlib.sha256(str(path).encode("utf-8")).hexdigest()
+    return scrub.scrub(escaped)
 
 
 def _code_span(text: str) -> str:
@@ -293,7 +296,7 @@ def render_review(
             )
         if resolved:
             lines = "\n".join(
-                f"- ✅ {_code_span('~' + scrub.scrub(scrub.controls(f.path)) + ':' + str(f.line))} "
+                f"- ✅ {_code_span('~' + scrub.redact_credentials(scrub.scrub(scrub.controls(f.path))) + ':' + str(f.line))} "
                 f"({_code_span(_rule_display(f.rule_id))})" for f in resolved)
             sections.append(f"### ✅ Resolved since last review\n\n{lines}")
         body = "\n\n---\n\n".join(sections)
@@ -315,10 +318,51 @@ def render_review(
         f"{marker_line}"
     )
     out = head + body + footer
+    if len(out) > MAX_COMMENT_CHARS and findings:
+        out = _cap_review_size(head, findings, resolved, tone, post_merge, footer)
 
-    # Validate everything except the exact trailing marker we just emitted.
-    _core = out[:-len(marker_line)]
+    # Validate everything except the exact trailing marker and our own exact
+    # collapsible proposal wrappers.
+    _core = out[:-len(marker_line)].replace(
+        "\n<details>\n<summary>💡 How to fix</summary>\n\n````\n", "\n"
+    ).replace("\n````\n\n</details>", "\n")
     scrub.assert_clean(_core)
+    return out
+
+
+def _cap_review_size(
+    head: str,
+    findings: list[Finding],
+    resolved: list[Finding],
+    tone: str,
+    post_merge: bool,
+    footer: str,
+) -> str:
+    """Truncate trailing findings to stay strictly inside MAX_COMMENT_CHARS."""
+    resolved_section = ""
+    if resolved:
+        lines = "\n".join(
+            f"- ✅ {_code_span('~' + scrub.redact_credentials(scrub.scrub(scrub.controls(f.path))) + ':' + str(f.line))} "
+            f"({_code_span(_rule_display(f.rule_id))})" for f in resolved[:50])
+        if len(resolved) > 50:
+            lines += f"\n- … ({len(resolved) - 50} additional resolved omitted)"
+        resolved_section = f"\n\n---\n\n### ✅ Resolved since last review\n\n{lines}"
+    budget = max(256, MAX_COMMENT_CHARS - len(head) - len(footer) - len(resolved_section) - 160)
+    rendered: list[str] = []
+    used = len(_TONES[tone])
+    for f in findings:
+        block = ("" if not rendered else "\n---\n\n") + render_finding(f, tone, post_merge)
+        if used + len(block) > budget:
+            break
+        rendered.append(block)
+        used += len(block)
+    omitted = len(findings) - len(rendered)
+    notice = f"\n\n> ⚠️ Truncated: {omitted} additional finding(s) omitted to stay within comment size limit."
+    body = _TONES[tone] + "".join(rendered) + (notice if omitted > 0 else "") + resolved_section
+    out = head + body + footer
+    if len(out) > MAX_COMMENT_CHARS:
+        keep = max(0, MAX_COMMENT_CHARS - len(head) - len(footer) - 120)
+        out = head + body[:keep] + "\n\n> ⚠️ Truncated to stay within comment size limit." + footer
     return out
 
 

@@ -70,10 +70,12 @@ def container_command(command: list[str], tree: Path, image: str, name: str, tim
     return [
         "docker", "run", "--detach", "--init", "--name", name, "--network", "none", "--read-only",
         "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
-        "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
+        "--security-opt", "no-new-privileges", "--pids-limit", "256",
+        "--memory", "2g", "--memory-swap", "2g", "--cpus", "2",
+        "--ulimit", "nofile=1024:1024",
         "--tmpfs", "/tmp:rw,exec,nosuid,size=268435456,mode=1777",
         "--tmpfs", "/evidence:rw,nosuid,noexec,size=16777216,mode=1777",
-        "--tmpfs", "/control:rw,nosuid,noexec,size=65536,mode=0700",
+        "--tmpfs", "/control:rw,nosuid,noexec,size=33554432,mode=0700",
         "--mount", f"type=bind,src={tree.resolve()},dst=/work,readonly",
         *proxy_args,
         "--workdir", "/work", "--user", "0:0", "--entrypoint", "/usr/local/bin/python3",
@@ -139,14 +141,46 @@ def validate_runtime(image: str | None, *, require_model_proxy=False):
         raise SandboxUnavailable("selected image is not the installed FL4WRITE test runtime")
 
 
-def run_isolated(command: list[str], tree: Path, evidence: Path, timeout: int, image: str, *, model_proxy=None):
+def _read_isolated_report(name: str, result: dict) -> bytes:
+    embedded = result.get("report_b64")
+    if isinstance(embedded, str) and embedded:
+        import base64 as _b64
+        try:
+            report_bytes = _b64.b64decode(embedded, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise SandboxUnavailable("isolated supervisor report is not valid base64") from exc
+        if not report_bytes or len(report_bytes) > MAX_REPORT:
+            raise SandboxUnavailable("isolated test report is missing or invalid")
+        return report_bytes
+    report = _docker(["docker", "exec", name, "python3", "-I", WORKER, "report"], 20, binary=True)
+    if report.returncode or not report.stdout or len(report.stdout) > MAX_REPORT:
+        raise SandboxUnavailable("isolated test report is missing or invalid")
+    return report.stdout
+
+
+def _write_evidence_atomic(evidence: Path, report_bytes: bytes) -> None:
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=evidence.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(report_bytes)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        temporary.replace(evidence)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def run_isolated(command: list[str], tree: Path, evidence: Path, timeout: int, image: str, *,
+                 model_proxy=None, recovery_path: Path | None = None):
     name = "fl4write-test-" + uuid.uuid4().hex
     argv = container_command(command, tree, image, name, timeout, model_proxy=model_proxy)
     validate_runtime(image, require_model_proxy=model_proxy is not None)
     evidence.parent.mkdir(parents=True, exist_ok=True)
     if evidence.is_symlink():
         raise SandboxUnavailable("evidence path must not be a symlink")
-    recovery = evidence.with_name(evidence.name + ".container.json")
+    recovery = recovery_path if recovery_path is not None else evidence.with_name(evidence.name + ".container.json")
+    recovery.parent.mkdir(parents=True, exist_ok=True)
     if recovery.is_symlink():
         raise SandboxUnavailable("container recovery record must not be a symlink")
     _consume_prior_recovery(recovery)
@@ -172,41 +206,10 @@ def run_isolated(command: list[str], tree: Path, evidence: Path, timeout: int, i
             raise SandboxUnavailable("isolated supervisor returned invalid evidence") from exc
         if not isinstance(result, dict) or result.get("kind") != "completed" or type(result.get("returncode")) is not int:
             raise SandboxUnavailable("isolated test process was unavailable or timed out")
-        # 2026-09-16 (adversarial Arch-1): the report arrives EMBEDDED in the
-        # root-owned supervisor status whenever the runtime supports it —
-        # bytes frozen after the test process group was killed. The separate
-        # `report` exec remains only as a compatibility read for older
-        # runtimes and re-reads the same hardened worker contract.
-        embedded = result.get("report_b64")
-        if isinstance(embedded, str) and embedded:
-            import base64 as _b64
-            try:
-                report_bytes = _b64.b64decode(embedded, validate=True)
-            except (ValueError, TypeError) as exc:
-                raise SandboxUnavailable("isolated supervisor report is not valid base64") from exc
-            if not report_bytes or len(report_bytes) > MAX_REPORT:
-                raise SandboxUnavailable("isolated test report is missing or invalid")
-        else:
-            report = _docker(["docker", "exec", name, "python3", "-I", WORKER, "report"], 20, binary=True)
-            # Cycle-6: match the embedded path — an empty report is a
-            # supervisor-integrity deferral, not a test failure. Without
-            # this, identical evidence classified differently by path.
-            if report.returncode or not report.stdout or len(report.stdout) > MAX_REPORT:
-                raise SandboxUnavailable("isolated test report is missing or invalid")
-            report_bytes = report.stdout
-        evidence.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=evidence.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(report_bytes)
-            stream.flush()
-            os.fsync(stream.fileno())
-        try:
-            temporary.replace(evidence)
-        finally:
-            temporary.unlink(missing_ok=True)
+        report_bytes = _read_isolated_report(name, result)
+        _write_evidence_atomic(evidence, report_bytes)
         completed = subprocess.CompletedProcess(command, result["returncode"], "", "")
     finally:
-        # This generated name belongs only to this invocation.
         original = sys.exception()
         try:
             removed = _docker(["docker", "rm", "--force", name], 30)
@@ -219,8 +222,5 @@ def run_isolated(command: list[str], tree: Path, evidence: Path, timeout: int, i
                 reason = str(original) + "; " + reason
             if completed is None:
                 raise SandboxUnavailable(reason) from (original or exc)
-            # P2c: the report is already written and this invocation's verdict is
-            # decided — a cleanup failure must not erase it. The reason travels
-            # with the result and the retained record is consumed by the next run.
             raise SandboxCleanupPending(reason, completed) from exc
     return completed

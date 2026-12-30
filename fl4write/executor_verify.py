@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import shlex
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -157,6 +158,8 @@ class _VerifyRecorder:
             _tel.emit("verify_tests", repo=self.pr.repo, head=self.pr.head_sha[:10],
                       cmd=cmd, files=self.test_files, ok=False,
                       unverified=True, unverified_kind=kind, reason=str(reason)[:80], **extra)
+        except TelemetryCustodyError:
+            raise
         except Exception:  # noqa: BLE001 - telemetry never blocks
             pass
 
@@ -188,10 +191,10 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
     verify_askpass: list[dict[str, str]] = []
     vhome: str | None = None
     try:
-        if not _verify_checkout(pr, config, token, workdir, deadline, rec, verify_askpass):
-            return None
         plan = _verify_argv(config, test_files, rec)
         if plan is None:
+            return None
+        if not _verify_checkout(pr, config, token, workdir, deadline, rec, verify_askpass):
             return None
         argv, cmd, chain = plan
         # F13-B001 (round 13, CRITICAL, reopened F12-B001): verifier tests are
@@ -254,7 +257,7 @@ def _verify_checkout(pr: PullRequest, config: RepoConfig, token: str, workdir: P
     if _expired(deadline):
         rec.unverified('cycle deadline reached before fetch — UNVERIFIED')
         return False
-    if _ex._run(["git", "fetch", "-q", "--depth", "1", fetch_url, pr.head_sha],
+    if _ex._run(["git", "fetch", "-q", "--depth", "1", "--", fetch_url, pr.head_sha],
                 cwd=workdir, timeout=180, env=pull_env).returncode != 0:
         rec.unverified('git fetch failed')
         return False
@@ -263,6 +266,10 @@ def _verify_checkout(pr: PullRequest, config: RepoConfig, token: str, workdir: P
     # until finally, readable by same-user tests during the run
     if _ex._run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], cwd=workdir, env=git_env).returncode != 0:
         rec.unverified('git checkout failed')
+        return False
+    head_verify = _ex._run(["git", "rev-parse", "HEAD"], cwd=workdir, env=git_env)
+    if head_verify.returncode != 0 or head_verify.stdout.strip() != pr.head_sha:
+        rec.unverified("checked-out HEAD does not match PR head")
         return False
     return True
 
@@ -328,7 +335,7 @@ def _verify_base_argv(config: RepoConfig,
     and option-like names corrupt), and paths ride behind '--' so
     pytest never parses a 'test_-x.py' as an option."""
     if not config.test_cmd:
-        return ["python3", "-m", "pytest"], "python3 -m pytest"
+        return [sys.executable, "-m", "pytest"], f"{sys.executable} -m pytest"
     parts = shlex.split(config.test_cmd)
     cmd = config.test_cmd
     if "pytest" not in parts:
@@ -385,8 +392,10 @@ def _run_verify_suite(pr: PullRequest, config: RepoConfig, test_files: list[str]
     # fake rc and text, never the junit artifact.
     junit_dir = Path(tempfile.mkdtemp(prefix="fl4write-verify-junit-"))
     junit = junit_dir / "results.xml"
+    image = _ex._test_image(None)
+    iso = {"test_image": image} if image else {}
     try:
-        green, result = _ex._pytest_evidence(argv, workdir, config.test_timeout, env, junit)
+        green, result = _ex._pytest_evidence(argv, workdir, config.test_timeout, env, junit, **iso)
         if not green and _red_is_infra(junit, result.returncode, cmd, t0, rec):
             return None
     finally:
@@ -428,7 +437,7 @@ def _red_is_infra(junit: Path, returncode: int, cmd: str, t0: float,
     and errors-only junit are infrastructure trouble = UNVERIFIED, never a
     deterministic Critical. A zero-exit with NO junit stays the hostile
     killed-suite class (a finding)."""
-    import xml.etree.ElementTree as _ET
+    from .junit_parse import JUnitParseError, parse_junit
 
     if not junit.exists() and returncode != 0:
         log.warning("verify_diff_tests: pytest exited %s with no "
@@ -441,18 +450,23 @@ def _red_is_infra(junit: Path, returncode: int, cmd: str, t0: float,
     if not junit.exists():
         return False
     try:
-        _root = _ET.parse(junit).getroot()
-        _suites = [_root] if _root.tag == "testsuite" \
-            else _root.findall("testsuite")
-        _fails = sum(int(s.get("failures", "0") or 0) for s in _suites)
-        _errs = sum(int(s.get("errors", "0") or 0) for s in _suites)
+        _ids, _green, _digest, _counts = parse_junit(junit)
+        _fails = _counts["failures"]
+        _errs = _counts["errors"]
+        _executed = _counts["tests"] - _counts["skipped"]
+        if _executed <= 0 and _fails == 0 and _errs == 0:
+            log.warning("verify_diff_tests: junit executed 0 tests (all skipped) "
+                        "— infra UNVERIFIED, no finding")
+            rec.unverified("junit executed 0 tests (all skipped)", "infra", cmd,
+                           latency_s=round(time.monotonic() - t0, 1))
+            return True
         if _fails == 0 and _errs > 0:
             log.warning("verify_diff_tests: junit shows errors-only "
                         "(%s) — infra UNVERIFIED, no finding", _errs)
             rec.unverified(f"junit shows errors only ({_errs})", "infra", cmd,
                            latency_s=round(time.monotonic() - t0, 1))
             return True
-    except Exception as exc:  # noqa: BLE001
+    except (JUnitParseError, Exception) as exc:  # noqa: BLE001
         log.warning("verify_diff_tests: junit unreadable (%s) — "
                     "infra UNVERIFIED, no finding", exc)
         rec.unverified(f"junit unreadable: {type(exc).__name__}", "infra", cmd,

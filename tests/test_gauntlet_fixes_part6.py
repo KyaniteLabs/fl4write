@@ -251,7 +251,7 @@ class TestMECERound11Exec:
         from fl4write.executor import verify_diff_tests
 
         def fake_run(cmd, cwd=None, timeout=120, env=None, new_session=False):
-            if cmd[0] == "python3":
+            if Path(cmd[0]).name.startswith("python"):
                 junit = cmd[cmd.index("--junitxml") + 1]
                 Path(junit).parent.mkdir(parents=True, exist_ok=True)
                 Path(junit).write_text(

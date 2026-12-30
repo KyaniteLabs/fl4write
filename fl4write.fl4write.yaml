@@ -2,18 +2,18 @@ repo: KyaniteLabs/fl4write
 forges:
   forgejo:
     role: primary
-    api_base: https://git.kyanitelabs.tech/api/v1
+    api_base: ${FL4WRITE_FORGEJO_API_BASE}
     token_env: CODESITTER_FORGEJO_TOKEN
   github:
     role: mirror
     api_base: https://api.github.com
     token_env: CODESITTER_GITHUB_TOKEN
 model:
-  # LAN endpoint is launcher-provided (nucbox exports FL4WRITE_MODEL_ENDPOINT,
+  # LAN endpoint is launcher-provided (runner exports FL4WRITE_MODEL_ENDPOINT,
   # same pattern as FL4WRITE_TRUSTED_MODEL_ENDPOINTS); the tracked config keeps
   # a placeholder so no host address rides the public repo.
-  # Primary: Inkling-2-Mini (AMD HRX Loom 0.2.0 + DSpark, :46378, 16k ctx in leased windows).
-  # Per CS ruling RULING-fl4write-nucbox-20261123.md: temp 0.7 (not 1.0 default)
+  # Primary: Inkling-2-Mini (local OpenAI-compatible server, :46378, 16k ctx).
+  # Per ruling (2026-11-23): temp 0.7 (not 1.0 default)
   # and 1 capped malformed-JSON retry; promotion gated on frozen >=50 reliability sweep.
   endpoint: ${FL4WRITE_MODEL_ENDPOINT}
   model: Inkling-2-Mini
@@ -30,7 +30,7 @@ fallback_model:
   max_tokens: 8000
 screen_model:
   # Lever 2 cascade: LiquidAI d1-2b System-1 decision model (/v1/systemone).
-  # Per CS ruling RULING-fl4write-nucbox-20261123.md: PR-diff screening ONLY
+  # Per ruling (2026-11-23): PR-diff screening ONLY
   # until whole-file held-out window calibration passes; 1400-char diff-sized
   # windows with max aggregation fit inside the shared :46406 (-ub 512) service.
   endpoint: http://127.0.0.1:46406/v1/systemone

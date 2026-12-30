@@ -328,7 +328,7 @@ class TestAppAuthHardening:
         monkeypatch.setattr(appauth, "resolve_installation_id", lambda repo: 123)
         monkeypatch.setattr(appauth, "_cache_hit", lambda key: None)
         monkeypatch.setattr(appauth, "verified_app_login", lambda: "fl4write[bot]")
-        monkeypatch.setattr(appauth, "_make_jwt", lambda: "jwt")
+        monkeypatch.setattr(appauth, "_make_jwt_with_fingerprint", lambda: ("jwt", "fp"))
         monkeypatch.setattr(appauth, "_key_fingerprint", lambda: "fp")
 
         class _Resp:

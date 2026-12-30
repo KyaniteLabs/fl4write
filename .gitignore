@@ -13,3 +13,9 @@ logs/
 
 # Mutation testing (mutmut)
 mutants/
+
+# Secrets and local indexes
+.env*
+*.pem
+*.key
+.codegraph/

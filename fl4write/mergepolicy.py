@@ -36,6 +36,22 @@ Policy document (JSON):
         "fl4write/mergepolicy*.py",         # this classifier
         "fl4write/fixlane*.py",             # merge_own_pr, THE gate
         "fl4write/exhaustive_fix*.py",      # second merge client (SEC-E2-1)
+        "fl4write/failure_loop*.py",
+        "fl4write/exhaustive*.py",
+        "fl4write/config*.py",
+        "fl4write/cli*.py",
+        "fl4write/engine*.py",
+        "fl4write/analyzer*.py",
+        "fl4write/state*.py",
+        "fl4write/renderer*.py",
+        "fl4write/static_checks*.py",
+        "fl4write/comorbidity*.py",
+        "fl4write/junit_parse*.py",
+        "tools/exhaustive-runtime/**",
+        "run-cycle.sh",
+        "check-dirty.sh",
+        "tests/**",
+        "pyproject.toml",
         ".fl4write.yaml"                    # the root gate config, wholesale
     ]}
 
@@ -130,11 +146,23 @@ _GATE_KEYS = (
     "risk",
     "identities",
     "trusted_authors",
+    "path_filters",
+    "fallback_model",
+    "screen_model",
+    "exhaustive",
+    "omnisweep",
+    "ci_watch",
+    "retro_audit",
+    "signature_vote_n",
+    "test_timeout",
+    "reasoning_effort",
+    "malformed_retries",
+    "max_tokens",
 )
 _GATE_KEY_RE = re.compile(
-    r"^\s*[\"']?(?:" + "|".join(k.replace("_", "[-_]") for k in _GATE_KEYS) + r")[\"']?\s*:")
+    r"^\s*(?:-\s+)?[\"']?(?:" + "|".join(k.replace("_", "[-_]") for k in _GATE_KEYS) + r")[\"']?\s*:")
 _YAML_COMPLEX_RE = re.compile(
-    r"(?:^\s*\?(?:\s|$)|^\s*<<\s*:|[{}]|\\[xXuU][0-9a-fA-F]{2,}|(?:^|[\s:])[&*][A-Za-z0-9_.-]+)"
+    r"(?:^\s*\?(?:\s|$)|^\s*<<\s*:|[{}]|\\[xXuU][0-9a-fA-F]{2,}|(?:^|[\s:])[&*][A-Za-z0-9_.-]+|(?<=[:\s])!(?:![A-Za-z0-9_.-]+|<[^>]+>|[A-Za-z0-9_.-]+(?=\s|$)))"
 )
 # Non-ASCII/vertical line separators that Python str.splitlines() and/or PyYAML
 # treat as line breaks (U+2028/U+2029/U+0085/VT/FF/FS/GS/RS). A YAML patch
@@ -174,7 +202,7 @@ class MergeDecision:
 
 def _norm_path(raw: str) -> str | None:
     """Normalize a POSIX repo-relative path or glob; return None on unsafe traversal."""
-    if not isinstance(raw, str) or not raw or "\x00" in raw or "\\" in raw:
+    if not isinstance(raw, str) or not raw or raw.startswith("/") or "\x00" in raw or "\\" in raw:
         return None
     parts = [p for p in raw.split("/") if p and p != "."]
     if not parts or any(p == ".." for p in parts):
@@ -252,6 +280,12 @@ def effective_protected_paths(gate_policy=None) -> tuple[str, ...]:
     always loaded (and may raise PolicyUnavailable) — a gate policy can only
     ADD patterns; it can never replace, shadow or weaken the platform list."""
     platform = load_protected_paths()
+    if gate_policy is not None:
+        try:
+            _ = gate_policy.risk.paths.high
+            _ = gate_policy.required_paths
+        except AttributeError as exc:
+            raise PolicyUnavailable(f"gate_policy lacks risk.paths.high/required_paths: {exc}") from exc
     return tuple(dict.fromkeys((*platform, *gate_protected_paths(gate_policy))))
 
 
@@ -279,6 +313,34 @@ def _is_repo_config(path: str) -> bool:
     return norm.rsplit("/", 1)[-1].endswith(REPO_CONFIG_SUFFIX)
 
 
+def _line_touches_gate_block(prefix: str, body: str, state: list) -> bool:
+    """Update [in_gate_block, saw_top_key] for one diff line; True when gate-relevant."""
+    if prefix in " +-" and _NON_ASCII_LINEBREAK_RE.search(body):
+        return True
+    indent = len(body) - len(body.lstrip(" "))
+    stripped = body.strip()
+    in_gate_block, saw_top_key = state
+    if prefix == " ":
+        if _GATE_KEY_RE.match(body):
+            state[0] = indent
+        elif stripped and not stripped.startswith("#"):
+            if indent == 0:
+                state[1] = True
+            if in_gate_block is not None and indent <= in_gate_block:
+                state[0] = None
+        return False
+    if prefix not in "+-":
+        return False
+    if _GATE_KEY_RE.match(body) or _YAML_COMPLEX_RE.search(body):
+        return True
+    if stripped and not stripped.startswith("#"):
+        if in_gate_block is not None and indent > in_gate_block:
+            return True
+        if indent == 0:
+            state[1] = True
+    return False
+
+
 def _changes_gate_config(record: dict) -> bool:
     """True when this ``*.fl4write.yaml`` change edits a gate-key binding.
 
@@ -292,29 +354,12 @@ def _changes_gate_config(record: dict) -> bool:
     patch = record.get("patch")
     if not isinstance(patch, str) or not patch:
         return True
-    in_gate_block: int | None = None
+    state: list = [None, False]  # [in_gate_block, saw_top_key]
     for line in _split_lines(patch):
         if line.startswith(("+++", "---", "@@")):
-            in_gate_block = None
+            state = [None, False]
             continue
-        if not line:
-            continue
-        prefix, body = line[0], line[1:]
-        if prefix in " +-" and _NON_ASCII_LINEBREAK_RE.search(body):
-            return True
-        indent = len(body) - len(body.lstrip(" "))
-        stripped = body.strip()
-        if prefix == " ":
-            if _GATE_KEY_RE.match(body):
-                in_gate_block = indent
-            elif stripped and not stripped.startswith("#") and in_gate_block is not None and indent <= in_gate_block:
-                in_gate_block = None
-            continue
-        if prefix not in "+-":
-            continue
-        if _GATE_KEY_RE.match(body) or _YAML_COMPLEX_RE.search(body):
-            return True
-        if in_gate_block is not None and stripped and not stripped.startswith("#") and indent > in_gate_block:
+        if line and _line_touches_gate_block(line[0], line[1:], state):
             return True
     return False
 

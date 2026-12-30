@@ -106,7 +106,7 @@ class TestDeterministicLayer:
         from fl4write.models import PullRequest
 
         def fake_run(cmd, cwd=None, timeout=120, env=None, **kw):
-            if cmd[:2] == ["python3", "-m"]:
+            if Path(cmd[0]).name.startswith("python") and len(cmd) > 1 and cmd[1] == "-m":
                 # the diff's test runs against the diff's code, FOR REAL,
                 # in tmp_path where the case files live. env keeps the REAL
                 # PATH — a narrowed PATH resolved python3 to a bare system
@@ -123,10 +123,13 @@ class TestDeterministicLayer:
                 # interpreter without pytest -> infra UNVERIFIED -> no finding.
                 if env and env.get("PATH"):
                     run_env["PATH"] = env["PATH"]
+                if env and env.get("PYTHONPATH"):
+                    run_env["PYTHONPATH"] = env["PYTHONPATH"]
                 return real_run(cmd, cwd=str(tmp_path), timeout=timeout,
                                 env=run_env, capture_output=True, text=True)
             if cmd[0] == "git":
-                return NS(returncode=0, stdout="ok", stderr="")  # fetch/checkout stubbed
+                out = "a" * 40 if cmd[:2] == ["git", "rev-parse"] else "ok"
+                return NS(returncode=0, stdout=out, stderr="")  # fetch/checkout stubbed
             return real_run(cmd, cwd=cwd, timeout=timeout, capture_output=True, text=True)
 
         monkeypatch.setattr(ex, "_run", fake_run)

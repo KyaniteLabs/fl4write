@@ -9,7 +9,7 @@ def test_repository_token_requests_only_one_repo_and_minimum_grants(monkeypatch)
     appauth._TOKEN_CACHE.clear()
     monkeypatch.setattr(appauth, "verified_app_login", lambda: "fl4write[bot]")
     monkeypatch.setattr(appauth, "resolve_installation_id", lambda repo: 7)
-    monkeypatch.setattr(appauth, "_make_jwt", lambda: "synthetic-jwt")
+    monkeypatch.setattr(appauth, "_make_jwt_with_fingerprint", lambda: ("synthetic-jwt", "fp-1"))
     class Response:
         def __enter__(self): return self
         def __exit__(self, *args): pass
@@ -33,7 +33,7 @@ def test_app_identity_mismatch_stops_before_mint(monkeypatch):
     appauth._TOKEN_CACHE.clear()
     monkeypatch.setattr(appauth, "verified_app_login", lambda: "other[bot]")
     monkeypatch.setattr(appauth, "resolve_installation_id", lambda repo: 7)
-    monkeypatch.setattr(appauth, "_make_jwt", lambda: "synthetic-jwt")
+    monkeypatch.setattr(appauth, "_make_jwt_with_fingerprint", lambda: ("synthetic-jwt", "fp-1"))
 
     def no_mint(*a, **k):
         pytest.fail("minted despite identity mismatch")
@@ -53,7 +53,8 @@ def test_scoped_token_cached_with_ttl(monkeypatch):
 
     monkeypatch.setattr(appauth, "verified_app_login", fake_verify)
     monkeypatch.setattr(appauth, "resolve_installation_id", lambda repo: 7)
-    monkeypatch.setattr(appauth, "_make_jwt", lambda: "synthetic-jwt")
+    monkeypatch.setattr(appauth, "_make_jwt_with_fingerprint", lambda: ("synthetic-jwt", "fp-1"))
+    monkeypatch.setattr(appauth, "_key_fingerprint", lambda: "fp-1")
     calls = {"n": 0}
 
     class Response:
@@ -122,7 +123,7 @@ def test_superset_token_grants_refused(monkeypatch):
     _appauth._TOKEN_CACHE.clear()
     monkeypatch.setattr(_appauth, "verified_app_login", lambda: "fl4write[bot]")
     monkeypatch.setattr(_appauth, "resolve_installation_id", lambda repo: 7)
-    monkeypatch.setattr(_appauth, "_make_jwt", lambda: "synthetic-jwt")
+    monkeypatch.setattr(_appauth, "_make_jwt_with_fingerprint", lambda: ("synthetic-jwt", "fp-1"))
     grants = {"contents": "write", "pull_requests": "write", "issues": "write",
               "actions": "read", "statuses": "read", "administration": "write"}
 
@@ -149,7 +150,7 @@ def test_key_rotation_invalidates_cache(monkeypatch):
     _appauth._TOKEN_CACHE.clear()
     monkeypatch.setattr(_appauth, "verified_app_login", lambda: "fl4write[bot]")
     monkeypatch.setattr(_appauth, "resolve_installation_id", lambda repo: 7)
-    monkeypatch.setattr(_appauth, "_make_jwt", lambda: "synthetic-jwt")
+    monkeypatch.setattr(_appauth, "_make_jwt_with_fingerprint", lambda: ("synthetic-jwt", "fp-1"))
     grants = {"contents": "write", "pull_requests": "write", "issues": "write",
               "actions": "read", "statuses": "read"}
     mints = {"n": 0}
@@ -165,6 +166,7 @@ def test_key_rotation_invalidates_cache(monkeypatch):
 
     monkeypatch.setattr(_appauth.urllib.request, "urlopen",
                         lambda req, timeout: Response())
+    monkeypatch.setattr(_appauth, "_key_fingerprint", lambda: "fp-1")
     assert _appauth.get_repository_token("acme/widget", "fl4write[bot]") == "t1"
     assert _appauth.get_repository_token("acme/widget", "fl4write[bot]") == "t1"
     monkeypatch.setattr(_appauth, "_key_fingerprint", lambda: "rotated")

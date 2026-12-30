@@ -66,6 +66,7 @@ class TestSystemOneConfig:
 
     def test_tracked_fl4write_config_wires_inkling_and_d1(self, monkeypatch):
         monkeypatch.setenv("FL4WRITE_MODEL_ENDPOINT", "http://127.0.0.1:46378/v1/chat/completions")
+        monkeypatch.setenv("FL4WRITE_FORGEJO_API_BASE", "https://git.kyanitelabs.tech/api/v1")
         cfg = load_config(Path(__file__).resolve().parents[1] / "fl4write.fl4write.yaml")
         assert cfg.model.model == "Inkling-2-Mini"
         assert cfg.model.temperature == pytest.approx(0.7)

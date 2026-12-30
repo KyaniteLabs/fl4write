@@ -25,11 +25,33 @@ from typing import Any
 
 from . import scrub, writeguard
 from .config import ForgeBinding, RepoConfig
+from .fixlane import FixLaneBlocked
 from .models import Finding, PullRequest
 from .outcomes import FixStatus
 from .telemetry import TelemetryCustodyError
 
 log = logging.getLogger("fl4write.executor")
+
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_FIX_PROTECTED_NAMES = frozenset({"conftest.py", "pyproject.toml", "pytest.ini"})
+
+
+def _is_fix_protected_path(rel_path: str) -> bool:
+    """Block autonomous patches to tests, test runner config, and mergepolicy."""
+    parts = Path(rel_path).parts
+    if not parts:
+        return True
+    lower_parts = [p.casefold() for p in parts]
+    if "tests" in lower_parts or any("mergepolicy" in p for p in lower_parts):
+        return True
+    name = lower_parts[-1]
+    if name in _FIX_PROTECTED_NAMES:
+        return True
+    if name.startswith("test_") and name.endswith(".py"):
+        return True
+    if name.endswith("_test.py"):
+        return True
+    return False
 
 _BOT_IDENTITY = {
     "GIT_AUTHOR_NAME": "fl4write[bot]",
@@ -104,6 +126,8 @@ class _FixAttempt:
         pr, config = self.pr, self.config
         try:
             blocked_reason = _ex.fix_allowed(pr, config, depth_used)
+        except FixLaneBlocked as exc:
+            return self.finish(FixStatus.BLOCKED, str(exc))
         except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
             raise
         except Exception as exc:  # noqa: BLE001 — rail checks must not escape
@@ -230,25 +254,28 @@ class _FixAttempt:
         # Fetch the EXACT PR head into a fresh workdir (clone -b HEAD was an
         # invalid ref; cloning the default branch reverted main-side changes).
         self.fetch_url = _ex._remote_url(self.binding, pr.repo)
-        if _ex._run(["git", "init", "-q"], cwd=workdir).returncode != 0:
+        git_env = _ex._git_hardened_env(_ex._sandbox_env())
+        if _ex._run(["git", "init", "-q"], cwd=workdir, env=git_env).returncode != 0:
             return self.finish(FixStatus.ERROR, "git init failed")
         pull_env = _ex._git_hardened_env(_ex._push_token_env(workdir, token))
         self.askpass_envs.append(pull_env)
         fetch = _ex._run(
-            ["git", "fetch", "-q", "--depth", "1", self.fetch_url, pr.head_sha],
+            ["git", "fetch", "-q", "--depth", "1", "--", self.fetch_url, pr.head_sha],
             cwd=workdir, timeout=180, env=pull_env,
         )
         _ex._drop_askpass(pull_env)  # token helper gone before any code checkout
         if fetch.returncode != 0:
-            return self.finish(FixStatus.ERROR, f"fetch of PR head failed: {fetch.stderr[-100:]}")
-        if _ex._run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], cwd=workdir).returncode != 0:
+            return self.finish(FixStatus.ERROR, f"fetch of PR head failed: {scrub.redact_credentials(fetch.stderr[-100:])}")
+        if _ex._run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], cwd=workdir, env=git_env).returncode != 0:
             return self.finish(FixStatus.ERROR, "checkout of PR head failed")
-        head_verify = _ex._run(["git", "rev-parse", "HEAD"], cwd=workdir)
+        head_verify = _ex._run(["git", "rev-parse", "HEAD"], cwd=workdir, env=git_env)
         if head_verify.stdout.strip() != pr.head_sha:
             return self.finish(FixStatus.ERROR, "checked-out SHA does not match PR head — refusing")
         return None
 
     def _write_and_test(self, workdir: Path) -> dict[str, Any] | None:
+        if _is_fix_protected_path(self.finding.path):
+            return self.finish(FixStatus.BLOCKED, f"refusing autonomous patch to protected/test path {self.finding.path!r}")
         err = _ex._write_contained(workdir, self.finding.path, self.fixed)
         if err:
             return self.finish(FixStatus.ERROR, err)
@@ -282,12 +309,12 @@ class _FixAttempt:
             return self.finish(FixStatus.ERROR, "target unreadable before staging (integrity) — refused")
         if staged_now != self.fixed:
             return self.finish(FixStatus.ERROR, "target changed after tests (integrity) — refused")
-        staged = _ex._run(["git", "add", "--", finding.path], cwd=workdir)
+        commit_env = _ex._git_hardened_env(_ex._sandbox_env())
+        staged = _ex._run(["git", "add", "--", finding.path], cwd=workdir, env=commit_env)
         if staged.returncode != 0:
-            return self.finish(FixStatus.ERROR, f"git add failed: {staged.stderr[-80:]}")
+            return self.finish(FixStatus.ERROR, f"git add failed: {scrub.redact_credentials(staged.stderr[-80:])}")
         # F12-B001: privileged git ignores global/system config and hooks
         # (test-polluted HOME .gitconfig must never steer the real commit)
-        commit_env = _ex._git_hardened_env(_ex._sandbox_env())
         # MECE round-3 (sol F3-003): the sandbox strips git identity vars and
         # HOME (~/.gitconfig) — every automated commit silently failed
         # "Please tell me who you are" (0 landed fixes explained). Identity is
@@ -300,7 +327,7 @@ class _FixAttempt:
         if tree_before.returncode != 0 or not tree_before.stdout.strip():
             return self.finish(FixStatus.ERROR, "cannot capture pre-commit tree (integrity) — refused")
         commit = _ex._run(
-            ["git", "commit", "-q", "-m",
+            ["git", "-c", "commit.gpgsign=false", "commit", "-q", "-m",
              f"fix({finding.rule_id}): {scrub.inline(finding.message, 60)}\n\n"
              "Co-authored-by: fl4write <fl4write@kyanitelabs.tech>"],
             cwd=workdir, env=commit_env,
@@ -310,7 +337,7 @@ class _FixAttempt:
             # nofix would misroute ops triage and the ci-watch break heuristic
             if "nothing to commit" in (commit.stderr or ""):
                 return self.finish(FixStatus.NOFIX, "nothing to commit (patch was a no-op)")
-            return self.finish(FixStatus.ERROR, f"git commit failed: {commit.stderr[-80:]}")
+            return self.finish(FixStatus.ERROR, f"git commit failed: {scrub.redact_credentials(commit.stderr[-80:])}")
         tree_after = _ex._run(["git", "rev-parse", "HEAD^{tree}"], cwd=workdir, env=commit_env)
         if tree_after.returncode != 0 or tree_after.stdout.strip() != tree_before.stdout.strip():
             # F12-B001: committed tree != the tree whose bytes were tested —
@@ -330,40 +357,53 @@ class _FixAttempt:
         return f"fl4write/fix-{pr.number}-{_tag}"
 
     def _push(self, workdir: Path, token: str, branch: str) -> dict[str, Any] | None:
-        _ex._run(["git", "branch", "-M", branch], cwd=workdir)
+        git_env = _ex._git_hardened_env(_ex._sandbox_env())
+        _ex._run(["git", "branch", "-M", "--", branch], cwd=workdir, env=git_env)
         # F13-B001: privileged push env is hardened (global/system git config
         # can never steer an authenticated push).
         push_env = _ex._git_hardened_env(_ex._push_token_env(workdir, token))
         self.askpass_envs.append(push_env)
         push = _ex._run(
-            ["git", "push", "-q", self.fetch_url, f"HEAD:refs/heads/{branch}"],
+            ["git", "push", "-q", "--", self.fetch_url, f"HEAD:refs/heads/{branch}"],
             cwd=workdir, timeout=120, env=push_env,
         )
         _ex._drop_askpass(push_env)
         if push.returncode == 0:
             return None
-        # F12-B003 (reopened F8-003): a retry after a failed PR creation
-        # re-created the same branch from the same parent (a NEW sibling
-        # commit) and the plain push rejected forever as non-fast-forward.
-        # The branch is bot-owned under the own-PR rail: one force-with-
-        # lease retry reconciles it; anything else is a real error.
-        # F13-B002: the retry needs a FRESH askpass helper — the first
-        # helper is already dropped (GIT_ASKPASS would point at a deleted
-        # file and the retry would fail authentication)
+        # F12-B003 (reopened F8-003): retry with an explicit ls-remote lease
+        # SHA so we never force-overwrite a branch that moved concurrently.
+        # F13-B002: fresh askpass helper because the first helper is dropped.
         push2_env = _ex._git_hardened_env(_ex._push_token_env(workdir, token))
         self.askpass_envs.append(push2_env)
-        push2 = _ex._run(
-            ["git", "push", "-q", "--force-with-lease", self.fetch_url,
-             f"HEAD:refs/heads/{branch}"],
-            cwd=workdir, timeout=120, env=push2_env,
-        )
-        _ex._drop_askpass(push2_env)
+        try:
+            ls_res = _ex._run(
+                ["git", "ls-remote", "--", self.fetch_url, f"refs/heads/{branch}"],
+                cwd=workdir, timeout=60, env=push2_env,
+            )
+            if ls_res.returncode != 0:
+                return self.finish(FixStatus.ERROR, f"push lease lookup failed: {scrub.redact_credentials(ls_res.stderr[-100:])}")
+            first_line = ls_res.stdout.strip().splitlines()[0] if ls_res.stdout.strip() else ""
+            old_sha = first_line.split()[0] if first_line else ""
+            if old_sha and not _SHA_RE.fullmatch(old_sha):
+                return self.finish(FixStatus.ERROR, "push lease lookup returned malformed SHA")
+            if old_sha:
+                push_cmd = [
+                    "git", "push", "-q", f"--force-with-lease=refs/heads/{branch}:{old_sha}",
+                    "--", self.fetch_url, f"HEAD:refs/heads/{branch}",
+                ]
+            else:
+                push_cmd = ["git", "push", "-q", "--", self.fetch_url, f"HEAD:refs/heads/{branch}"]
+            push2 = _ex._run(push_cmd, cwd=workdir, timeout=120, env=push2_env)
+        finally:
+            _ex._drop_askpass(push2_env)
         if push2.returncode != 0:
-            return self.finish(FixStatus.ERROR, f"push failed: {push2.stderr[-100:]}")
+            return self.finish(FixStatus.ERROR, f"push failed: {scrub.redact_credentials(push2.stderr[-100:])}")
         return None
 
     def _open_pr(self, branch: str, base: str | None) -> dict[str, Any]:
         pr, finding, binding = self.pr, self.finding, self.binding
+        if not base and pr.head_ref and not pr.head_ref.startswith("fl4write/"):
+            base = pr.head_ref
         base = base or (_ex._default_branch(pr.repo) if _ex._binding_is_github(binding)
                         else _ex._default_branch(pr.repo, binding=binding))
         from .renderer import _md_escape_block, path_plain  # heading-safe
