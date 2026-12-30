@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -128,10 +129,21 @@ def run_entry(e: dict, env: dict, evidence_dir: Path) -> tuple[str, list[str]]:
     (evidence_dir / f"{eid}.out").write_text(out, encoding="utf-8")
     (evidence_dir / f"{eid}.err").write_text(err, encoding="utf-8")
     (evidence_dir / f"{eid}.rc").write_text(f"{rc}\n", encoding="utf-8")
-    (evidence_dir / f"{eid}.json").write_text(json.dumps({
-        "id": eid, "command": cmd, "exit": rc, "elapsed_s": round(elapsed, 2),
-        "log_delta_bytes": len(delta), "failures": fails,
-    }, indent=2), encoding="utf-8")
+    target = evidence_dir / f"{eid}.json"
+    fd, tmp_name = tempfile.mkstemp(dir=evidence_dir, prefix=f".{eid}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(json.dumps({
+                "id": eid, "command": cmd, "exit": rc, "elapsed_s": round(elapsed, 2),
+                "log_delta_bytes": len(delta), "failures": fails,
+            }, indent=2).encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     status = "PASS" if not fails else "FAIL"
     return status, fails

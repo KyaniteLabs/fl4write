@@ -540,7 +540,7 @@ class TestForgejoExecutor:
     def test_ci_green_forgejo_statuses(self, fj_env, monkeypatch):
         def run(rows):
             monkeypatch.setattr(executor, "_urlopen",
-                                _Net([("GET", "/statuses", rows)]))
+                                _Net([("GET", "/statuses", lambda path, _data: rows if "page=1" in path else [])]))
             return executor._commit_ci_green(_cfg(forgejo=True), SHA, 3)
 
         ok = {"id": 1, "context": "ci/a", "status": "success"}
@@ -632,7 +632,7 @@ class TestForgejoExecutor:
 
         return _Net([
             ("GET", "/pulls?state=open", [pr_row]),
-            ("GET", "/commits/", [{"id": 1, "context": "ci/a", "status": status}]),
+            ("GET", "/commits/", lambda path, _data: [{"id": 1, "context": "ci/a", "status": status}] if "page=1" in path else []),
             ("GET", "/pulls/7/files", [{"filename": f} for f in files]),
             ("POST", "/pulls/7/merge", merge),
             ("GET", "/pulls/7", readback),

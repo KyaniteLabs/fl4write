@@ -108,7 +108,7 @@ def _forgejo_ci_green(config: RepoConfig, binding: ForgeBinding, sha: str,
                 return False
             if context not in latest or ident > latest[context]["id"]:
                 latest[context] = row
-        if len(rows) < 50:
+        if not rows:
             break
         page += 1
     # Non-vacuous: no statuses at all is NOT green; pending is NOT green.

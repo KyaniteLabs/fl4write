@@ -28,6 +28,7 @@ def parse_junit_counts(junit_path: Path) -> tuple[int, int, int, int]:
         raw = junit_path.read_bytes()
         if re.search(rb"<!(?:DOCTYPE|ENTITY)\b", raw, re.IGNORECASE):
             raise ValueError(f"unsupported XML declarations in {junit_path}")
+        # fl4write: allow-MP3 (standalone CI helper; DOCTYPE/ENTITY declarations rejected above)
         root = ET.fromstring(raw)  # noqa: S314 — DOCTYPE/ENTITY declarations rejected above
     except (OSError, ET.ParseError) as exc:
         raise ValueError(f"unreadable JUnit report {junit_path}: {exc}") from exc

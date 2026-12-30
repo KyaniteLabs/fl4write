@@ -91,7 +91,7 @@ def find_open_issue(call: Transport, api: str, repo: str, title: str) -> int | N
             num = it.get("number")
             if it.get("title") == title and isinstance(num, int) and not isinstance(num, bool):
                 return num
-        if len(items) < 50:
+        if not items:
             return None
     return None
 

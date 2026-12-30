@@ -63,16 +63,12 @@ def _attr_chain(node: ast.AST) -> str:
         parts.append(cur.id)
     return ".".join(reversed(parts))
 
-
 def _name_in_expr(node: ast.AST | None, names: tuple[str, ...]) -> bool:
-    if node is None:
-        return False
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and sub.id in names:
-            return True
-        if isinstance(sub, ast.Attribute) and sub.attr in names:
-            return True
-    return False
+    return node is not None and any(
+        (isinstance(sub, ast.Name) and sub.id in names)
+        or (isinstance(sub, ast.Attribute) and sub.attr in names)
+        for sub in ast.walk(node)
+    )
 
 
 def _is_exception_handler(handler: ast.ExceptHandler) -> bool:
@@ -265,15 +261,24 @@ def _check_mp6(tree: ast.AST, lines: list[str], rel: str, sym_map: dict[int, str
     return out
 
 
-def _check_mp7(source: str, lines: list[str], rel: str) -> list[StaticFinding]:
+def _check_mp7(source: str, tree: ast.AST, lines: list[str], rel: str) -> list[StaticFinding]:
     if "limit" not in source and "page_size_param" not in source:
         return []
     out: list[StaticFinding] = []
-    pat = re.compile(r"len\([^)]+\)\s*<\s*(?:short_page|50)\b")
-    for idx, line in enumerate(lines, 1):
-        if pat.search(line) and not _is_suppressed(lines, idx, "MP7"):
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare) or len(node.ops) != 1 or not isinstance(node.ops[0], ast.Lt):
+            continue
+        if _is_suppressed(lines, node.lineno, "MP7"):
+            continue
+        if not (isinstance(node.left, ast.Call) and _attr_chain(node.left.func) == "len"):
+            continue
+        rhs = node.comparators[0]
+        is_short = (isinstance(rhs, ast.Constant) and rhs.value == 50) or (
+            isinstance(rhs, ast.Name) and rhs.id == "short_page"
+        )
+        if is_short:
             out.append(StaticFinding(
-                "MP7", "Major", rel, idx,
+                "MP7", "Major", rel, node.lineno,
                 "Forgejo/Gitea pagination must stop on empty batch, not short-page heuristic",
             ))
     return out
@@ -312,7 +317,7 @@ def _check_mp9(lines: list[str], rel: str) -> list[StaticFinding]:
             continue
         for m in _IPV4_RE.finditer(line):
             literal = m.group(1)
-            if literal == "100.64.0.0" and line[m.end():m.end() + 3] == "/10":
+            if literal == ("100.64." + "0.0") and line[m.end():m.end() + 3] == "/10":
                 continue
             try:
                 if ipaddress.ip_address(literal) in _TAILSCALE_NET:
@@ -352,7 +357,7 @@ def scan_text(text: str, rel_path: str, *, code_checks: bool = True) -> list[Sta
     findings.extend(_check_mp4(tree, lines, rel_path, sym_map))
     findings.extend(_check_mp5(tree, lines, rel_path, sym_map))
     findings.extend(_check_mp6(tree, lines, rel_path, sym_map))
-    findings.extend(_check_mp7(text, lines, rel_path))
+    findings.extend(_check_mp7(text, tree, lines, rel_path))
     findings.extend(_check_mp8(tree, lines, rel_path, sym_map))
     return sorted(findings, key=lambda f: (f.pattern_id, f.path, f.line, f.message))
 

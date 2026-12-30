@@ -282,7 +282,7 @@ def _config_error_detail(exc: Exception) -> list[str]:
             for _e in _errs():
                 _loc = ".".join(str(x) for x in _e.get("loc", ()))
                 _detail.append(f"{_loc or '?'}:{_e.get('type', 'invalid')}")
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError, KeyError, ValueError):
             _detail = []
     if not _detail:
         _detail = [type(exc).__name__]
@@ -296,7 +296,7 @@ def _load_config_or_report(config_path: str) -> Any | None:
         # error with exit 2 — never an uncaught traceback
         config = load_config(config_path)
         assert_credential_endpoints_trusted(config, source=str(config_path))
-    except Exception as exc:  # noqa: BLE001 — App auth failure degrades to guard-checked PAT fallback  # noqa: BLE001 — fail loudly but readably
+    except Exception as exc:  # noqa: BLE001 — fail loudly but readably
         _detail = _config_error_detail(exc)
         # F14-D002: NEVER log the raw exception — pydantic embeds the
         # input_value (a secret-bearing field printed its value verbatim)

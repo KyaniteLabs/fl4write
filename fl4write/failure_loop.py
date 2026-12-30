@@ -604,7 +604,7 @@ def _commit_and_push(workdir: Path, paths: list[str], *, repo: str, branch: str,
     _run(["git", "branch", "-M", "--", branch], cwd=workdir, env=git_env)
     push_env = _git_hardened_env(_push_token_env(workdir, token))
     try:
-        push = _run(["git", "push", "-q", push_url,
+        push = _run(["git", "push", "-q", "--", push_url,
                      f"HEAD:refs/heads/{branch}"],
                     cwd=workdir, timeout=120, env=push_env)
     finally:

@@ -722,9 +722,23 @@ def run_measurement(config: RepoConfig, runs: int = 5,
         "transport_records": collector.records,
     }
     if out_dir is not None:
+        import os
+        import tempfile
+
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "reliability-report.json").write_text(
-            json.dumps(report, indent=2), encoding="utf-8")
+        target = out_dir / "reliability-report.json"
+        payload = json.dumps(report, indent=2).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=out_dir, prefix=".reliability-report.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return report
 
 
