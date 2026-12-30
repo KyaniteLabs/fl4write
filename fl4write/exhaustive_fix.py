@@ -869,7 +869,7 @@ def attempt_fix_with_regression_pin(
             return _publish_and_merge(_Forge(binding, token), token, binding, proved, base_branch, outcome)
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception as exc:  # containment: credentials are already unwound
+    except Exception as exc:  # noqa: BLE001 — containment after credentials are already unwound
         result = outcome.result
         result = {**result, "status": "pending" if result.get("phase") == "merging" else "error",
                   "reason": str(exc)[:300]}

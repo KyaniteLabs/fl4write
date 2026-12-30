@@ -95,25 +95,25 @@ def _diff_line_spans(diff_text: str) -> dict[str, list[tuple[int, int]]]:
         spans[path] = []
         cur: dict | None = None
 
-        def _flush() -> None:
-            if cur is None:
+        def _flush(block: dict | None, target_path: str) -> None:
+            if block is None:
                 return
-            claimed = cur["start"] + max(cur["count"] - 1, 0)
-            if cur["count"] == 0:
+            claimed = block["start"] + max(block["count"] - 1, 0)
+            if block["count"] == 0:
                 return  # pure deletion: no new-file lines exist
-            if cur["present"] == 0:
+            if block["present"] == 0:
                 return  # nothing groundable on the page (e.g. submodule
                 # pointers only, malformed bodies): no span to cite
             # New-file lines present = added (+) plus context (" ") lines;
             # removed (-) lines and the "+++" header are not new-file lines.
-            if cur["present"] < cur["count"]:
-                spans[path].append((cur["start"], cur["start"] + cur["present"] - 1))
+            if block["present"] < block["count"]:
+                spans[target_path].append((block["start"], block["start"] + block["present"] - 1))
             else:
-                spans[path].append((cur["start"], claimed))
+                spans[target_path].append((block["start"], claimed))
 
         for line in _split_lines(text):
             if line.startswith("@@"):
-                _flush()
+                _flush(cur, path)
                 m = re.search(r"\+(\d+)(?:,(\d+))? @@", line)
                 if m:
                     cur = {"start": int(m.group(1)), "count": int(m.group(2) or "1"),
@@ -129,7 +129,7 @@ def _diff_line_spans(diff_text: str) -> dict[str, list[tuple[int, int]]]:
                 # gitlink pointers (a commit hash is not reviewable code)
                 # are not new-file lines.
                 cur["present"] += 1
-        _flush()
+        _flush(cur, path)
     return spans
 
 
@@ -434,7 +434,7 @@ def _sample_findings_envelope(pr: PullRequest, routes: list[ModelRoute], prompt:
                 content = _call_sample(route, prompt, mode, slot=slot)
             except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
                 raise
-            except Exception as exc:  # transport AND validation failures (Sol#4:
+            except Exception as exc:  # noqa: BLE001 — transport AND validation failures (Sol#4:
                 # parse used to happen after the loop — a bad primary never
                 # reached the fallback)
                 if isinstance(exc, _ModelBadPayload):
@@ -600,7 +600,7 @@ def _ground_finding(item: object, g: _Grounding) -> tuple[Finding | None, str | 
     """(grounded, scrubbed finding, None) or (None, drop reason)."""
     try:
         f = _parse_finding(item)
-    except Exception:  # malformed findings are dropped, logged
+    except Exception:  # noqa: BLE001 — malformed findings are dropped, logged
         # MECE round-6 (terra F6-003): redact BEFORE the length slice —
         # slicing first leaked truncated credential prefixes into logs
         return None, f"malformed: {scrub.redact_credentials(str(item))[:80]}"

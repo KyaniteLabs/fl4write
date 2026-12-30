@@ -296,7 +296,7 @@ def _load_config_or_report(config_path: str) -> Any | None:
         # error with exit 2 — never an uncaught traceback
         config = load_config(config_path)
         assert_credential_endpoints_trusted(config, source=str(config_path))
-    except Exception as exc:  # noqa: BLE001 — fail loudly but readably
+    except Exception as exc:  # noqa: BLE001 — App auth failure degrades to guard-checked PAT fallback  # noqa: BLE001 — fail loudly but readably
         _detail = _config_error_detail(exc)
         # F14-D002: NEVER log the raw exception — pydantic embeds the
         # input_value (a secret-bearing field printed its value verbatim)
@@ -365,7 +365,7 @@ def _bind_github_app_auth(config: Any, primary_binding: Any) -> Any | None:
         return config.model_copy(update={"bot_login": "fl4write[bot]"})
     except TelemetryCustodyError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — App auth failure degrades to guard-checked PAT fallback
         # PAT fallback is a WRITE path: it must never hand a personal
         # account's full-scope token to a repo outside KyaniteLabs. Fail
         # closed there (card t_c7791d3f) instead of running the cycle as
@@ -454,7 +454,7 @@ def main() -> int:
         )
     except (KeyboardInterrupt, SystemExit):
         raise
-    except Exception as exc:  # noqa: BLE001 — top-level CLI exit-1 boundary
+    except Exception as exc:  # noqa: BLE001 — App auth failure degrades to guard-checked PAT fallback  # noqa: BLE001 — top-level CLI exit-1 boundary
         log.error("cycle crashed for %s: %s: %s", config.repo, type(exc).__name__,
                   scrub.inline(str(exc), 200))
         print(f"ERROR: cycle crashed for {config.repo}: {type(exc).__name__}", file=sys.stderr)

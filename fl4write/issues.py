@@ -169,7 +169,7 @@ def triage_issue(issue: dict[str, Any], config: RepoConfig) -> dict[str, Any] | 
         return raw
     except (OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception as exc:  # audit A6b: fail-open means except Exception
+    except Exception as exc:  # noqa: BLE001 — audit A6b: fail-open issue triage
         log.warning("issue triage failed for #%s: %s", issue.get("number"), exc)
         return None
 

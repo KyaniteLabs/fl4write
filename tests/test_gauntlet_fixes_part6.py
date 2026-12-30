@@ -270,7 +270,7 @@ class TestMECERound11Exec:
         # F11-006: 2 model calls separated by 40 noise events each must both
         # count (the old [-N*12:] line slice erased the earlier call)
         evs = []
-        for i in range(2):
+        for _i in range(2):
             evs.append({"kind": "model_call", "model": "m1", "ok": True})
             evs += [{"kind": "noise", "x": j} for j in range(40)]
         p = tmp_path / "t.jsonl"

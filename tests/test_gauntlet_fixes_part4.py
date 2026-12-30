@@ -605,7 +605,7 @@ class TestMECERound7SolPins2:
         for payload, expect in (({}, None), ({"number": None}, None),
                                 ({"number": "5"}, None), ({"number": 7}, 7)):
             ad = self._gh()
-            ad._call = lambda m, path, data=None: payload
+            ad._call = lambda m, path, data=None, _payload=payload: _payload
             assert ad.open_issue("o/r", "t", "b") == expect
 
     def test_quoted_bool_values_refused(self, tmp_path):

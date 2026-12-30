@@ -328,7 +328,7 @@ class ModelProxy:
                     self.request.settimeout(FRAME_TIMEOUT_S)
                     sent = True
                     _send(self.request, response, MAX_FRAME)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 — per-connection proxy error response
                     if not sent:
                         try:
                             self.request.settimeout(FRAME_TIMEOUT_S)
@@ -410,6 +410,6 @@ if __name__ == "__main__" and sys.argv[1:] == ["--provider"]:
     except urllib.error.URLError as exc:
         code = "provider_timeout" if isinstance(exc.reason, TimeoutError) else "transport_error"
         result = _error_response(ProxyError(code=code))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — subprocess boundary returns JSON error response
         result = _error_response(exc)
     sys.stdout.buffer.write(_encode(result, MAX_FRAME))

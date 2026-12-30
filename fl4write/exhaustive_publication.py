@@ -180,7 +180,7 @@ def inspect_owned(adapter: ForgeAdapter, repo: str, issue: int, bot_login: str) 
         current = adapter._call("GET", f"/repos/{canonical}/issues/{issue}")
     except (OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001 — normalized to PublicationError
         raise PublicationError("forge ownership preflight failed") from None
 
     if not _same_login(_login(identity), bot_login):
@@ -210,7 +210,7 @@ def publish_owned(adapter: ForgeAdapter, repo: str, issue: int, bot_login: str, 
         observed = adapter._call("GET", f"/repos/{canonical}/issues/{issue}")
     except (OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001 — uncertain write normalized to PublicationError
         raise PublicationError("forge write outcome is uncertain; retry the identical body") from None
     if not isinstance(observed, dict) or observed.get("number") != issue or observed.get("body") != body:
         raise PublicationError("forge readback mismatch; retry the identical body")

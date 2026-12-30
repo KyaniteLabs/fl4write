@@ -1,4 +1,4 @@
-"""CheckYourself integration — the 19-capability production-hardening scaffold.
+"""CheckYourself integration — the 20-capability production-hardening scaffold.
 
 Sourced from KyaniteLabs/checkyourself (the org's own production-readiness
 system): each capability is a structured review rule with the grounding
@@ -19,7 +19,7 @@ critical category caps at 84.
 
 from __future__ import annotations
 
-# The 19 capabilities (CheckYourself 90_ADVANCED/capabilities), each as
+# The 20 capabilities (CheckYourself 90_ADVANCED/capabilities + preservation tests), each as
 # (rule_id, category, weight, prose_law) — the analyzer grounds findings
 # against rule_ids; the scorer aggregates by category
 CAPABILITIES = [
@@ -62,6 +62,8 @@ CAPABILITIES = [
      "PII collection is minimized and documented; deletion paths exist; consent tracked."),
     ("production-readiness", "Overall", 10,
      "The app can handle real users without data loss, security breach, or unrecoverable outage."),
+    ("preservation-tests", "Testing & Quality", 10,
+     "Every fix ships a preservation test locking existing behavior alongside the regression test for the defect."),
 ]
 
 CATEGORY_WEIGHTS: dict[str, int] = {}

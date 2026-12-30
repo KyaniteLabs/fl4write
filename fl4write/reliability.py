@@ -638,7 +638,7 @@ def _guarded_run(case: dict, config: RepoConfig) -> dict:
                 "kind": "defect" if case.get("defect_class") else "clean",
                 "signature": [], "flag": "error", "actionable": False,
                 "severity_counts": {}, "findings": [], "error": str(exc)[:200]}
-    except Exception as exc:  # transport-level failures are measured, not fatal
+    except Exception as exc:  # noqa: BLE001 — transport-level failures are measured, not fatal
         return {"case_id": case["id"], "defect_class": case.get("defect_class", ""),
                 "kind": "defect" if case.get("defect_class") else "clean",
                 "signature": [], "flag": "error", "actionable": False,

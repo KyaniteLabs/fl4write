@@ -296,7 +296,7 @@ def _verify_red_pin(test_command: list[str], pin_only: Path, red_path: Path,
         root, _raw = read_safe_xml_root(red_path)
         has_fail, has_err, has_skip = _junit_outcome_flags(root)
         if green or not has_fail or has_err or has_skip or not baseline_ids.issubset(red_ids):
-            raise FixError("regression proof needs assertion failures and the complete baseline")
+            raise FixError("regression proof needs assertion failures and the complete baseline") from exc
         return set(red_ids) - baseline_ids
     raise FixError("regression pins did not fail on the original source")
 

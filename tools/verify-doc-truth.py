@@ -25,7 +25,10 @@ STAMP = re.compile(r"\*\*(\d+) passing \+ (\d+) skipped\*\*")
 def parse_junit_counts(junit_path: Path) -> tuple[int, int, int, int]:
     """Return (passed, skipped, failures, errors) from a pytest JUnit XML file."""
     try:
-        root = ET.parse(junit_path).getroot()
+        raw = junit_path.read_bytes()
+        if re.search(rb"<!(?:DOCTYPE|ENTITY)\b", raw, re.IGNORECASE):
+            raise ValueError(f"unsupported XML declarations in {junit_path}")
+        root = ET.fromstring(raw)  # noqa: S314 — DOCTYPE/ENTITY declarations rejected above
     except (OSError, ET.ParseError) as exc:
         raise ValueError(f"unreadable JUnit report {junit_path}: {exc}") from exc
 

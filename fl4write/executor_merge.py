@@ -204,7 +204,7 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
         prs = _list_open_prs_for_merge(config, binding, page_param, page_size, deadline)
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — scan failure degrades cleanly
 
         log.warning("own-PR scan failed for %s: %s", config.repo, exc)
         return merged
@@ -242,7 +242,7 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
             raise
         except FixLaneBlocked as exc:
             log.info("PR #%s not mergeable yet: %s", number, exc)  # per-PR skip, scan continues
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — per-PR failure skips only this row
 
             log.warning("merge failed for #%s: %s", number, exc)
     return merged

@@ -124,6 +124,10 @@ class TestStructureRatchet:
     def test_pct_tolerance_absorbs_float_noise(self, tmp_path):
         assert self._run(tmp_path, {**self.BASE, "duplicated_lines_pct": 3.70}) == 0
 
+    def test_pct_improvement_demands_lower_baseline(self, tmp_path, capsys):
+        assert self._run(tmp_path, {**self.BASE, "duplicated_lines_pct": 3.50}) == 1
+        assert "lower tools/structure-baseline.json duplicated_lines_pct to 3.5" in capsys.readouterr().err
+
     def test_missing_or_garbage_fails(self, tmp_path):
         assert self._run(tmp_path, {"large_files": 13}) == 1
         (tmp_path / "m.json").write_text("{not json")

@@ -235,7 +235,7 @@ def run_subprocess(cmd: list[str], cwd: Path | None = None, timeout: int = 120,
             except subprocess.TimeoutExpired:
                 _close_pipes(proc)
                 out, err = empty, empty
-        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
     except BaseException:
         # SIGTERM/SystemExit/KeyboardInterrupt must still tear down the group.
         kill_group(pgid)

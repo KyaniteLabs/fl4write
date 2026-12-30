@@ -101,8 +101,8 @@ class _FixAttempt:
                       latency_s=round(time.monotonic() - self._t0, 1))
         except TelemetryCustodyError:
             raise
-        except Exception:  # noqa: BLE001 — telemetry never aborts the attempt
-            pass
+        except Exception as exc:  # noqa: BLE001 — telemetry never aborts the attempt
+            log.debug("fix_attempt telemetry emit failed: %s", type(exc).__name__)
         out: dict[str, Any] = {"status": status, "reason": reason}
         out.update(extra)
         return out
@@ -203,7 +203,7 @@ class _FixAttempt:
             return self.finish(FixStatus.ERROR, f"model output unparseable: {str(exc)[:120]}")
         except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
             raise
-        except Exception as exc:  # audit A6: network/HTTP/RuntimeError classes
+        except Exception as exc:  # noqa: BLE001 — audit A6: network/HTTP/RuntimeError classes
             # crashed whole cycles through the narrow tuple — fail-open means
             # except Exception or it isn't (LEARNINGS #25c)
             return self.finish(FixStatus.ERROR, f"model unavailable: {str(exc)[:120]}")
@@ -239,7 +239,7 @@ class _FixAttempt:
             return self._open_pr(branch, base)
         except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
             raise
-        except Exception as exc:  # contained into a result dict
+        except Exception as exc:  # noqa: BLE001 — contained into a result dict
             return self.finish(FixStatus.ERROR, str(exc)[:200])
         finally:
             # MECE round-1 (luna F1-04): token-bearing askpass helpers lived in
@@ -448,7 +448,7 @@ def _patch_from_routes(routes: list[Any], prompt: str, addendum: str) -> Any:
             break
         except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
             raise
-        except Exception as exc:  # transport OR parse failure on ONE route:
+        except Exception as exc:  # noqa: BLE001 — transport or parse failure on one route
             # the next route gets the same prompt (mirror of analyze Sol#4)
             _last = exc
             continue

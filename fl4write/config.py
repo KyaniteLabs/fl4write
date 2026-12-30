@@ -578,6 +578,8 @@ class RepoConfig(_StrictModel):
     shadow: bool = False  # True = log findings, post nothing
     gatekeeper: bool = True  # nit-filter second pass (fail-open)
     issues_enabled: bool = False  # issues-lane triage (comment-only)
+    static_checks: bool = False  # opt-in deterministic MP1-MP9 static checks
+    comorbidity_sweep: bool = False  # opt-in recursive comorbidity twin-hunting sweep
     bot_login: str = Field(default="fl4write[bot]", min_length=1)  # the account comments post AS; the
     # hijack-defense author check must match this or we reject our own
     # persistent comment and double-post (inaugural finding)
@@ -799,7 +801,7 @@ def _iter_model_fields(obj) -> Iterator[tuple[str, object]]:
             ann = args[0] if len(args) == 1 and args[0] is bool else ann
         if ann is bool:
             yield name, getattr(obj, name)
-    for name, field in obj.model_fields.items():
+    for name, _field in obj.model_fields.items():
         val = getattr(obj, name)
         if hasattr(val, "model_fields"):  # nested model
             yield from _iter_model_fields(val)
@@ -884,7 +886,7 @@ def _expand_env(value, source: str, *, allow_expand: bool = True):
 
 def load_config(path: str | Path, *, expand_env: bool = True) -> RepoConfig:
     """Fail-loud loader: config errors abort the cycle, never silently skip."""
-    raw = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+    raw = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)  # noqa: S506 — subclasses yaml.SafeLoader
     if not isinstance(raw, dict):
         raise ValueError(f"config {path!s} must be a YAML mapping, got {type(raw).__name__}")
     raw = _expand_env(raw, source=str(path), allow_expand=expand_env)

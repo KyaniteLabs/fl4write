@@ -56,13 +56,19 @@ jobs:
                   "Authorization": f"token {os.environ['CI_STATUS_TOKEN']}",
                   "User-Agent": "fl4write-mutation-guard",
               })
-              with urllib.request.urlopen(req, timeout=15) as r:
-                  statuses = json.loads(r.read())
-              for st in statuses:
-                  ctx = str(st.get("context") or "")
-                  if "mutation-score" in ctx and st.get("status") == "success":
-                      skip = "true"
-                      break
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+              with opener.open(req, timeout=15) as r:
+                  raw = r.read(1024 * 1024 + 1)
+              if len(raw) > 1024 * 1024:
+                  raise ValueError("statuses response exceeds 1 MiB cap")
+              statuses = json.loads(raw)
+              matching = [
+                  st for st in statuses
+                  if isinstance(st, dict) and "mutation-score" in str(st.get("context") or "")
+              ]
+              matching.sort(key=lambda st: int(st.get("id") or 0), reverse=True)
+              if matching and matching[0].get("status") == "success":
+                  skip = "true"
           except Exception as exc:
               print(f"mutation-guard: failing open to run mutmut ({exc})")
           print(f"mutation-guard: skip={skip}")

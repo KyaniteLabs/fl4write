@@ -76,7 +76,9 @@ PATCH_SYSTEM = (
     "and the repo's law. Reply ONLY with JSON: {\"fixed_content\": str} where "
     "fixed_content is the ENTIRE file with the fix applied. Do not add comments "
     "explaining what you did. Do not change anything except what the finding "
-    'requires. If you cannot fix it, reply {"fixed_content": null}.'
+    "requires. Preserve existing passing behavior (when patching tests, keep "
+    "preservation assertions alongside the regression check for the defect). "
+    'If you cannot fix it, reply {"fixed_content": null}.'
 )
 
 # Test subprocesses see a MINIMAL environment — model-generated patches and
@@ -160,8 +162,8 @@ def _sandbox_env_for(home: str) -> dict[str, str]:
         if _need_user_site and real_user is not None and real_user.is_dir():
             prev = out.get("PYTHONPATH")
             out["PYTHONPATH"] = str(real_user) + (os.pathsep + prev if prev else "")
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 — sandbox user-site probe never blocks
+        log.debug("user-site pytest probe skipped: %s", type(exc).__name__)
     for k in list(out):
         if any(s in k.upper() for s in _SECRET_ENV_KEYS):
             out.pop(k, None)

@@ -63,7 +63,7 @@ def read_safe_xml_root(path: Path) -> tuple[ET.Element, bytes]:
     if _DECL_RE.search(text):
         raise JUnitParseError("JUnit document declarations are unsupported")
     try:
-        return ET.fromstring(raw), raw
+        return ET.fromstring(raw), raw  # noqa: S314 — DOCTYPE/ENTITY declarations rejected above
     except ET.ParseError as exc:
         raise JUnitParseError(f"JUnit evidence unreadable: {exc}") from exc
 

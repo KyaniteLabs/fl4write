@@ -130,7 +130,7 @@ def test_screened_fixture_order_deterministic_per_configuration(tmp_path, concur
         screens = [{"flag": True}, {"flag": True}, {"flag": True}]
         deeps = [_deep(1, "alpha"), _deep(2, "beta"), _deep(3, "gamma")]
         if concurrency is None:
-            queue = [x for pair in zip(screens, deeps) for x in pair]
+            queue = [x for pair in zip(screens, deeps, strict=True) for x in pair]
         else:
             queue = screens + deeps
         fq = base / "fakes.json"
