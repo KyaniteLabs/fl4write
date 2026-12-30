@@ -27,12 +27,15 @@ jobs:
       image: python@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
     steps:
       - name: Install checkout runtime
-        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs shellcheck
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with: {persist-credentials: false}
       - name: Install editable package and pinned dev dependencies
         run: pip install -c constraints/dev.txt -e ".[dev]"
-      - name: Fast gate (ruff + mypy + parallel pytest + single-pass doc-truth)
+      - name: Shellcheck runner and CI scripts
+        shell: bash
+        run: shellcheck -S warning run-cycle.sh tools/*.sh
+      - name: Fast gate (ruff + mypy + self-dogfood + replay + parallel pytest + cov ratchet + doc-truth)
         shell: bash
         run: ./tools/ci-fast.sh
       - name: Check out the shared CI tooling

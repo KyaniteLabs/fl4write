@@ -1,0 +1,6 @@
+{
+  "replay_clean_crit_major_findings": 6,
+  "replay_recall_actionable": 1.0,
+  "static_clean_fp": 0,
+  "static_defect_recall": 1.0
+}

@@ -32,7 +32,9 @@ flock -n 9 2>>"$LOG" || {
 }
 
 if [ -z "${CODESITTER_GITHUB_TOKEN:-}" ]; then
-    export CODESITTER_GITHUB_TOKEN=$(gh auth token 2>/dev/null || true)
+    _gh_tok=$(gh auth token 2>/dev/null || true)
+    export CODESITTER_GITHUB_TOKEN="$_gh_tok"
+    unset _gh_tok
 fi
 if [ -n "${CODESITTER_GITHUB_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
     if ! gh auth status --hostname github.com >/dev/null 2>&1; then
@@ -129,13 +131,17 @@ done
 unset _cred _env_mode
 # --- end credential delivery --------------------------------------------
 if [ -z "${CODESITTER_DEEPSEEK_KEY:-}" ]; then
-    export CODESITTER_DEEPSEEK_KEY=$(_bashrc_export CODESITTER_DEEPSEEK_KEY)
+    _ds_key=$(_bashrc_export CODESITTER_DEEPSEEK_KEY)
+    export CODESITTER_DEEPSEEK_KEY="$_ds_key"
+    unset _ds_key
 fi
 # Forgejo fleet (2026-09-01, CEO-approved): same .bashrc-invisible-to-cron
 # extraction for the Forgejo bot token — inert until the key exists (empty
 # export + zero active forgejo configs = never called).
 if [ -z "${CODESITTER_FORGEJO_TOKEN:-}" ]; then
-    export CODESITTER_FORGEJO_TOKEN=$(_bashrc_export CODESITTER_FORGEJO_TOKEN)
+    _fj_tok=$(_bashrc_export CODESITTER_FORGEJO_TOKEN)
+    export CODESITTER_FORGEJO_TOKEN="$_fj_tok"
+    unset _fj_tok
 fi
 
 # Lever 3b (2026-09-27): the tracked fl4write config takes its LAN model
@@ -172,7 +178,9 @@ echo "$(date -Iseconds) custody: $CUSTODY_PROBE" >> "$LOG"
 # aborts config load fail-loud (config.py, Lever 3b) and the Forgejo repos
 # alert-fallback the cycle until the runner host's ~/.bashrc exports it.
 if [ -z "${FL4WRITE_FORGEJO_API_BASE:-}" ]; then
-    export FL4WRITE_FORGEJO_API_BASE=$(_bashrc_export FL4WRITE_FORGEJO_API_BASE)
+    _fj_base=$(_bashrc_export FL4WRITE_FORGEJO_API_BASE)
+    export FL4WRITE_FORGEJO_API_BASE="$_fj_base"
+    unset _fj_base
 fi
 if [ -z "${FL4WRITE_FORGEJO_API_BASE:-}" ]; then
     echo "$(date -Iseconds) WARN: FL4WRITE_FORGEJO_API_BASE empty after extraction — the Forgejo configs' api_base placeholder fails load-loud and those repos alert-fallback this cycle (export it in ~/.bashrc on the runner host)" >> "$LOG"

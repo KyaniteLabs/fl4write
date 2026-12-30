@@ -32,6 +32,7 @@ Policy document (JSON):
         "tools/ci-*",                       # CI gate scripts the workflows run
         "tools/verify-doc-truth.py",
         "tools/structure-*",                # Layer 6 ratchet + baseline
+        "tools/fleet-config-audit.py",      # offline fleet config & MP9 leak gate
         "constraints/**",                   # pinned CI dependency tree
         "fl4write/mergepolicy*.py",         # this classifier
         "fl4write/fixlane*.py",             # merge_own_pr, THE gate

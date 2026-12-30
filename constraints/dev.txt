@@ -1,48 +1,59 @@
 # Pinned dev/CI dependency tree (all Python >= 3.11). CI installs with: pip install -c constraints/dev.txt -e ".[dev]"
 # Regenerate after changing pyproject deps: uv pip compile pyproject.toml --extra dev --universal --python-version 3.11 --no-header -o constraints/dev.txt
-annotated-types==0.8.0
+annotated-types==0.9.0
     # via pydantic
 cffi==2.1.1 ; platform_python_implementation != 'PyPy'
     # via cryptography
 colorama==0.4.6 ; sys_platform == 'win32'
     # via pytest
-cryptography==50.0.2
+coverage==7.18.1
+    # via pytest-cov
+cryptography==51.0.1
     # via pyjwt
 execnet==2.1.2
     # via pytest-xdist
+hypothesis==6.179.0
+    # via fl4write (pyproject.toml)
 iniconfig==2.3.1
     # via pytest
 mypy==1.18.2
     # via fl4write (pyproject.toml)
 mypy-extensions==1.2.0
     # via mypy
-packaging==26.3
+packaging==26.4
     # via pytest
 pathspec==1.1.1
     # via mypy
 pluggy==1.7.0
-    # via pytest
+    # via
+    #   pytest
+    #   pytest-cov
 pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
     # via cffi
 pydantic==2.14.4
     # via fl4write (pyproject.toml)
 pydantic-core==2.50.5
     # via pydantic
-pygments==2.21.0
+pygments==2.21.1
     # via pytest
 pyjwt==2.15.1
     # via fl4write (pyproject.toml)
 pytest==9.2.0
     # via
     #   fl4write (pyproject.toml)
+    #   pytest-cov
     #   pytest-xdist
+pytest-cov==7.1.0
+    # via fl4write (pyproject.toml)
 pytest-xdist==3.8.0
     # via fl4write (pyproject.toml)
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via fl4write (pyproject.toml)
 ruff==0.16.5
     # via fl4write (pyproject.toml)
-types-pyyaml==6.0.12.20261122
+sortedcontainers==2.4.0
+    # via hypothesis
+types-pyyaml==6.0.12.20261229
     # via fl4write (pyproject.toml)
 typing-extensions==4.16.0
     # via

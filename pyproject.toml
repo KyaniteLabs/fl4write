@@ -16,7 +16,7 @@ dependencies = ["pydantic>=2.5", "pyyaml>=6", "pyjwt[crypto]>=2.8"]  # RSA signi
 # tree is verified green under this version; CI installs the same bits.
 # mypy is clean and BLOCKING in CI (tools/ci-fast.sh); pinned exact like
 # ruff so the gate does not drift with a new mypy release.
-dev = ["pytest>=8", "pytest-xdist==3.8.0", "ruff==0.16.5", "mypy==1.18.2", "types-PyYAML"]
+dev = ["pytest>=8", "pytest-xdist==3.8.0", "pytest-cov==7.1.0", "hypothesis>=6.100", "ruff==0.16.5", "mypy==1.18.2", "types-PyYAML"]
 
 [tool.ruff]
 line-length = 120

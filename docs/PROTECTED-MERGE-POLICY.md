@@ -41,6 +41,7 @@ required behaviour, not a regression.
     "tools/ci-*",
     "tools/verify-doc-truth.py",
     "tools/structure-*",
+    "tools/fleet-config-audit.py",
     "constraints/**",
     "fl4write/mergepolicy*.py",
     "fl4write/fixlane*.py",

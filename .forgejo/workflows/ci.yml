@@ -31,7 +31,7 @@ jobs:
       image: python@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
     steps:
       - name: Install checkout runtime
-        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs shellcheck
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with: {persist-credentials: false}
       # Download cache only (never installed site-packages); PRs only read, main writes.
@@ -49,9 +49,48 @@ jobs:
         run: 'echo "gate evidence: pip cache restore outcome=${{ steps.pip-cache.outcome }} hit=${{ steps.pip-cache.outputs.cache-hit }} key=${{ steps.pip-cache.outputs.cache-matched-key }}"'
       - name: Install editable package and pinned dev dependencies
         run: pip install -c constraints/dev.txt -e ".[dev]"
-      - name: Fast gate (ruff + mypy + parallel pytest + single-pass doc-truth)
+      - name: Shellcheck runner and CI scripts
+        shell: bash
+        run: shellcheck -S warning run-cycle.sh tools/*.sh
+      - name: Fast gate (ruff + mypy + self-dogfood + replay + parallel pytest + cov ratchet + doc-truth)
         shell: bash
         run: ./tools/ci-fast.sh
+      - name: Export SARIF 2.1.0 self-dogfood artifact
+        shell: bash
+        run: python3 -m fl4write.comorbidity . --format sarif --fail-on any > comorbidity.sarif
+      - name: Retain self-dogfood SARIF artifact
+        uses: https://code.forgejo.org/forgejo/upload-artifact@a8a3f3ad30e3422c9c7b888a15615d19a852ae32 # v3
+        with:
+          name: comorbidity-sarif
+          path: comorbidity.sarif
+          if-no-files-found: error
+          retention-days: 30
+      - name: Clean wheel install smoke (outside the source tree)
+        shell: bash
+        run: |
+          python3 -m pip install -q build==1.6.1
+          ./tools/ci-wheel-smoke.sh
+      - name: Audit pinned dependency tree for known CVEs
+        shell: bash
+        run: |
+          python3 -m pip install -q pip-audit==2.10.1
+          pip-audit -r constraints/dev.txt --no-deps
+      - name: Diff-scoped security mutation gate (PRs touching protected modules)
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin -- "$BASE_REF"
+          status_out="$(python3 tools/ci-diff-mutmut.py --base "origin/$BASE_REF" --check-only)"
+          echo "$status_out"
+          if echo "$status_out" | grep -q '^changed=0$'; then
+            echo "diff-mutmut: skipped (no protected security modules changed)"
+          else
+            python3 -m pip install -q mutmut==3.8.1
+            python3 tools/ci-diff-mutmut.py --base "origin/$BASE_REF"
+          fi
       - name: Check out the shared CI tooling
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
