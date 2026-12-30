@@ -72,7 +72,7 @@ def collect_new_issues(forge: ForgeAdapter, repo: str, last_number: int,
         # holds and the issues stay collectable next cycle.
         all_issues = []
         size_param = getattr(forge, "page_size_param", "per_page")
-        short_page = 50 if size_param == "limit" else 100
+        is_github = size_param == "per_page"
         try:
             for page in range(1, 11):
                 batch = forge._call(
@@ -82,7 +82,7 @@ def collect_new_issues(forge: ForgeAdapter, repo: str, last_number: int,
                 if not batch:
                     break
                 all_issues += batch
-                if len(batch) < short_page:
+                if is_github and len(batch) < 100:
                     break
             else:
                 return _IssueList(complete=False)  # ten full pages: incomplete

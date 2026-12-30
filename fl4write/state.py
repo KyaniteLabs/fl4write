@@ -18,6 +18,7 @@ Audit 2026-09-01 hardening:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -68,9 +69,14 @@ class CycleLock:
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
             os.close(fd)
             return False
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                return False
+            raise
         self._token = f"{os.getpid()} {int(time.time())} {os.urandom(6).hex()}"
         try:
             os.ftruncate(fd, 0)

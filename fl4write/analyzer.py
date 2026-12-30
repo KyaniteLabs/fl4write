@@ -36,10 +36,11 @@ import urllib.request
 from collections import Counter
 from dataclasses import dataclass
 
-from . import http_client, scrub
+from . import http_client, scrub, writeguard
 from .capabilities import RISK_SEVERITY_MAP
 from .config import ModelRoute, RepoConfig
 from .models import Finding, PullRequest, ReviewDoc
+from .telemetry import TelemetryCustodyError
 from .diff_texts import _diff_path_texts, _git_diff_path as _git_diff_path, _split_lines  # Cycle-2 leaf re-import; _git_diff_path re-exported for tests
 # Split modules (structure pass): the hostile-input envelope parser and the
 # semantic severity gates. Names are re-exported so `from fl4write.analyzer
@@ -431,6 +432,8 @@ def _sample_findings_envelope(pr: PullRequest, routes: list[ModelRoute], prompt:
         for attempt in range(max_attempts):
             try:
                 content = _call_sample(route, prompt, mode, slot=slot)
+            except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+                raise
             except Exception as exc:  # transport AND validation failures (Sol#4:
                 # parse used to happen after the loop — a bad primary never
                 # reached the fallback)
@@ -717,6 +720,8 @@ def _screen_says_skip(pr: PullRequest, diff_text: str, config: RepoConfig, mode:
                 raise ValueError(f"flag is not a boolean: {type(verdict).__name__}")
             if verdict:
                 return False  # max-aggregation short-circuit: any flagged window goes deep
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 — fall through to the deep model
         log.warning("screen failed for %s#%s (%s) — falling through to the primary model",
                     pr.repo, pr.number, scrub.inline(str(exc), 120))
@@ -725,8 +730,10 @@ def _screen_says_skip(pr: PullRequest, diff_text: str, config: RepoConfig, mode:
     try:
         from . import telemetry as _tel_screen
         _tel_screen.emit("screen_skipped", repo=pr.repo, pr=pr.number, model=route.model)
-    except Exception:  # noqa: BLE001 — telemetry never gates a review
-        pass
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
+    except Exception as exc:  # noqa: BLE001 — telemetry never gates a review
+        log.debug("screen_skipped telemetry emit failed: %s", type(exc).__name__)
     return True
 
 

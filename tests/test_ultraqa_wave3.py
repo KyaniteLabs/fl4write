@@ -288,10 +288,12 @@ class TestIssuesAndTiersWave3:
                 calls.append(path)
                 if "page=1" in path:
                     return [{"number": i} for i in range(1, 51)]
-                return [{"number": 51}]
+                if "page=2" in path:
+                    return [{"number": 51}]
+                return []
 
         res = issues.collect_new_issues(_FJ(), "KyaniteLabs/fl4write", 0)
-        assert len(calls) == 2
+        assert len(calls) == 3
         assert len(res) == 51
         assert res.complete is True
 

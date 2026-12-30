@@ -137,7 +137,7 @@ def _provider(value):
         headers["Authorization"] = "Bearer " + key
     req = urllib.request.Request(endpoint, data=json.dumps(value["payload"]).encode(),
                                  headers=headers, method="POST")
-    with urllib.request.build_opener(_NoRedirect()).open(req, timeout=180) as response:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open(req, timeout=180) as response:
         raw = response.read(MAX_RESPONSE + 1)
     if len(raw) > MAX_RESPONSE:
         raise ProxyError(code="response_too_large")
@@ -285,7 +285,7 @@ class ModelProxy:
             if (not isinstance(messages, list) or len(messages) != 2
                     or any(not isinstance(m, dict) or set(m) != {"role", "content"}
                            or m["role"] != role or not isinstance(m["content"], str)
-                           for m, role in zip(messages, ("system", "user")))):
+                           for m, role in zip(messages, ("system", "user"), strict=True))):
                 raise ProxyError("invalid model messages")
         with self.lock:
             if (self.closed or self.calls >= self.max_calls
