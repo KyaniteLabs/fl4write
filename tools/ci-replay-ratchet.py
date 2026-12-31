@@ -107,13 +107,20 @@ def compare_replay(measured: dict[str, Any], baseline: dict[str, Any]) -> list[s
         elif got > cap:
             problems.append(f"{key}: {got:.4f} > baseline {cap:.4f} — raise baseline")
     for key in ("static_clean_fp", "replay_clean_crit_major_findings",
-                "replay_clean_actionable_fp_cases", "replay_clean_critical_findings",
-                "replay_clean_cases"):
+                "replay_clean_actionable_fp_cases", "replay_clean_critical_findings"):
         got, cap = int(measured[key]), int(baseline[key])
         if got > cap:
             problems.append(f"{key}: {got} > baseline {cap} (false-positive regression)")
         elif got < cap:
             problems.append(f"{key}: {got} < baseline {cap} — lower baseline in this PR")
+    # The denominator is not a count to drive down: removing a clean case
+    # (a false-positive one especially) lowers the rate without fixing anything.
+    got, cap = int(measured["replay_clean_cases"]), int(baseline["replay_clean_cases"])
+    if got < cap:
+        problems.append(f"replay_clean_cases: {got} < baseline {cap} — the clean denominator shrank; "
+                        "that is not a reduction. Restore the cases, or edit the baseline with the reason")
+    elif got > cap:
+        problems.append(f"replay_clean_cases: {got} > baseline {cap} — clean cases added; raise the baseline")
     return problems
 
 
@@ -128,7 +135,11 @@ def absolute_target(measured: dict[str, Any], bar: float = ABSOLUTE_MAX_ACTIONAB
     is not a met target, and this line keeps the two apart."""
     cases = int(measured["replay_clean_actionable_fp_cases"])
     total = int(measured["replay_clean_cases"])
-    rate = cases / total if total else 0.0
+    if not total:
+        # no clean case, no rate: an empty denominator is unknown, never 0.000
+        return ("replay absolute target (reported, not gated): actionable false positives on clean "
+                "fixtures 0/0: UNKNOWN — no clean case measured; never read as zero")
+    rate = cases / total
     verdict = "met" if rate <= bar else "NOT MET"
     return (f"replay absolute target (reported, not gated): actionable false positives on clean "
             f"fixtures {cases}/{total} = {rate:.3f} against <= {bar:.2f}: {verdict}")

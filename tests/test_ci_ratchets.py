@@ -98,8 +98,15 @@ def test_replay_ratchet_pins_the_clean_lane_case_rate(tmp_path: Path, capsys: py
     assert "4/9 = 0.444 against <= 0.40: NOT MET" in line
     under_bar = {**measured, "replay_clean_actionable_fp_cases": 3}
     assert "3/9 = 0.333 against <= 0.40: met" in rep_r.absolute_target(under_bar)
-    assert "0/0 = 0.000 against <= 0.40: met" in rep_r.absolute_target(
-        {**measured, "replay_clean_actionable_fp_cases": 0, "replay_clean_cases": 0})
+    # an empty denominator is no measurement: it must never read as 0.000 "met"
+    empty = rep_r.absolute_target({**measured, "replay_clean_actionable_fp_cases": 0, "replay_clean_cases": 0})
+    assert "0/0: UNKNOWN" in empty and "0.000" not in empty and "met" not in empty
+    # a smaller clean denominator is not a reduction: the failure must not invite lowering it
+    shrunk = rep_r.compare_replay({**measured, "replay_clean_cases": 8}, measured)
+    assert shrunk == ["replay_clean_cases: 8 < baseline 9 — the clean denominator shrank; "
+                      "that is not a reduction. Restore the cases, or edit the baseline with the reason"]
+    assert rep_r.compare_replay({**measured, "replay_clean_actionable_fp_cases": 3}, measured) == [
+        "replay_clean_actionable_fp_cases: 3 < baseline 4 — lower baseline in this PR"]
 
     base_copy = tmp_path / "baseline.json"
     base_copy.write_text(json.dumps(baseline), encoding="utf-8")
