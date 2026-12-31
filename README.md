@@ -155,7 +155,8 @@ values never reach the repo, the crontab, or any log.
 
 Clean whole-project rounds: **0 of 3**. The exhaustive loop is merged, but no
 round has been certified and no exhaustive certification is claimed. CI on
-every push. Quality loop on issue #5; desk charter + incident history on
+every push. Quality loop on issue #5, specified in
+[docs/QUALITY-LOOP.md](docs/QUALITY-LOOP.md); desk charter + incident history on
 issue #3 and map #63.
 
 Requested behavior (CEO 2026-09-04, implemented in this draft but not certified or deployed): the **exhaustive bug-resolution

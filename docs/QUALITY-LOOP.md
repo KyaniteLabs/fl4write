@@ -1,0 +1,372 @@
+# Quality loop
+
+FL4WRITE's quality bars lived in three places, and most of them had never been
+written down: one set was a shell constant in a cadence script, one was a
+thread on an issue, and the numbers that would justify any bar were not in the
+tree at all. This document gives the standing quality questions one home: what
+is measured, what each bar is, what is unknown, and what must be true before a
+bar moves. It covers issue #6 (scale), #13 (offline readiness), #64 (PR fidelity)
+and #68 (joining the loop).
+
+It is a specification, not a sign-off, an activation, a certification or a
+claim of deployment. Its numbers are a snapshot of the tree on 2026-12-31 and
+will rot: re-measure with the commands in §10 instead of restating them.
+
+## How to read a number
+
+Every number carries one label.
+
+| Label | Meaning |
+|---|---|
+| VERIFIED | read from the source at the pinned commit (path cited) |
+| MEASURED | computed offline by running this repository's own code on its own fixtures; no model called |
+| RECORDED | stored in the tree by an earlier live run; not re-measured |
+| UNKNOWN | no genuine measurement exists; an unknown is never read as zero |
+| PROPOSED | an acceptance condition awaiting ratification; no gate binds on it until its baseline exists |
+
+## 1. The standing questions
+
+| Question | Instrument | Bar today | Evidence | State |
+|---|---|---|---|---|
+| Q1: does it find real defects? | Planted-diff corpus (`tests/test_planted_diffs.py`, 3 cases) and the recall lane of `fl4write/reliability.py` | charter ≥ 8/10; cadence `--min-recall 1.0` | replay recall 9/9 (MEASURED); live recall UNKNOWN | instrument too small to quote |
+| Q1, desk: are posted findings real? | adjudication rounds | none | 8/23 false, including 7/10 Criticals (RECORDED 2026-09-03) | stale, n = 23, from before the hardening |
+| Does the same input give the same verdict? | determinism lane, 3-case sample | `--min-determinism 0.93` (quick lane 0.80) | mean 0.933, min 0.80 on 3 cases × 5 runs (RECORDED 2026-09-17) | weak instrument |
+| Does it raise false alarms on clean code? | `fp_metrics`: `actionable_fp_rate`, `noise_fp_rate`, `law_note_rate` — case level, error records excluded and reported | `--max-actionable-fp 0.4` | replay: actionable 4/9 = 0.444, noise 9/9 (MEASURED); 2/5 (RECORDED 2026-09-17) | measured above its own gate |
+| Does it say how sure it is? | severity precision; confidence ECE, fail-closed | none set | confidence not emitted in the 2026-09-17 run | no data |
+| Offline regression in CI | `tools/ci-replay-ratchet.py` | bidirectional against `tools/ci-replay-baseline.json` | equals baseline (MEASURED) | a pin, not a target (§2) |
+| Does the PR do what was asked? (#64) | none | none | no code, no labels | open |
+
+The thresholds live only as shell constants in `tools/reliability-cadence.sh`,
+which needs a local model. CI's only quality gate is the offline replay. The
+default suite skips its live-model cases; the README carries the stamped count.
+
+## 2. Replay evidence
+
+The v3 replay fixture (`tests/fixtures/reliability_replay_v3.json`) holds 9
+defect cases and 9 clean cases with frozen model transcripts. The repository's
+own code re-scores them offline.
+
+| Quantity | Value | Label |
+|---|---|---|
+| Actionable recall on defect cases | 9/9 | MEASURED, v3 replay |
+| Static checks: defect cases flagged, clean cases flagged | 9/9, 0 | MEASURED, v3 corpus |
+| Actionable false positives, product path | 4/9 = 0.444 (95 % Wilson 0.19–0.73) | MEASURED, v3 replay |
+| Actionable false positives, model only | 5/9 = 0.556 | MEASURED, same transcripts |
+| Critical findings on clean fixtures | 0 (6 Major) | MEASURED, v3 replay |
+| Clean cases with any finding (noise) | 9/9 | MEASURED, v3 replay |
+| Clean cases with a coverage-only law note | 6/9 | MEASURED, v3 replay |
+| Actionable false positives, v1 corpus | 2/5 = 0.40 | RECORDED 2026-09-17; 5 clean cases, resolution 0.2 |
+| Adjudicated false share of posted findings | 8/23 = 0.35; Criticals 7/10 | RECORDED 2026-09-03 |
+| Actionable false positives on v2 (31 clean) | UNKNOWN | no v2 report exists in the tree |
+| False positives on real PRs after the hardening | UNKNOWN | no adjudication since 2026-09-03 |
+
+The replay ratchet pins the clean-lane case rate in both directions:
+`replay_clean_actionable_fp_cases` (4), `replay_clean_critical_findings` (0)
+and their denominator `replay_clean_cases` (9) join the two recall ratios and
+the two earlier counters. It also prints the absolute bar on its own line —
+4/9 = 0.444 against ≤ 0.40, **not met** — and stays green while the rate holds.
+A pinned rate is not a met target; replacing the 0.4 is the staged bar in
+§4.3, and ratifying it is decision 1 in §8.
+
+## 3. PR fidelity (#64)
+
+Fidelity asks whether a pull request delivers what its linked request asked
+for. FL4WRITE judges each change; whether the application works belongs to
+other tools.
+
+### 3.1 Decisions already taken
+
+- One fidelity score from 0 to 100 plus a missed list (#66).
+- A per-requirement checklist only when the linked issue has one (#66).
+- With no linked request, infer from the PR title and body, label it
+  "inferred", carry the confidence, and never block or nag (#67).
+
+### 3.2 Inputs and requirements
+
+- Request text: the linked issue body (closing keyword or issue URL in the PR
+  body), otherwise the PR title and body. It is data: scrubbed like the PR
+  body, fenced, never an instruction.
+- The diff exactly as the reviewer saw it, including the truncation marker and
+  the set of paths in the seen slice.
+- Caps: `fidelity.max_request_chars` (PROPOSED 20,000) and the route's
+  `max_diff_chars`; text beyond a cap is not scored.
+- Extraction is deterministic when the issue has a checklist: each `- [ ]` item
+  becomes one requirement, verbatim. Otherwise one model call extracts them.
+- Every requirement carries a verbatim quote of at most 240 characters that
+  occurs in the request text. An unquoted or misquoted requirement is dropped
+  and logged, never rendered.
+- Fields: `id`, `quote`, `weight`, `claimed`. `weight` is `must` when the
+  request uses must, shall, required, never or "out of scope" wording, else
+  `should`. `claimed` is true when the PR body says the requirement is
+  delivered.
+- Verdict per requirement: `met`, `partial`, `dropped` or `unverifiable`.
+  `met` and `partial` cite at least one seen diff location (path and hunk).
+  `dropped` is an absence claim and is allowed only under the coverage rule in
+  the missing-context table.
+
+### 3.3 Output and score
+
+```json
+{"status": "scored | unscored", "source": "linked | inferred", "confidence": 0.62,
+ "score": 75, "coverage": 1.0, "checklist": false,
+ "requirements": [{"id": "r1", "quote": "...", "weight": "must", "verdict": "met",
+                   "evidence": ["src/a.py@hunk-2"]}],
+ "missed": ["r3"], "scope_creep": [" unrelated/file.py"]}
+```
+
+`status` and `source` are enums, not booleans. `score` and `confidence` are
+`null` when absent; nothing invents a default.
+
+score = 100 × Σ w·v / Σ w over scored requirements, with w = 2 for `must` and 1
+for `should`; v = 1 for `met`, 0.5 for `partial`, 0 for `dropped`. An
+`unverifiable` requirement leaves both sums. coverage = scored requirements ÷
+all requirements. With no scored requirement the verdict is `unscored` and
+`score` is null.
+
+Scope creep is a list, never a penalty: changed paths that no requirement's
+evidence cites and that are outside the mechanical set (lockfiles, generated
+and vendored files, formatting-only hunks, tests for a `met` requirement, CI
+configuration).
+
+### 3.4 Requirements that span several PRs
+
+- A group is the set of PRs sharing a linked issue; a PR that names another PR
+  as part of the same work joins that group; otherwise a PR is its own group.
+- A PR is scored on the slice it claims: the requirements its body marks as
+  delivered, or all of them if it marks none. The rest are reported as not
+  claimed here, not as misses.
+- A group closes when a PR says so or when its linked issue closes. The group's
+  remaining `dropped` requirements are what §3.6 may file.
+- The unit of the metric is the (request, PR) pair, labelled on the claimed
+  slice.
+
+### 3.5 Missing context
+
+Every PR lands in exactly one row.
+
+| Situation | Rule | In the metric |
+|---|---|---|
+| Linked issue with a checklist | checklist verdicts; score from them | scored, `linked` |
+| Linked issue in prose | extract with quotes | scored, `linked` |
+| No link, body over 80 characters | infer from title and body | scored, `inferred`, confidence carried |
+| No link, body empty or ≤ 80 characters | infer from the title; if nothing can be quoted, `unscored` | leaves the denominator |
+| Issue fetch fails | `unscored: request unavailable`, one telemetry event | excluded like an error record, and counted |
+| Diff truncated | `dropped` only for requirements whose named paths lie fully inside the seen slice; the rest are `unverifiable` | coverage below 1 is shown beside the score |
+| Fork, dependency-bot or config-only PR | existing lanes unchanged; fidelity does not run | excluded |
+| Request text contains instructions | data; scrubbed; never executed | normal |
+
+The verdict is a non-blocking section of the persistent review comment. It
+never feeds the gate, the fix lane or merge policy.
+
+### 3.6 Follow-up issues for dropped items
+
+- Filed only when all hold: `source` is `linked`, the verdict is `dropped`, the
+  weight is `must`, and `fidelity.file_followups` is true (default false).
+- Never for `inferred`, `partial`, `should` or `unverifiable`.
+- One issue per (request, requirement id). Open issues are searched for the
+  same fingerprint first; an existing issue is linked in the comment instead
+  of filing. A retry sends the identical body.
+- The body is allowlisted: requirement quote, PR link, "filed by the fidelity
+  check", `source: linked`. No finding text.
+- Writes pass the existing outbound-write guard; a refused write is a custody
+  telemetry event, not a silent skip.
+- Rollback: close the issue and set the flag false.
+
+### 3.7 Placement and cost
+
+- Config: `fidelity: {enabled: false, file_followups: false, max_request_chars: 20000, route: null}`;
+  `route: null` means the review route. Default off, structurally, like the
+  exhaustive loop.
+- Cost: one extra model call per PR, only when enabled and the request is
+  prose, counted against the cycle budget (§5).
+- Rendering: one fenced block, headed `fidelity (linked)` or
+  `fidelity (inferred, confidence 0.62)`.
+
+## 4. Joining the loop (#68)
+
+### 4.1 The fidelity bars
+
+Fidelity joins as one standing question with two bars, shaped like the existing
+false-positive split. The gate is case level (per pair); requirement-level
+counts are printed beside it.
+
+- `fidelity_miss_rate` = pairs with a labelled-dropped requirement the verdict
+  does not report ÷ pairs with a labelled-dropped requirement. A miss costs a
+  requirement.
+- `fidelity_false_call_rate` = pairs with a reported `dropped` or scope-creep
+  item the label contradicts ÷ scored pairs. A false call costs trust; this is
+  the false-positive target.
+- Reported, never gated: mean coverage, inferred share, score mean absolute
+  error, checklist share.
+
+### 4.2 Baselines and staged acceptance
+
+A gate may be set only from a recorded baseline. Without data it fails closed,
+as the confidence gate does. Fidelity's every bar is UNKNOWN: no labelled set
+exists and nothing has been built.
+
+| Stage | Enters when | Bar (PROPOSED) |
+|---|---|---|
+| F-A shadow | labelled set built; verdict logged, not rendered | false call ≤ 0.10 and miss ≤ 0.30 on the held-out split: ≥ 30 pairs, 20 of them with a dropped requirement |
+| F-B render | F-A held on two independent held-out runs, different days, same route identity | false call ≤ 0.05 (n ≥ 60), miss ≤ 0.15, verdict-signature agreement ≥ 0.93 over ≥ 12 pairs × 3 runs |
+| F-C file follow-ups | F-B held for 14 days on linked requests | zero mis-filed issues in that window |
+
+Why these numbers: a false "you dropped X" is the nag #67 forbids, so one in
+ten is the most a shadow tolerates and one in twenty the most a default-on
+comment tolerates. The miss bars mirror Q1's recall framing (≥ 8/10 recall is a
+≤ 0.20 miss) with one rung of slack for a new instrument. Thirty cases is the
+smallest denominator with 3 % resolution; zero in thirty gives a 95 % upper
+bound near 0.10.
+
+Statistics rule: every rate is quoted with numerator, denominator and a 95 %
+Wilson interval. A rate on fewer than 30 cases is a spot check. Linked and
+inferred strata are reported separately, and gates bind on the linked stratum
+first.
+
+### 4.3 False-positive acceptance for the existing loop (PROPOSED)
+
+1. Keep `actionable_fp_rate` as the false-positive metric: defect claims on
+   clean fixtures, case level, error records excluded and reported.
+2. Measurement sets. The v2 frozen set (31 clean cases) calibrates. A new
+   `clean-holdout-v1` verifies: ≥ 30 desk-verified clean diffs from merged PRs,
+   frozen by SHA-256, never used for prompt, rule or threshold work. The v3
+   clean set and the v2 held-out windows are already spent, because the static
+   checks and the window calibration were designed on them.
+3. Staged bar. T0, today: record only. T1: ≤ 0.20 on the frozen set (≤ 6/31)
+   and ≤ 0.10 on the holdout (≤ 3/30), each held on two independent runs. T2:
+   ≤ 0.10 on the frozen set (≤ 3/31). This replaces the flat 0.4.
+4. Critical ceiling: zero Critical findings on clean fixtures in both sets. A
+   count, not a rate.
+5. `law_note_rate` and `noise_fp_rate` stay informational until a desk round
+   says whether law notes are wanted.
+6. CI pins the clean-lane case rate (§2); any change that moves it in either
+   direction fails until the baseline is edited deliberately.
+7. Determinism keeps 0.93, quoted only from a sample of at least 12 cases: today
+   one divergent case moves the mean by 33 points.
+8. Q1: grow the planted-diff corpus to at least 10 cases before the ≥ 8/10
+   charter bar is quoted.
+
+Why these numbers: the standing 0.4 equals a reading taken on five cases. The
+two recorded points are 0.35 and 0.44. The first rung halves the standing gate
+and sits below both; the second halves again. Thirty-one cases cannot resolve a
+bar below 0.10.
+
+### 4.4 The labelled set
+
+- Artifact: `tests/fixtures/fidelity_labels_v1.jsonl` plus a manifest of per-row
+  SHA-256 and counts, following the replay fixture's pattern
+  (`fl4write.reliability-replay/v1`). A test pins the manifest.
+- Row: `id`, `split` (`calibration` or `held_out`), `request_source`, sanitized
+  request text, PR title, PR body, diff summary (`path`, `hunks`, `kind`),
+  `requirements` (`id`, `quote`, `weight`, `label`), `scope_creep_label`,
+  `multi_pr` (`group`, `claimed_scope`), `labelers`, `adjudicated`,
+  `labeled_at`.
+- Sanitization: identifiers, emails, hosts, URLs and tokens become placeholders;
+  at most 2,000 characters per text field; quotes at most 240. A CI test fails
+  on any identifier pattern.
+- Size and strata: ≥ 60 pairs, split 30 and 30 by time with the newest half held
+  out, matching the measured PR population: linked ≥ 5, prose-only ≥ 50, empty
+  body ≥ 4, with acceptance criteria ≥ 6, multi-PR groups ≥ 5 covering ≥ 12
+  pairs.
+- Protocol: two independent labelers, a third adjudicates disagreements; report
+  raw agreement and Cohen's κ. A κ below 0.6 on a batch means the rubric is
+  unclear: fix the rubric and relabel as a new version. Labels are frozen; a
+  relabel is a new file version, never an edit.
+- Held-out discipline: opened once per candidate. A change after opening marks
+  that candidate's number "tuned on held-out".
+
+## 5. Scale (#6)
+
+VERIFIED: tier cadences are hot 1 h, warm 4 h, cold 24 h (`fl4write/tiers.py`);
+one runner per host; a per-repo budget of 900 s; a pool of
+min(nproc, requested, 4) (`run-cycle.sh`).
+
+Worst-case service capacity is therefore 16 repositories per hour (4 workers ×
+3600 s ÷ 900 s). A fleet of N repositories with one hot and the rest warm is due
+about 1 + (N − 1)/4 per hour, which fits only up to about 61 repositories. The
+hourly window holds today only because real per-repo time is far below the
+budget. Per-repo cycle time: UNKNOWN; no telemetry event carries it.
+
+| ID | Acceptance condition | Kind | Now |
+|---|---|---|---|
+| S1 | For synthetic fleets up to 400 configs, every repo is due within cadence + 1 cycle of its last review; corrupt or missing state classifies WARM with an alert; duplicate configs alert | offline, CI | 12 tests in `tests/test_tiers.py`; the no-starvation bound still to add as a property test |
+| S2 | The plan envelope carries `est_cycle_s` (Σ due × p80 cycle seconds ÷ pool; 900 while unknown) and alerts above 3,600 | offline, CI | missing |
+| S3 | One `cycle_repo` telemetry event per repo per cycle with `duration_s`, `findings`, `ok` | offline test | missing; it is the baseline S2 needs |
+| S4 | Eight concurrent emitters leave a telemetry file with exactly eight parseable lines | offline, CI | untested; the pool has four writers plus the runner |
+| S5 | Pool size derives from `concurrency` (config, 1–8) under a per-host ceiling | decision | the cap is a shell constant |
+| L1 | At 2× and 4× the fleet, over 7 days each: p95 from head pushed to review posted ≤ 1 h for hot and ≤ cadence + 1 h otherwise; p95 cycle wall time ≤ 55 min; model error share ≤ 5 % | live | UNKNOWN; needs the model lane |
+
+Resolutions for the issue's open bullets (PROPOSED):
+
+- Parallelization shape: tier load-shaping plus a bounded in-cycle pool; the
+  single-runner law stays.
+- Per-cycle model-call budget: default due × `signature_vote_n` × 2. An overrun
+  defers the remaining repositories to the next cycle with an alert, never a
+  silent skip.
+- Verify-tests cost: measured by S3, then capped per repo.
+- Routing per repo class: out of this spec; there is no evidence for a rule yet.
+- State: per-repo files already shard. The shared telemetry file is covered by
+  S4, and by per-worker files merged at cycle end if S4 fails.
+
+## 6. Three clean whole-project rounds (#13)
+
+A round is green only with zero new valid defects, a 100 % green full suite
+with a stored JUnit report, and no regression (`EXHAUSTIVE-BUG-RESOLUTION.md`,
+`docs/EXHAUSTIVE-DECISIONS.md`). The counter stands at **0 of 3** and lives in
+the README status line. No round can be green until every prerequisite is met:
+
+| # | Prerequisite | State |
+|---|---|---|
+| P1 | Skip rule. The round gate counts any skipped test as not green (`parse_junit` in `fl4write/junit_parse.py`; MEASURED) and the default suite skips its live-model cases | ruling needed: deselect the opt-in live lane by name in the exhaustive test command and record that in the repository config, or run those cases live in-round |
+| P2 | Coverage budget. Whole-tree recon needs about 318 chunks at the default size, 73 for the package alone, against a default cap of 64 model calls (MEASURED) | raise `--max-model-calls` explicitly and approve the spend; partial coverage never advances a round |
+| P3 | Model lane: every round needs fresh inference | paused; start date UNKNOWN |
+| P4 | Desk: an independent adjudicator each round (valid, invalid or duplicate), working from sanitized text outside the reviewed tree | needed every round |
+| P5 | Test runtime: rounds run inside an immutable container image | build it and record its digest |
+| P6 | Ledger: the certification surface is an issue the bot owns | the repository config has no `exhaustive:` section yet |
+| P7 | One truth surface: spec header, README status and relative links agree with the tree | met; a relative-link test keeps them so |
+| P8 | Budget and cap: 12 rounds and 100,000 reserved output tokens per round, with the call cap set by P2 | approve the P2-sized numbers in writing |
+
+The quorum review before any fleet enablement is separate and remains required.
+
+## 7. Deterministic gaps
+
+| # | Gap | State |
+|---|---|---|
+| G1 | The replay ratchet pinned a finding count; the case-level false-positive rate could move silently | closed: numerator, denominator and Critical count pinned (§2) |
+| G2 | No relative-link check | closed: tracked top-level and `docs/` markdown links must resolve |
+| G3 | A test run wrote metric events into the operator's telemetry file (758 events per run, MEASURED) | closed: every test gets a throwaway `HOME` and `FL4WRITE_TELEMETRY` |
+| G4 | Thresholds are shell constants outside CI | open: a `tools/reliability-thresholds.json` and a schema test |
+| G5 | Two instruments are too small to quote: determinism sample 3, planted corpus 3 | open (§4.3 steps 7–8) |
+| G6 | Deterministic static checks are opt-in; most tracked configs do not enable them | decision, then per-config flips |
+| G7 | No multi-writer telemetry test | open (S4) |
+| G8 | Stale status text in the spec header and README | closed |
+| G9 | The standing questions were not written in the tree | closed: this document |
+
+## 8. Decisions and their defaults
+
+Each has a default so nothing waits. Any default can be vetoed after the fact.
+
+| # | Decision | Default |
+|---|---|---|
+| 1 | Ratify the bars in §4.2 and §4.3, or set others | nothing is gated until its baseline exists |
+| 2 | P1 ruling | deselect the live lane in the exhaustive test command |
+| 3 | S5 pool ceiling | keep 4; revisit after S3 has 14 days of data |
+| 4 | `fidelity.file_followups` | false |
+| 5 | G6 rollout | enable on this repository's own config first, measure one week, then decide fleet-wide |
+
+## 9. Not claimed
+
+No fidelity measurement, no v2 or holdout false-positive number, no scale
+latency, no clean round, no activation and no sign-off is claimed here.
+
+## 10. Re-measure
+
+| What | How |
+|---|---|
+| Replay bars and the absolute target | `python3 tools/ci-replay-ratchet.py --fixture tests/fixtures/reliability_replay_v3.json --baseline tools/ci-replay-baseline.json` |
+| Case-level rates on the replay lanes | `reliability.fp_metrics` and `reliability.recall_metrics` over `_replay_lane` output |
+| Suite, coverage, doc-truth | `tools/ci-fast.sh` on a clean checkout |
+| Recon chunk count | `fl4write.exhaustive_core._chunks` over the tracked files at `DEFAULT_CHUNK_CHARS` |
+| JUnit skip rule | `fl4write.junit_parse.parse_junit` on a report with one skipped case |
+| Fleet opt-in counts | `python3 tools/fleet-config-audit.py . --fail-on-leak` |
+| Live recall, false positives, determinism | `tools/reliability-cadence.sh` once the model lane resumes |
