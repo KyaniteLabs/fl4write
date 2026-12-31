@@ -88,19 +88,45 @@ def test_every_critical_function_lives_in_a_protected_file(name):
             f"policy does not cover; extend docs/PROTECTED-MERGE-POLICY.md + the deployed policy")
 
 
+def _repo_workflows() -> list[tuple[str, dict]]:
+    paths = sorted((ROOT / ".forgejo" / "workflows").glob("*.yml")) + \
+        sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+    return [(path.name, yaml.safe_load(path.read_text(encoding="utf-8"))) for path in paths]
+
+
+def _workflow_run_text(workflows: list[tuple[str, dict]]) -> str:
+    """``run:`` text of every step in ``workflows`` (``(file name, parsed
+    YAML)`` pairs). A job that only calls a reusable workflow (``uses:``) has
+    no steps of its own and contributes nothing."""
+    run_text = ""
+    for _name, data in workflows:
+        for job in data["jobs"].values():
+            run_text += "\n".join(str(s.get("run", "")) for s in job.get("steps") or ())
+    return run_text
+
+
+_SCRIPT_RE = re.compile(r"(?:\./)?(tools/[\w./-]+)")
+
+
 def test_ci_scripts_the_workflows_run_are_protected():
     pats = _documented_patterns()
-    run_text = ""
-    for wf in sorted((ROOT / ".forgejo" / "workflows").glob("*.yml")) + \
-            sorted((ROOT / ".github" / "workflows").glob("*.yml")):
-        for job in yaml.safe_load(wf.read_text(encoding="utf-8"))["jobs"].values():
-            run_text += "\n".join(str(s.get("run", "")) for s in job["steps"])
-    scripts = set(re.findall(r"(?:\./)?(tools/[\w./-]+)", run_text))
+    scripts = set(_SCRIPT_RE.findall(_workflow_run_text(_repo_workflows())))
     assert scripts, "no tools/ scripts found in workflows"
     for script in sorted(scripts):
         assert _covered(script, pats), f"workflow-executed {script} is not protected"
     for extra in ("tools/structure-baseline.json", "constraints/dev.txt"):
         assert _covered(extra, pats), extra
+
+
+def test_reusable_workflow_job_without_steps_contributes_no_scripts():
+    """A caller of an org-wide reusable gate adds a job that is only
+    ``uses:``. The coverage walk must skip it and keep reading the steps of
+    the jobs that have them."""
+    calls_gate = {"jobs": {"claims": {"uses": "owner/repo/.forgejo/workflows/gate.yml@0123456789abcdef",
+                                      "with": {"offline": True}}}}
+    assert _workflow_run_text([("inline.yml", calls_gate)]) == ""
+    beside = {"jobs": {**calls_gate["jobs"], "test": {"steps": [{"run": "./tools/ci-fast.sh"}]}}}
+    assert set(_SCRIPT_RE.findall(_workflow_run_text([("inline.yml", beside)]))) == {"tools/ci-fast.sh"}
 
 
 def test_module_patterns_are_prefix_globs():

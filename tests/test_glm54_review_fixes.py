@@ -60,22 +60,53 @@ def _cfg() -> config.RepoConfig:
     })
 
 
-def test_m1_all_workflow_and_shell_python_heredocs_parse_cleanly() -> None:
-    heredoc_re = re.compile(r"python3\s+-\s*<<['\"]?PY['\"]?\n(.*?)\n[ \t]*PY(?:\n|$)", re.S)
+_HEREDOC_RE = re.compile(r"python3\s+-\s*<<['\"]?PY['\"]?\n(.*?)\n[ \t]*PY(?:\n|$)", re.S)
+
+
+def _repo_workflows() -> list[tuple[str, dict]]:
+    paths = sorted((ROOT / ".forgejo/workflows").glob("*.yml")) + sorted((ROOT / ".github/workflows").glob("*.yml"))
+    return [(path.name, yaml.safe_load(path.read_text(encoding="utf-8"))) for path in paths]
+
+
+def _count_workflow_heredocs(workflows: list[tuple[str, dict]]) -> int:
+    """Parse every ``python3 - <<PY`` heredoc in the steps of ``workflows``
+    (``(file name, parsed YAML)`` pairs) and return how many were parsed. A
+    job that only calls a reusable workflow (``uses:``) has no steps of its
+    own, so there is nothing of its own to read."""
     checked = 0
-    for wf_path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")) + sorted((ROOT / ".github/workflows").glob("*.yml")):
-        data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    for wf_name, data in workflows:
         for job in data["jobs"].values():
-            for step in job["steps"]:
+            for step in job.get("steps") or ():
                 run_text = str(step.get("run") or "")
-                for match in heredoc_re.finditer(run_text):
-                    ast.parse(match.group(1), filename=f"{wf_path.name}:{step.get('name')}")
+                for match in _HEREDOC_RE.finditer(run_text):
+                    ast.parse(match.group(1), filename=f"{wf_name}:{step.get('name')}")
                     checked += 1
+    return checked
+
+
+def test_m1_all_workflow_and_shell_python_heredocs_parse_cleanly() -> None:
+    checked = _count_workflow_heredocs(_repo_workflows())
     for sh_path in sorted((ROOT / "tools").glob("*.sh")):
-        for match in heredoc_re.finditer(sh_path.read_text(encoding="utf-8")):
+        for match in _HEREDOC_RE.finditer(sh_path.read_text(encoding="utf-8")):
             ast.parse(match.group(1), filename=sh_path.name)
             checked += 1
     assert checked >= 2
+
+
+def test_m1_reusable_workflow_job_without_steps_is_skipped_not_a_crash() -> None:
+    """A caller of an org-wide reusable gate adds a job that is only
+    ``uses:``. The lint must read the steps of the jobs that have them and
+    still refuse a broken heredoc there."""
+    calls_gate = {"jobs": {"claims": {"uses": "owner/repo/.forgejo/workflows/gate.yml@0123456789abcdef",
+                                      "with": {"offline": True}}}}
+    assert _count_workflow_heredocs([("inline.yml", calls_gate)]) == 0
+    beside = {"jobs": {**calls_gate["jobs"], "test": {"steps": [
+        {"name": "fine", "run": "python3 - <<'PY'\n1 + 1\nPY\n"},
+        {"name": "broken", "run": "python3 - <<'PY'\ndef (:\nPY\n"}]}}}
+    with pytest.raises(SyntaxError):
+        _count_workflow_heredocs([("inline.yml", beside)])
+    fine_only = {"jobs": {**calls_gate["jobs"], "test": {"steps": [beside["jobs"]["test"]["steps"][0]]}}}
+    assert _count_workflow_heredocs([("inline.yml", fine_only)]) == 1
 
 
 def test_m2_coverage_ratchet_fails_closed_on_missing_diff_base(tmp_path: Path) -> None:
