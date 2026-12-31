@@ -149,7 +149,7 @@ Every PR lands in exactly one row.
 | Linked issue with a checklist | checklist verdicts; score from them | scored, `linked` |
 | Linked issue in prose | extract with quotes | scored, `linked` |
 | No link, body over 80 characters | infer from title and body | scored, `inferred`, confidence carried |
-| No link, body empty or ≤ 80 characters | infer from the title; if nothing can be quoted, `unscored` | leaves the denominator |
+| No link, body empty or ≤ 80 characters | infer from the title; if nothing can be quoted, `unscored` | an abstention: counted, never dropped from the miss denominator (§4.1) |
 | Issue fetch fails | `unscored: request unavailable`, one telemetry event | excluded like an error record, and counted |
 | Diff truncated | `dropped` only for requirements whose named paths lie fully inside the seen slice; the rest are `unverifiable` | coverage below 1 is shown beside the score |
 | Fork, dependency-bot or config-only PR | existing lanes unchanged; fidelity does not run | excluded |
@@ -191,13 +191,19 @@ false-positive split. The gate is case level (per pair); requirement-level
 counts are printed beside it.
 
 - `fidelity_miss_rate` = pairs with a labelled-dropped requirement the verdict
-  does not report ÷ pairs with a labelled-dropped requirement. A miss costs a
-  requirement.
+  does not report ÷ every pair issued with a labelled-dropped requirement,
+  abstentions included. A miss costs a requirement.
 - `fidelity_false_call_rate` = pairs with a reported `dropped` or scope-creep
   item the label contradicts ÷ scored pairs. A false call costs trust; this is
   the false-positive target.
-- Reported, never gated: mean coverage, inferred share, score mean absolute
-  error, checklist share.
+- One locked denominator. Every pair the lane is issued in a split is counted
+  once — linked and inferred requests alike, whatever their weight, none
+  withdrawn — and the counts reconcile: issued = scored + abstentions + error
+  records. An abstention (`unscored`) is never dropped: on a pair with a
+  labelled-dropped requirement it is a miss, so abstaining cannot shrink a
+  denominator and hide one. Absolute counts are printed beside every rate.
+- Reported, never gated: mean coverage, inferred share, abstention share
+  (`unscored` ÷ issued pairs), score mean absolute error, checklist share.
 
 ### 4.2 Baselines and staged acceptance
 
@@ -268,10 +274,16 @@ bar below 0.10.
   out, matching the measured PR population: linked ≥ 5, prose-only ≥ 50, empty
   body ≥ 4, with acceptance criteria ≥ 6, multi-PR groups ≥ 5 covering ≥ 12
   pairs.
+- Eligibility and sampling, fixed before labelling: which (request, PR) pairs
+  may enter (time window, repositories, exclusion reasons) and the draw that
+  fills each stratum are written into the manifest first, and the pairs are
+  drawn by that rule — the 20 dropped-requirement pairs of F-A are not
+  hand-picked. A changed rule is a new file version.
 - Protocol: two independent labelers, a third adjudicates disagreements; report
   raw agreement and Cohen's κ. A κ below 0.6 on a batch means the rubric is
-  unclear: fix the rubric and relabel as a new version. Labels are frozen; a
-  relabel is a new file version, never an edit.
+  unclear: fix the rubric and relabel as a new version. Eligibility, sampling
+  and labels are frozen before the held-out split is first opened; a relabel is
+  a new file version, never an edit.
 - Held-out discipline: opened once per candidate. A change after opening marks
   that candidate's number "tuned on held-out".
 
