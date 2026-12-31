@@ -78,6 +78,7 @@ def measure_replay(fixture: dict[str, Any]) -> dict[str, Any]:
     recall_recs = _replay_lane(fixture["recall"], cases_by_id, cfg)
     clean_recs = _replay_lane(fixture["clean"], cases_by_id, cfg)
     rm = reliability.recall_metrics(recall_recs)
+    fp = reliability.fp_metrics(clean_recs)
     crit_major_fp = sum(
         1 for rec in clean_recs for f in rec["findings"] if f.get("severity") in ("Critical", "Major")
     )
@@ -86,6 +87,13 @@ def measure_replay(fixture: dict[str, Any]) -> dict[str, Any]:
         "static_clean_fp": clean_fp,
         "replay_recall_actionable": round(float(rm["recall_actionable"]), 4),
         "replay_clean_crit_major_findings": crit_major_fp,
+        # Case level, from the same fp_metrics the cadence report gates on:
+        # the numerator, its denominator, and Critical findings as a count.
+        "replay_clean_actionable_fp_cases": round(fp["actionable_fp_rate"] * fp["clean_cases"]),
+        "replay_clean_critical_findings": sum(
+            1 for rec in clean_recs for f in rec["findings"] if f.get("severity") == "Critical"
+        ),
+        "replay_clean_cases": fp["clean_cases"],
     }
 
 
@@ -98,13 +106,32 @@ def compare_replay(measured: dict[str, Any], baseline: dict[str, Any]) -> list[s
             problems.append(f"{key}: {got:.4f} < baseline {cap:.4f} (recall regression)")
         elif got > cap:
             problems.append(f"{key}: {got:.4f} > baseline {cap:.4f} — raise baseline")
-    for key in ("static_clean_fp", "replay_clean_crit_major_findings"):
+    for key in ("static_clean_fp", "replay_clean_crit_major_findings",
+                "replay_clean_actionable_fp_cases", "replay_clean_critical_findings",
+                "replay_clean_cases"):
         got, cap = int(measured[key]), int(baseline[key])
         if got > cap:
             problems.append(f"{key}: {got} > baseline {cap} (false-positive regression)")
         elif got < cap:
             problems.append(f"{key}: {got} < baseline {cap} — lower baseline in this PR")
     return problems
+
+
+# The standing absolute bar for actionable false positives on clean fixtures.
+# tools/reliability-cadence.sh passes the same number to the live report.
+ABSOLUTE_MAX_ACTIONABLE_FP = 0.4
+
+
+def absolute_target(measured: dict[str, Any], bar: float = ABSOLUTE_MAX_ACTIONABLE_FP) -> str:
+    """One line saying whether the replay meets the absolute bar. The ratchet
+    pins the clean-lane case rate so it cannot move unnoticed; a pinned rate
+    is not a met target, and this line keeps the two apart."""
+    cases = int(measured["replay_clean_actionable_fp_cases"])
+    total = int(measured["replay_clean_cases"])
+    rate = cases / total if total else 0.0
+    verdict = "met" if rate <= bar else "NOT MET"
+    return (f"replay absolute target (reported, not gated): actionable false positives on clean "
+            f"fixtures {cases}/{total} = {rate:.3f} against <= {bar:.2f}: {verdict}")
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -145,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"replay ratchet FAIL: unreadable baseline: {exc}", file=sys.stderr)
         return 1
     problems = compare_replay(measured, baseline)
+    print(absolute_target(measured))
     if problems:
         for msg in problems:
             print(f"replay ratchet FAIL: {msg}", file=sys.stderr)

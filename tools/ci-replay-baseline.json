@@ -1,5 +1,8 @@
 {
+  "replay_clean_actionable_fp_cases": 4,
+  "replay_clean_cases": 9,
   "replay_clean_crit_major_findings": 6,
+  "replay_clean_critical_findings": 0,
   "replay_recall_actionable": 1.0,
   "static_clean_fp": 0,
   "static_defect_recall": 1.0
