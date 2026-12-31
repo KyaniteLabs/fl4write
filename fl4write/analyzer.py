@@ -228,6 +228,12 @@ def _model_payload(route: ModelRoute, prompt: str, mode: str = "pr", system: str
         payload["thinking"] = {"type": route.thinking}
     if route.reasoning_effort is not None:
         payload["reasoning_effort"] = route.reasoning_effort
+    # GH #53: template-driven thinking controls. ABSENT when unset, so a
+    # default route keeps a byte-identical request; the kwargs ride as a copy.
+    if route.chat_template_kwargs is not None:
+        payload["chat_template_kwargs"] = dict(route.chat_template_kwargs)
+    if route.reasoning_budget is not None:
+        payload["reasoning_budget"] = route.reasoning_budget
     if route.json_mode:
         payload["response_format"] = {"type": "json_object"}
     return payload

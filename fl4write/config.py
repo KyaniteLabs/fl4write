@@ -12,6 +12,7 @@ YAML duplicate keys abort too (merge-conflict/regenerator corruption class).
 from __future__ import annotations
 
 import logging
+import math
 import re
 import types as _types
 import typing
@@ -215,6 +216,22 @@ class ModelRoute(_StrictModel):
     seed: int | None = None  # reproducibility for regression triage
     thinking: typing.Literal["enabled", "disabled"] | None = None
     reasoning_effort: typing.Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
+    # GH #53: the OpenAI-compatible servers used for local thinking models
+    # (vLLM, llama.cpp, SGLang) ignore `thinking` and `reasoning_effort`; they
+    # take the controls through the chat template. Both are optional and stay
+    # ABSENT from the request when unset.
+    chat_template_kwargs: dict[str, bool | int | float | str | None] | None = None
+    reasoning_budget: int | None = Field(default=None, ge=-1, le=1_048_576)
+
+    @field_validator("chat_template_kwargs")
+    @classmethod
+    def _chat_template_kwargs_finite(cls, v: dict[str, bool | int | float | str | None] | None
+                                     ) -> dict[str, bool | int | float | str | None] | None:
+        # NaN / Infinity serialize as invalid JSON (same defect class as the
+        # temperature bound above)
+        if v and any(isinstance(x, float) and not math.isfinite(x) for x in v.values()):
+            raise ValueError("chat_template_kwargs values must be finite JSON scalars")
+        return v
     json_mode: bool = False
     malformed_retries: int = Field(default=0, ge=0, le=1)
     protocol: typing.Literal["chat", "systemone"] = "chat"
