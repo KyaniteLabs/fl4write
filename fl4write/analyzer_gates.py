@@ -424,10 +424,11 @@ def _int_call_args(code: str) -> list[str]:
     return out
 
 
-def _source_contradiction(message: str, source: str) -> str | None:
+def _source_contradiction(message: str, source: str, tokens: set[str],
+                          args_cache: dict[str, list[str]]) -> str | None:
     """Why the source refutes this message, or None. ``source`` is the cited
-    file after the change."""
-    tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+", source))
+    file after the change, ``tokens`` its identifiers and numbers, and
+    ``args_cache`` the argument text of each call already looked up in it."""
     for sent in _sentences(message):
         low = sent.lower()
         if _HEDGE_RE.search(low):
@@ -437,12 +438,16 @@ def _source_contradiction(message: str, source: str) -> str | None:
             if m.group(2) and not _NOT_A_HEAD_RE.match(m.group(2)):
                 continue
             for name in _named_calls(sent):
-                if any(_effective(arg.lower(), m.group(1)) for arg in _call_args(source, name)):
+                if name not in args_cache:
+                    args_cache[name] = _call_args(source, name)
+                if any(_effective(arg.lower(), m.group(1)) for arg in args_cache[name]):
                     return f"guard present: {m.group(1)}"
         # 2. a call called unbounded, written without the bound the source passes
         if _UNBOUNDED_RE.search(low) and _ABSENT_RE.search(low):
             for m in _EMPTY_CALL_RE.finditer(sent):
-                args = _call_args(source, m.group(1))
+                if m.group(1) not in args_cache:
+                    args_cache[m.group(1)] = _call_args(source, m.group(1))
+                args = args_cache[m.group(1)]
                 if args and all(args) and any(_INT_RE.match(a) for a in args):
                     return f"bound dropped: {m.group(1)}()"
         # 3. parenthetical code the hunk does not have
@@ -460,14 +465,21 @@ def _source_contradiction(message: str, source: str) -> str | None:
 
 def _apply_source_contradiction_ceiling(findings: list[Finding], path_texts: dict[str, str]) -> None:
     """A Major/Critical whose own words name code the cited hunk contradicts
-    is not a defect claim -> Minor. It still renders."""
+    is not a defect claim -> Minor. It still renders. A file's source, its
+    tokens and each call's arguments are derived once per hunk, not per
+    finding: fifty findings on a 300 KB hunk cost a second otherwise."""
+    per_hunk: dict[str, tuple[str, set[str], dict[str, list[str]]]] = {}
     for f in findings:
         if f.severity not in ("Critical", "Major"):
             continue
-        source = _source_after_change(path_texts.get(f.path, ""))
+        path_text = path_texts.get(f.path, "")
+        if path_text not in per_hunk:
+            source = _source_after_change(path_text)
+            per_hunk[path_text] = (source, set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+", source)), {})
+        source, tokens, args_cache = per_hunk[path_text]
         if not source.strip():
             continue  # no hunk text for this path: nothing to check against
-        reason = _source_contradiction(f.message, source)
+        reason = _source_contradiction(f.message, source, tokens, args_cache)
         if reason:
             f.severity = "Minor"
             log.info("demoted finding->Minor (hunk contradicts claim, %s): %s:%s",
