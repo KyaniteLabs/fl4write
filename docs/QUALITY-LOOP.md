@@ -344,7 +344,13 @@ The quorum review before any fleet enablement is separate and remains required.
 
 ## 8. Decisions and their defaults
 
-Each has a default so nothing waits. Any default can be vetoed after the fact.
+Whoever maintains this repository owns every decision below, every "ruling
+needed" and every "approve" in §6, and every open row in §7. This document
+sets no dates. A decision lands as a change in the tree, not as a note here: a
+ratified bar as the threshold file (G4), P1 as the exhaustive test command in
+the repository config, G6 as per-config flips, a moved replay rate as a
+baseline edit through the ratchet. Each decision has a default so nothing
+waits, and any default can be vetoed after the fact.
 
 | # | Decision | Default |
 |---|---|---|
