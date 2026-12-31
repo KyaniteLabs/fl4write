@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from fl4write import analyzer_gates, comorbidity, config, reliability  # noqa: E402
+from fl4write.diff_texts import _diff_path_texts  # noqa: E402
 from fl4write.models import Finding  # noqa: E402
 from fl4write.reliability_corpus_v3 import CLEAN_CASES_V3, DEFECT_CASES_V3  # noqa: E402
 
@@ -53,9 +54,13 @@ def _replay_lane(records: list[dict[str, Any]], cases_by_id: dict[str, dict[str,
     out: list[dict[str, Any]] = []
     for rec in records:
         fs = [Finding.model_validate(f) for f in rec.get("findings", [])]
-        analyzer_gates.apply_severity_ceilings(fs, cfg, "pr", {}, "")
+        diff_text = _synth_diff(cases_by_id[rec["case_id"]]["files"])
+        # The product path hands the ceilings the hunk text the model saw
+        # (analyzer._analyze_once); the replay must too, or a gate that reads
+        # the source is invisible here and the replay under-reports.
+        analyzer_gates.apply_severity_ceilings(fs, cfg, "pr", _diff_path_texts(diff_text), diff_text)
         seen = {(f.path, f.line, f.message) for f in fs}
-        for sh in comorbidity.scan_diff(_synth_diff(cases_by_id[rec["case_id"]]["files"]), cfg):
+        for sh in comorbidity.scan_diff(diff_text, cfg):
             key = (sh.path, sh.line, sh.message)
             if key not in seen:
                 seen.add(key)
