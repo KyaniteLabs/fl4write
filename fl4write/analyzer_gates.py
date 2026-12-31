@@ -198,6 +198,7 @@ def apply_severity_ceilings(
     _apply_testing_critical_ceiling(findings, config)
     _apply_coverage_note_ceiling(findings)
     _apply_speculative_import_ceiling(findings, mode)
+    _apply_source_contradiction_ceiling(findings, path_texts)
     verified_secrets = _apply_secrets_gate(findings, mode, path_texts, diff_text)
     _apply_scenario_gate(findings, verified_secrets)
 
@@ -256,6 +257,221 @@ def _apply_speculative_import_ceiling(findings: list[Finding], mode: str) -> Non
             f.severity = "Minor"
             log.info("demoted speculative unchanged-import finding->Minor: %s:%s",
                      scrub.inline(f.path, 200), f.line)
+
+
+# ---------------------------------------------------------------------------
+# Source-contradiction ceiling (2026-12-31 v3 replay: all six Major false
+# positives on the clean cases named code the cited hunk does not have —
+# `resp.read()` beside `resp.read(65536)`, "without a timeout" beside
+# `timeout=30`, `range(1, 10)` beside `range(1, max_pages + 1)`, `pass` in a
+# class that overrides its method). Grounding checks WHERE a finding points;
+# nothing checked WHAT it says. The same sentences are true on the defect
+# twins, so no wording can separate them — only the hunk can. Three claim
+# forms, each answered by the hunk itself; anything else stays untouched.
+# ---------------------------------------------------------------------------
+
+# Python structural words occur in any snippet, so their absence proves nothing.
+_GLUE_WORDS = frozenset(
+    "for in if else elif while return not and or is none true false def class import "
+    "from as with try except finally break continue self cls lambda".split())
+# An illustration or a hedge makes a sentence a "what if", not a claim about
+# the hunk: nothing under it is checked.
+_HEDGE_RE = re.compile(
+    r"\b(?:scenario|example|eg|ie|such as|for instance|suppose|imagine|hypothetical|"
+    r"if|as in|say|consider|assume|could|might|may)\b")
+# "overrides nothing", "is empty", "never checks": the sentence claims something absent.
+_ABSENT_RE = re.compile(
+    r"\b(?:no|nothing|none|never|without|empty|no-?op|does nothing|overrides nothing|"
+    r"skips?|omits?|ignores?|lacks?|lacking|missing)\b")
+# An absence phrase whose missing thing is ONE word: "without a timeout", "no `check`".
+_ABSENCE_NOUN_RE = re.compile(
+    r"\b(?:without|lacking|missing|no)\s+(?:an?|any|the|effective|explicit|further|additional)?\s*`?"
+    r"([A-Za-z_][A-Za-z0-9_]*)`?(\s+[A-Za-z_][A-Za-z0-9_]*)?")
+# "no encoding validation": the head is not the first word, and the phrase names
+# no single thing the hunk could hold. A function word ends a one-word phrase.
+_NOT_A_HEAD_RE = re.compile(r"\s+(?:in|on|at|of|for|to|from|by|with|before|after|when|where|while|"
+                            r"is|are|was|were|be|and|or|but|so|that|which|as|into|onto|per|via|than|then)\b")
+# The claim that a call is unbounded: the form a dropped bound takes.
+_UNBOUNDED_RE = re.compile(r"\b(?:entire|whole|unbounded|unlimited)\b")
+_CALL_NAME_RE = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
+_CALL_RE = re.compile(rf"({_CALL_NAME_RE})\s*\(")
+_EMPTY_CALL_RE = re.compile(rf"({_CALL_NAME_RE})\s*\(\s*\)")
+_BACKTICK_NAME_RE = re.compile(rf"`({_CALL_NAME_RE})`")
+_BARE_CODE_NAME_RE = re.compile(rf"(?<!`)({_CALL_NAME_RE})(?!`)")
+_BACKTICK_SPAN_RE = re.compile(r"`([^`]+)`")
+_PLAIN_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_INT_RE = re.compile(r"^\d+$")
+_INEFFECTIVE_VALUE_RE = re.compile(r"^(?:none|false|0|0\.0)$", re.IGNORECASE)
+
+
+def _strip_comment(code: str) -> str:
+    quote = ""
+    i = 0
+    while i < len(code):
+        ch = code[i]
+        if quote:
+            if ch == "\\":
+                i += 1
+            elif ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#":
+            return code[:i]
+        i += 1
+    return code
+
+
+def _source_after_change(path_text: str) -> str:
+    """The file as the change leaves it: added and context lines, comments
+    dropped. A removed line is not the source; a comment is not code."""
+    lines = []
+    for line in path_text.split("\n"):
+        if line[:1] in ("+", " ") and not line.startswith("+++"):
+            lines.append(_strip_comment(line[1:]))
+    return "\n".join(lines)
+
+
+def _sentences(message: str) -> list[str]:
+    # "e.g." ends in a period: keep its sentence together and let the hedge
+    # scan see it as a word.
+    plain = message.replace("e.g.", " eg ").replace("i.e.", " ie ")
+    return [s for s in re.split(r"(?<=[.!?])\s+", plain) if s.strip()]
+
+
+def _paren_groups(text: str) -> list[str]:
+    """Contents of every balanced (...) group; an unclosed one yields nothing."""
+    out: list[str] = []
+    stack: list[int] = []
+    for i, ch in enumerate(text):
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            out.append(text[stack.pop() + 1:i])
+    return out
+
+
+def _balanced(text: str, open_at: int) -> str | None:
+    """Text inside the parenthesis at ``open_at``; None when it never closes."""
+    depth = 0
+    for i in range(open_at, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_at + 1:i]
+    return None
+
+
+def _split_args(args: str) -> list[str]:
+    """Top-level comma split: a nested comma is part of the argument."""
+    out, depth, start = [], 0, 0
+    for i, ch in enumerate(args):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            out.append(args[start:i])
+            start = i + 1
+    out.append(args[start:])
+    return out
+
+
+def _call_args(source: str, name: str) -> list[str]:
+    """Argument text of every ``name(...)`` call in the source; empty when the
+    source never calls it or a call never closes."""
+    out: list[str] = []
+    for m in re.finditer(rf"(?<![A-Za-z0-9_]){re.escape(name)}\s*\(", source):
+        args = _balanced(source, m.end() - 1)
+        if args is not None:
+            out.append(args.strip())
+    return out
+
+
+def _named_calls(sentence: str) -> list[str]:
+    """Calls and identifiers a sentence names, in order, once each. A bare
+    identifier counts only when it looks like code (dotted, snake_case,
+    CamelCase): a plain English word is not a name."""
+    names = [m.group(1) for m in _CALL_RE.finditer(sentence)]
+    names += [m.group(1) for m in _BACKTICK_NAME_RE.finditer(sentence)]
+    for m in _BARE_CODE_NAME_RE.finditer(sentence):
+        name = m.group(1)
+        if "_" in name or "." in name or re.search(r"[a-z][A-Z]", name):
+            names.append(name)
+    return list(dict.fromkeys(names))
+
+
+def _effective(arg: str, guard: str) -> bool:
+    """``guard`` is an argument of this call and is switched on
+    (``timeout=None``, ``check=False`` name it but switch it off)."""
+    for m in re.finditer(rf"(?<![A-Za-z0-9_]){re.escape(guard)}(?![A-Za-z0-9_])", arg):
+        value = re.match(r"\s*=\s*([^,]+)", arg[m.end():])
+        if value and _INEFFECTIVE_VALUE_RE.match(value.group(1).strip().strip("'\"")):
+            continue
+        return True
+    return False
+
+
+def _int_call_args(code: str) -> list[str]:
+    """Integer literals passed to a call inside ``code``."""
+    out: list[str] = []
+    for m in _CALL_RE.finditer(code):
+        args = _balanced(code, m.end() - 1)
+        if args is not None:
+            out += [a.strip() for a in _split_args(args) if _INT_RE.match(a.strip())]
+    return out
+
+
+def _source_contradiction(message: str, source: str) -> str | None:
+    """Why the source refutes this message, or None. ``source`` is the cited
+    file after the change."""
+    tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+", source))
+    for sent in _sentences(message):
+        low = sent.lower()
+        if _HEDGE_RE.search(low):
+            continue
+        # 1. a guard the finding calls absent is an argument of the very call it names
+        for m in _ABSENCE_NOUN_RE.finditer(low):
+            if m.group(2) and not _NOT_A_HEAD_RE.match(m.group(2)):
+                continue
+            for name in _named_calls(sent):
+                if any(_effective(arg.lower(), m.group(1)) for arg in _call_args(source, name)):
+                    return f"guard present: {m.group(1)}"
+        # 2. a call called unbounded, written without the bound the source passes
+        if _UNBOUNDED_RE.search(low) and _ABSENT_RE.search(low):
+            for m in _EMPTY_CALL_RE.finditer(sent):
+                args = _call_args(source, m.group(1))
+                if args and all(args) and any(_INT_RE.match(a) for a in args):
+                    return f"bound dropped: {m.group(1)}()"
+        # 3. parenthetical code the hunk does not have
+        for group in _paren_groups(sent):
+            spans = _BACKTICK_SPAN_RE.findall(group)
+            if (len(spans) == 1 and group.strip() == f"`{spans[0]}`"
+                    and _PLAIN_IDENT_RE.match(spans[0]) and spans[0].lower() not in _GLUE_WORDS
+                    and spans[0] not in tokens and _ABSENT_RE.search(low)):
+                return f"snippet absent: {spans[0]}"
+            for num in _int_call_args(group):
+                if num not in tokens:
+                    return f"literal absent: {num}"
+    return None
+
+
+def _apply_source_contradiction_ceiling(findings: list[Finding], path_texts: dict[str, str]) -> None:
+    """A Major/Critical whose own words name code the cited hunk contradicts
+    is not a defect claim -> Minor. It still renders."""
+    for f in findings:
+        if f.severity not in ("Critical", "Major"):
+            continue
+        source = _source_after_change(path_texts.get(f.path, ""))
+        if not source.strip():
+            continue  # no hunk text for this path: nothing to check against
+        reason = _source_contradiction(f.message, source)
+        if reason:
+            f.severity = "Minor"
+            log.info("demoted finding->Minor (hunk contradicts claim, %s): %s:%s",
+                     reason, scrub.inline(f.path, 200), f.line)
 
 
 def _entropy(s: str) -> float:

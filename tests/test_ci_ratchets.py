@@ -84,8 +84,8 @@ def test_replay_ratchet_pins_the_clean_lane_case_rate(tmp_path: Path, capsys: py
     fixture_path = ROOT / "tests/fixtures/reliability_replay_v3.json"
     fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
     measured = rep_r.measure_replay(fixture)
-    # real replay evidence: four of the nine clean cases draw an actionable defect claim, none a Critical
-    assert measured["replay_clean_actionable_fp_cases"] == 4
+    # real replay evidence: two of the nine clean cases draw an actionable defect claim, none a Critical
+    assert measured["replay_clean_actionable_fp_cases"] == 2
     assert measured["replay_clean_critical_findings"] == 0
     assert measured["replay_clean_cases"] == 9
     for key in ("replay_clean_actionable_fp_cases", "replay_clean_critical_findings", "replay_clean_cases"):
@@ -95,9 +95,10 @@ def test_replay_ratchet_pins_the_clean_lane_case_rate(tmp_path: Path, capsys: py
     assert rep_r.compare_replay(measured, baseline) == []
 
     line = rep_r.absolute_target(measured)
-    assert "4/9 = 0.444 against <= 0.40: NOT MET" in line
-    under_bar = {**measured, "replay_clean_actionable_fp_cases": 3}
-    assert "3/9 = 0.333 against <= 0.40: met" in rep_r.absolute_target(under_bar)
+    assert "2/9 = 0.222 against <= 0.40: met" in line and "NOT MET" not in line
+    # the bar is reported, not gated: a rate above it still prints, and the ratchet pins the rate
+    over_bar = {**measured, "replay_clean_actionable_fp_cases": 4}
+    assert "4/9 = 0.444 against <= 0.40: NOT MET" in rep_r.absolute_target(over_bar)
     # an empty denominator is no measurement: it must never read as 0.000 "met"
     empty = rep_r.absolute_target({**measured, "replay_clean_actionable_fp_cases": 0, "replay_clean_cases": 0})
     assert "0/0: UNKNOWN" in empty and "0.000" not in empty and "met" not in empty
@@ -105,18 +106,18 @@ def test_replay_ratchet_pins_the_clean_lane_case_rate(tmp_path: Path, capsys: py
     shrunk = rep_r.compare_replay({**measured, "replay_clean_cases": 8}, measured)
     assert shrunk == ["replay_clean_cases: 8 < baseline 9 — the clean denominator shrank; "
                       "that is not a reduction. Restore the cases, or edit the baseline with the reason"]
-    assert rep_r.compare_replay({**measured, "replay_clean_actionable_fp_cases": 3}, measured) == [
-        "replay_clean_actionable_fp_cases: 3 < baseline 4 — lower baseline in this PR"]
+    assert rep_r.compare_replay({**measured, "replay_clean_actionable_fp_cases": 1}, measured) == [
+        "replay_clean_actionable_fp_cases: 1 < baseline 2 — lower baseline in this PR"]
 
     base_copy = tmp_path / "baseline.json"
     base_copy.write_text(json.dumps(baseline), encoding="utf-8")
     argv = ["--fixture", str(fixture_path), "--baseline", str(base_copy)]
     assert rep_r.main(argv) == 0
     out = capsys.readouterr().out
-    assert "NOT MET" in out and "replay ratchet ok" in out
-    base_copy.write_text(json.dumps({**baseline, "replay_clean_actionable_fp_cases": 5}), encoding="utf-8")
+    assert "2/9 = 0.222 against <= 0.40: met" in out and "replay ratchet ok" in out
+    base_copy.write_text(json.dumps({**baseline, "replay_clean_actionable_fp_cases": 3}), encoding="utf-8")
     assert rep_r.main(argv) == 1
-    assert "replay_clean_actionable_fp_cases: 4 < baseline 5" in capsys.readouterr().err
+    assert "replay_clean_actionable_fp_cases: 2 < baseline 3" in capsys.readouterr().err
 
 
 def test_diff_mutmut_detects_protected_targets(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
