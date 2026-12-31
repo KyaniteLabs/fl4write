@@ -1,5 +1,8 @@
-"""Shared, opt-in fixtures. Nothing here is autouse: a test that does not name
-a fixture is unaffected, so existing modules keep their local helpers."""
+"""Shared fixtures. ``isolated_home`` is the one autouse fixture: every test
+gets a throwaway HOME and telemetry file, so no test can append metric events
+to the telemetry file of the account running pytest. Everything else is
+opt-in: a test that does not name a fixture is otherwise unaffected, so
+existing modules keep their local helpers."""
 from __future__ import annotations
 
 import atexit
@@ -13,6 +16,27 @@ import pytest
 
 from fl4write import telemetry
 from fl4write.config import RepoConfig
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    """Throwaway HOME and telemetry file per test.
+
+    ``telemetry._path()`` falls back to ``~/.fl4write/telemetry.jsonl``
+    whenever ``FL4WRITE_TELEMETRY`` is unset, so an unguarded suite run
+    appended its metric events to the operator's own file. Pointing both at
+    ``tmp_path`` keeps that file out of every test's reach, in-process and in
+    the subprocesses a test spawns. A test that sets either variable itself
+    overrides this fixture, as before."""
+    home = tmp_path / "home"
+    home.mkdir()
+    sink = tmp_path / "telemetry.jsonl"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("FL4WRITE_TELEMETRY", str(sink))
+    # Drop any path cached for an earlier FL4WRITE_TELEMETRY value.
+    monkeypatch.setattr(telemetry, "_STREAM", None)
+    monkeypatch.setattr(telemetry, "_STREAM_ENV", None)
+    return sink
 
 
 class JournaldCapture:
