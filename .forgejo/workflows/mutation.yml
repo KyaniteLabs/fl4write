@@ -47,7 +47,10 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           python3 - <<'PY'
-          import json, os, urllib.request
+          import json, os, urllib.error, urllib.request
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise urllib.error.HTTPError(req.full_url, code, f"redirect refused ({code})", headers, fp)
           out_path = os.environ["GITHUB_OUTPUT"]
           skip = "false"
           try:
@@ -56,13 +59,19 @@ jobs:
                   "Authorization": f"token {os.environ['CI_STATUS_TOKEN']}",
                   "User-Agent": "fl4write-mutation-guard",
               })
-              with urllib.request.urlopen(req, timeout=15) as r:
-                  statuses = json.loads(r.read())
-              for st in statuses:
-                  ctx = str(st.get("context") or "")
-                  if "mutation-score" in ctx and st.get("status") == "success":
-                      skip = "true"
-                      break
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+              with opener.open(req, timeout=15) as r:
+                  raw = r.read(1024 * 1024 + 1)
+              if len(raw) > 1024 * 1024:
+                  raise ValueError("statuses response exceeds 1 MiB cap")
+              statuses = json.loads(raw)
+              matching = [
+                  st for st in statuses
+                  if isinstance(st, dict) and "mutation-score" in str(st.get("context") or "")
+              ]
+              matching.sort(key=lambda st: int(st.get("id") or 0), reverse=True)
+              if matching and matching[0].get("status") == "success":
+                  skip = "true"
           except Exception as exc:
               print(f"mutation-guard: failing open to run mutmut ({exc})")
           print(f"mutation-guard: skip={skip}")
@@ -81,30 +90,20 @@ jobs:
             fl4write-pip-v2-${{ runner.arch }}-
       - name: Install deps and pinned mutmut
         if: ${{ steps.already-green.outputs.skip != 'true' }}
-        run: python3 -m pip install -c constraints/dev.txt -e ".[dev]" mutmut==3.8.1
-      - name: Mutation score of the gatekeeper (break below 99%)
+        run: |
+          python3 -m pip install -c constraints/dev.txt -e ".[dev]"
+          python3 -m pip install -c constraints/ci-tools.txt mutmut==3.8.1
+      - name: Mutation ratchet (all protected security modules)
         if: ${{ steps.already-green.outputs.skip != 'true' }}
         run: |
-          mutmut run
-          mutmut export-cicd-stats
-          python3 - <<'PY'
-          import json
-          stats = json.load(open("mutants/mutmut-cicd-stats.json"))
-          killed = stats["killed"]
-          survived = stats["survived"]
-          timeout = stats["timeout"]
-          decided = killed + survived + timeout
-          score = 100.0 * killed / decided if decided else 0.0
-          print(f"gate evidence: mutation score {score:.1f}% "
-                f"({killed} killed, {survived} survived, {timeout} timeout)")
-          assert score >= 99.0, f"mutation score {score:.1f}% is below the 99% floor"
-          PY
+          set -euo pipefail
+          python3 tools/ci-diff-mutmut.py --all --baseline tools/ci-mutation-baseline.json --summary-out mutants/mutmut-summary.json
       - name: Retain the mutation stats
         if: ${{ always() && steps.already-green.outputs.skip != 'true' }}
         uses: https://code.forgejo.org/forgejo/upload-artifact@a8a3f3ad30e3422c9c7b888a15615d19a852ae32 # v3
         with:
           name: mutation-stats
-          path: mutants/mutmut-cicd-stats.json
+          path: mutants/mutmut-summary.json
           if-no-files-found: warn
           retention-days: 30
       - name: Open/update tracking issue (red mutation lane)

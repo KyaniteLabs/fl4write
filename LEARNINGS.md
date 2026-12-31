@@ -380,7 +380,7 @@ CEO protocol correction: a gauntlet is not exhaustive until FRESH-EYES members o
 MECE team, re-auditing each round with a findings ledger, produce ZERO new valid findings on
 THREE CONSECUTIVE full rounds. Round 1 (terra/luna/M3/sol/glm over 5 MECE domains) proved the
 single-observer rounds 1-4 of the readiness pass were NOT exhaustive: it found 33 findings
-incl. a CRITICAL the earlier pass shipped (executed test code could read ~/.sinter/config.json
+incl. a CRITICAL the earlier pass shipped (executed test code could read ~/.config/<secrets>/config.json
 = every org key via the sandbox HOME) and majors that invalidated shipped claims (junit
 "host-controlled" evidence was argv-visible to the same-user process; Forgejo pagination used
 per_page which the server ignores, silently capping every FJ list; the readiness

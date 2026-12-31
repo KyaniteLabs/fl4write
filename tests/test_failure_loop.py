@@ -186,7 +186,7 @@ def test_local_loop_end_to_end(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("SELFTEST_FAKE_SECRET", FAKE_TOKEN)
     monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}")
-    cmd = "python3 -m pytest tests/test_selftest_failure_loop.py -q --tb=line"
+    cmd = f"{Path(sys.executable).name} -m pytest tests/test_selftest_failure_loop.py -q --tb=line"
 
     result = failure_loop.run_loop(
         repo=REPO, head_sha=SHA, cmd=cmd, workdir=root, config=None,
@@ -225,13 +225,13 @@ def test_local_loop_end_to_end(tmp_path, monkeypatch):
 def test_host_absolute_paths_are_collapsed(tmp_path):
     output = (
         "FAILED tests/x.py::test_a - boom\n"
-        "/home/simon/.[redacted]/tests/x.py:3: assert 1 == 2\n"
-        "C:\\Users\\simon\\repo\\tests\\x.py:1: boom\n"
+        "/home/runneruser/.config/tests/x.py:3: assert 1 == 2\n"
+        "C:\\Users\\runneruser\\repo\\tests\\x.py:1: boom\n"
     )
     event = _event(output=output, registry_path=tmp_path / "REG.md")
     joined = "\n".join(event.output)
-    assert "/home/simon" not in joined
-    assert "C:\\Users\\simon" not in joined
+    assert "/home/runneruser" not in joined
+    assert "C:\\Users\\runneruser" not in joined
     assert "~" in joined
 
 

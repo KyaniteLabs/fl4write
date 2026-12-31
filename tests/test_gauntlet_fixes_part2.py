@@ -457,9 +457,28 @@ class TestMECERound3GlmPins:
     """Round-3 glm DOM-C: retro per-PR containment (F3-1), vocab-drifted
     persisted severity (F3-2), verify-budget deferral honesty (F3-3)."""
 
-    def test_vocab_drift_skipped_in_fix_phase(self):
-        # persisted sev outside vocab no longer crashes the fix phase
-        from fl4write.engine import _omni_fix_phase  # noqa: F401 (import sanity)
+    def test_vocab_drift_skipped_in_fix_phase(self, monkeypatch):
+        from fl4write import engine_omni, executor
+        from fl4write.models import CycleReport
+        from test_fl4write import make_config
+
+        cfg = make_config(fix={"enabled": True, "merge_own_prs": False},
+                          omnisweep={"enabled": True, "fix": True, "fix_min_severity": "Major"})
+        called = []
+        monkeypatch.setattr(executor, "attempt_fix", lambda *a, **k: called.append(a))
+
+        class _GH:
+            name = "github"
+
+        st = {
+            "omni_head": "a" * 40,
+            "omni_findings": [{"id": 1, "rule": "general", "sev": "ObsoleteSev",
+                               "path": "a.py", "line": 1, "msg": "drifted"}],
+        }
+        report = CycleReport(repo=cfg.repo)
+        engine_omni._omni_fix_phase(cfg, _GH(), st, report)
+        assert called == []
+        assert report.fix_attempts == 0
 
     def test_retro_loop_contained(self):
         # the retro loop carries a ForgeError except now

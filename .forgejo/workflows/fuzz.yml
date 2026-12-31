@@ -1,0 +1,62 @@
+name: Fuzz
+# Nightly extended Hypothesis property fuzzing over hostile-input boundaries.
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: property-fuzz-nightly
+    runs-on: fj-small
+    timeout-minutes: 20
+    container:
+      image: python@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
+    steps:
+      - name: Install checkout runtime
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Restore pip download cache
+        id: pip-cache
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/pip
+          key: fl4write-pip-v2-${{ runner.arch }}-${{ hashFiles('pyproject.toml', 'constraints/dev.txt') }}
+          restore-keys: |
+            fl4write-pip-v2-${{ runner.arch }}-
+      - name: Install editable package and pinned dev dependencies
+        run: pip install -c constraints/dev.txt -e ".[dev]"
+      - name: Run extended property fuzzing (nightly profile)
+        env:
+          HYPOTHESIS_PROFILE: nightly
+          FL4WRITE_DOC_TRUTH_NESTED: "1"
+        run: python3 -m pytest tests/test_property_fuzz_boundaries.py -q
+      - name: Open/update tracking issue (red fuzz lane)
+        if: ${{ failure() && github.event_name == 'schedule' }}
+        env:
+          CI_ISSUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          python3 tools/ci-failure-issue.py fail --api "$API" --repo "$REPO" --title "Fuzz lane red: property-fuzz-nightly" --body "Nightly property fuzzing failed: $RUN_URL"
+      - name: Resolve tracking issue (green fuzz lane)
+        if: ${{ success() && github.event_name == 'schedule' }}
+        env:
+          CI_ISSUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API: ${{ github.server_url }}/api/v1
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          python3 tools/ci-failure-issue.py resolve --api "$API" --repo "$REPO" --title "Fuzz lane red: property-fuzz-nightly" --body "Nightly property fuzzing is green again: $RUN_URL"

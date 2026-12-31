@@ -323,8 +323,7 @@ def test_repo_from_api_path_non_str_is_none():
 GATE_KEYS = ["repo", "forges", "fix", "post_merge", "enabled", "merge_own_prs", "token_env", "api_base",
              "endpoint", "test_cmd", "verify_tests", "gatekeeper", "bot_login", "gate", "trusted_authors", "risk",
              "post-merge", "api-base"]
-BENIGN_LINES = ["review:", "  rule-a: be kind", "tone: balanced", "# a comment", "path_filters:", "  - docs/**",
-                "concurrency: 2", "signature_vote_n: 3"]
+BENIGN_LINES = ["review:", "  rule-a: be kind", "tone: balanced", "# a comment", "concurrency: 2"]
 
 
 def _patch(*lines: str) -> dict:
@@ -357,7 +356,7 @@ def test_changes_gate_config_flags_any_gate_key_edit():
 def test_changes_gate_config_benign_edits_pass_and_garbage_never_raises():
     rng = _rng("gate-benign")
     for _ in range(N):
-        lines = [rng.choice(["+", "-", " "]) + rng.choice(BENIGN_LINES) for _ in range(rng.randint(1, 8))]
+        lines = [" review:"] + [rng.choice(["+", "-", " "]) + rng.choice(BENIGN_LINES) for _ in range(rng.randint(1, 8))]
         assert mergepolicy._changes_gate_config(_patch(*lines)) is False, lines
     for _ in range(N):
         raw = _join(rng, ["+", "-", " ", "\n", "@@", "gate:", "{", "&a", "*a", "?", "<<:", "\\x41", "\t", "\x00", "k: v"],
@@ -368,7 +367,7 @@ def test_changes_gate_config_benign_edits_pass_and_garbage_never_raises():
 def test_changes_gate_config_fails_closed_on_yaml_tricks():
     rng = _rng("gate-trick")
     tricks = ["+x: {a: 1}", "+x: &anchor 1", "+x: *anchor", "+<<: *base", "+? complex", "+\"\\x67ate\": 1",
-              "+  k: [{a: b}]"]
+              "+  k: [{a: b}]", "+x: !!str foo", "+  - token_env: x"]
     for _ in range(N):
         lines = [rng.choice(["+", "-", " "]) + rng.choice(BENIGN_LINES) for _ in range(rng.randint(0, 4))]
         lines.insert(rng.randint(0, len(lines)), rng.choice(tricks))

@@ -591,11 +591,11 @@ class TestVerifyDiffTests:
                 self.returncode, self.stdout, self.stderr = code, out, ""
 
         def fake_run(cmd, cwd=None, timeout=120, env=None, new_session=False):
-            if cmd[:2] == ["git", "init"]:
-                return R(0, "")
+            if cmd[:2] == ["git", "rev-parse"]:
+                return R(0, "a" * 40)
             if cmd[0] == "git":
                 return R(0, "")
-            if cmd[0] == "python3":
+            if Path(cmd[0]).name.startswith("python"):
                 # the suite COMPLETED and wrote real junit evidence with a
                 # failure (F11-B005: only completed failures mint Criticals)
                 try:
@@ -603,7 +603,10 @@ class TestVerifyDiffTests:
                     Path(junit).parent.mkdir(parents=True, exist_ok=True)
                     Path(junit).write_text(
                         '<?xml version="1.0"?><testsuites><testsuite '
-                        'tests="1" failures="1" errors="0"/></testsuites>')
+                        'tests="1" failures="1" errors="0">'
+                        '<testcase classname="t" name="t0">'
+                        '<failure message="assert 1.0 == 3.0"/></testcase>'
+                        '</testsuite></testsuites>')
                 except ValueError:
                     pass
                 return R(1, "FAILED test_proof_target - assert 1.0 == 3.0")

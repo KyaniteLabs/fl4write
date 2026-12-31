@@ -137,7 +137,7 @@ def _provider(value):
         headers["Authorization"] = "Bearer " + key
     req = urllib.request.Request(endpoint, data=json.dumps(value["payload"]).encode(),
                                  headers=headers, method="POST")
-    with urllib.request.build_opener(_NoRedirect()).open(req, timeout=180) as response:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open(req, timeout=180) as response:
         raw = response.read(MAX_RESPONSE + 1)
     if len(raw) > MAX_RESPONSE:
         raise ProxyError(code="response_too_large")
@@ -285,7 +285,7 @@ class ModelProxy:
             if (not isinstance(messages, list) or len(messages) != 2
                     or any(not isinstance(m, dict) or set(m) != {"role", "content"}
                            or m["role"] != role or not isinstance(m["content"], str)
-                           for m, role in zip(messages, ("system", "user")))):
+                           for m, role in zip(messages, ("system", "user"), strict=True))):
                 raise ProxyError("invalid model messages")
         with self.lock:
             if (self.closed or self.calls >= self.max_calls
@@ -328,7 +328,7 @@ class ModelProxy:
                     self.request.settimeout(FRAME_TIMEOUT_S)
                     sent = True
                     _send(self.request, response, MAX_FRAME)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 — per-connection proxy error response
                     if not sent:
                         try:
                             self.request.settimeout(FRAME_TIMEOUT_S)
@@ -410,6 +410,6 @@ if __name__ == "__main__" and sys.argv[1:] == ["--provider"]:
     except urllib.error.URLError as exc:
         code = "provider_timeout" if isinstance(exc.reason, TimeoutError) else "transport_error"
         result = _error_response(ProxyError(code=code))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — subprocess boundary returns JSON error response
         result = _error_response(exc)
     sys.stdout.buffer.write(_encode(result, MAX_FRAME))

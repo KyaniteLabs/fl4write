@@ -23,7 +23,13 @@ concurrency:
 jobs:
   test:
     runs-on: fj-small
-    timeout-minutes: 20
+    # Budget for the slow self-hosted runner that serves PR runs (measured
+    # 2026-12-30/31): setup + fast gate 15.9 min (run 375), wheel smoke +
+    # pip-audit + mutmut install ~3-7 min (scaled from its pip slowdown),
+    # diff-mutmut ~12-17 min for ~3.6k mutants (run 380: 377 mutants in 134 s,
+    # 5.4x the local run), layers 4 s (run 378), plus run-to-run variance.
+    # 20 min would time out a fully green PR run.
+    timeout-minutes: 50
     permissions:
       contents: read
       issues: write
@@ -31,9 +37,15 @@ jobs:
       image: python@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
     steps:
       - name: Install checkout runtime
-        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs shellcheck
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with: {persist-credentials: false}
+        with:
+          persist-credentials: false
+          # PRs need every branch: the coverage ratchet and diff-mutmut diff
+          # against origin/<base>. `cond && 0 || 1` always yields 1 (0 is
+          # falsy), which made PR checkouts shallow and failed the gate with
+          # "diff-base 'origin/main' could not be resolved or diffed".
+          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
       # Download cache only (never installed site-packages); PRs only read, main writes.
       # A cache outage only costs time, so restore/save may not fail the gate.
       - name: Restore pip download cache
@@ -49,9 +61,47 @@ jobs:
         run: 'echo "gate evidence: pip cache restore outcome=${{ steps.pip-cache.outcome }} hit=${{ steps.pip-cache.outputs.cache-hit }} key=${{ steps.pip-cache.outputs.cache-matched-key }}"'
       - name: Install editable package and pinned dev dependencies
         run: pip install -c constraints/dev.txt -e ".[dev]"
-      - name: Fast gate (ruff + mypy + parallel pytest + single-pass doc-truth)
+      - name: Shellcheck runner and CI scripts
         shell: bash
+        run: shellcheck -S warning run-cycle.sh tools/*.sh
+      - name: Fast gate (ruff + mypy + self-dogfood + replay + parallel pytest + cov ratchet + doc-truth)
+        shell: bash
+        env:
+          FL4WRITE_SARIF_OUT: comorbidity.sarif
         run: ./tools/ci-fast.sh
+      - name: Retain self-dogfood SARIF artifact
+        if: ${{ always() }}
+        uses: https://code.forgejo.org/forgejo/upload-artifact@a8a3f3ad30e3422c9c7b888a15615d19a852ae32 # v3
+        with:
+          name: comorbidity-sarif
+          path: comorbidity.sarif
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Clean wheel install smoke (outside the source tree)
+        shell: bash
+        run: |
+          python3 -m pip install -q -c constraints/ci-tools.txt build==1.6.1
+          ./tools/ci-wheel-smoke.sh
+      - name: Audit pinned dependency tree for known CVEs
+        shell: bash
+        run: |
+          python3 -m pip install -q -c constraints/ci-tools.txt pip-audit==2.10.1
+          pip-audit -r constraints/dev.txt -r constraints/ci-tools.txt --no-deps
+      - name: Diff-scoped security mutation gate (PRs touching protected modules)
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          status_out="$(python3 tools/ci-diff-mutmut.py --base "origin/$BASE_REF" --check-only)"
+          echo "$status_out"
+          if echo "$status_out" | grep -q '^changed=0$'; then
+            echo "diff-mutmut: skipped (no protected security modules changed)"
+          else
+            python3 -m pip install -q -c constraints/ci-tools.txt mutmut==3.8.1
+            python3 tools/ci-diff-mutmut.py --base "origin/$BASE_REF"
+          fi
       - name: Check out the shared CI tooling
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:

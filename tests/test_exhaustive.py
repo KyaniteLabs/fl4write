@@ -9,6 +9,11 @@ import pytest
 from fl4write import exhaustive
 
 
+@pytest.fixture(autouse=True)
+def _trust_fixture_forge_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FL4WRITE_FORGEJO_API_BASE", "http://127.0.0.1:9/api")
+
+
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=repo, text=True, capture_output=True, check=True).stdout.strip()
 
@@ -75,14 +80,43 @@ def test_real_snapshot_fixed_subprocess_and_coverage_certify(tmp_path: Path):
     repo = _repo(tmp_path)
     state_dir = tmp_path / "state"
     fake = _responses(tmp_path)
-    assert exhaustive.run(_args(repo, state_dir, fake, rounds=3)) == 0
+    assert exhaustive.run(_args(repo, state_dir, fake, rounds=3)) == 2
     state = _state(state_dir)
     assert state["consecutive_green"] == 3
-    assert state["certified_sha"] == _git(repo, "rev-parse", "HEAD")
+    assert state["certified_sha"] is None
+    cert = json.loads(next(state_dir.glob("*/certification.json")).read_text())
+    assert cert["isolation"] == "process"
+    assert cert["status"] == "local_evidence_green"
     entries = json.loads(Path(state["ledger"][0]["coverage_manifest"]).read_text())["entries"]
     assert {e["path"] for e in entries} == {".fl4write.yaml", "test_value.py", "value.py"}
     assert state["ledger"][0]["model_usage"] == {"calls": 3, "reserved_output_tokens": 30}
     assert state["ledger"][0]["junit_sha256"] and state["ledger"][0]["test_ids"]
+
+
+def test_docker_isolation_can_publish_forge_certification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from fl4write import exhaustive_sandbox
+
+    repo = _repo(tmp_path)
+    state_dir = tmp_path / "state"
+    fake = _responses(tmp_path)
+    args = _args(repo, state_dir, fake, rounds=3)
+    args.isolation = "docker"
+    args.test_image = "sha256:" + "a" * 64
+    monkeypatch.setattr(exhaustive_sandbox, "validate_runtime", lambda *a, **k: None)
+    real_test = exhaustive._test
+    monkeypatch.setattr(
+        exhaustive, "_test",
+        lambda cmd, tree, ev, timeout, **kw: real_test(
+            cmd, tree, ev, timeout, isolation="process"
+        ),
+    )
+    assert exhaustive.run(args) == 0
+    state = _state(state_dir)
+    assert state["consecutive_green"] == 3
+    assert state["certified_sha"] == _git(repo, "rev-parse", "HEAD")
+    cert = json.loads(next(state_dir.glob("*/certification.json")).read_text())
+    assert cert["isolation"] == "docker"
+    assert cert["status"] == "forge_published"
 
 
 def test_local_green_rounds_cannot_claim_certification(tmp_path):
@@ -269,14 +303,28 @@ Path(sys.argv[1]).write_text('<testsuite tests="1"><testcase name="x"/></testsui
     assert _state(state_dir)["ledger"][-1]["reason"] == "HEAD changed during tests"
 
 
-def test_certificate_invalidates_when_head_moves(tmp_path: Path):
+def test_certificate_invalidates_when_head_moves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from fl4write import exhaustive_sandbox
+
     repo = _repo(tmp_path)
     state_dir = tmp_path / "state"
-    assert exhaustive.run(_args(repo, state_dir, _responses(tmp_path), rounds=3)) == 0
+    monkeypatch.setattr(exhaustive_sandbox, "validate_runtime", lambda *a, **k: None)
+    real_test = exhaustive._test
+    monkeypatch.setattr(
+        exhaustive, "_test",
+        lambda cmd, tree, ev, timeout, **kw: real_test(cmd, tree, ev, timeout, isolation="process"),
+    )
+    args = _args(repo, state_dir, _responses(tmp_path), rounds=3)
+    args.isolation = "docker"
+    args.test_image = "sha256:" + "a" * 64
+    assert exhaustive.run(args) == 0
     (repo / "new.txt").write_text("new\n")
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "move")
-    assert exhaustive.run(_args(repo, state_dir, _responses(tmp_path))) == 2
+    move_args = _args(repo, state_dir, _responses(tmp_path))
+    move_args.isolation = "docker"
+    move_args.test_image = "sha256:" + "a" * 64
+    assert exhaustive.run(move_args) == 2
     state = _state(state_dir)
     assert state["certified_sha"] is None
     cert = json.loads(next(state_dir.glob("*/certification.json")).read_text())
@@ -470,10 +518,20 @@ def test_unowned_publication_never_writes_or_advances_counter(tmp_path: Path):
 
 
 def test_publication_retry_replays_identical_body_before_new_recon(tmp_path: Path, monkeypatch):
+    from fl4write import exhaustive_sandbox
+
     repo = _repo(tmp_path)
     state_dir = tmp_path / "state"
     forge = _Forge([True, True, False])
+    monkeypatch.setattr(exhaustive_sandbox, "validate_runtime", lambda *a, **k: None)
+    real_test = exhaustive._test
+    monkeypatch.setattr(
+        exhaustive, "_test",
+        lambda cmd, tree, ev, timeout, **kw: real_test(cmd, tree, ev, timeout, isolation="process"),
+    )
     args = _args(repo, state_dir, _responses(tmp_path), rounds=3)
+    args.isolation = "docker"
+    args.test_image = "sha256:" + "a" * 64
     args.ledger_issue = 13
     args._forge_adapter = forge
     assert exhaustive.run(args) == 2
@@ -481,6 +539,8 @@ def test_publication_retry_replays_identical_body_before_new_recon(tmp_path: Pat
     assert _state(state_dir)["round"] == 2
     monkeypatch.setattr(exhaustive, "_recon", lambda *a: pytest.fail("recon before replay"))
     retry = _args(repo, state_dir, _responses(tmp_path), rounds=1)
+    retry.isolation = "docker"
+    retry.test_image = "sha256:" + "a" * 64
     retry.ledger_issue = 13
     retry._forge_adapter = forge
     assert exhaustive.run(retry) == 0

@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable
@@ -273,47 +274,88 @@ def _verify_unchanged(command, tree, junit, timeout, verify_suite, paths):
             raise FixError("test execution mutated source or regression files")
 
 
+def _assert_not_overwriting_existing_test(path: str, tracked: set[str], regressions: set[str]) -> None:
+    if path not in regressions or path not in tracked:
+        return
+    if "tests" in [p.casefold() for p in Path(path).parts] or Path(path).name.casefold() == "conftest.py":
+        raise FixError(f"refusing to overwrite existing test or conftest file: {path}")
+
+
+def _verify_red_pin(test_command: list[str], pin_only: Path, red_path: Path,
+                    test_timeout: int, verify_suite: Callable,
+                    watched: set[str], baseline_ids: set[str]) -> set[str]:
+    try:
+        _verify_unchanged(test_command, pin_only, red_path, test_timeout, verify_suite, watched)
+    except Exception as exc:
+        from .exhaustive_core import NonGreen, _junit
+        from .junit_parse import read_safe_xml_root
+
+        if not isinstance(exc, NonGreen):
+            raise FixError("regression proof unavailable; runner failure is not a red pin") from exc
+        red_ids, green, _ = _junit(red_path)
+        root, _raw = read_safe_xml_root(red_path)
+        has_fail, has_err, has_skip = _junit_outcome_flags(root)
+        if green or not has_fail or has_err or has_skip or not baseline_ids.issubset(red_ids):
+            raise FixError("regression proof needs assertion failures and the complete baseline") from exc
+        return set(red_ids) - baseline_ids
+    raise FixError("regression pins did not fail on the original source")
+
+
 def _prove_patch(source: Path, reviewed_head: str, files: dict[str, str],
                  regressions: set[str], test_command: list[str], evidence_dir: Path,
                  verify_suite: Callable, test_timeout: int = 1800, *,
                  work_root: Path) -> tuple[Path, set[str], str, set[str]]:
     from . import exhaustive_fix as seams
 
-    # The caller owns this workspace through publication and always removes it.
     baseline, pin_only, fixed = (work_root / n for n in ("baseline", "pin-only", "fixed"))
     for tree in (baseline, pin_only, fixed):
         seams._clone_at(source, tree, reviewed_head)
     tracked = _git_paths(["ls-files"], baseline)
     evidence_dir.mkdir(parents=True, exist_ok=True)
-    baseline_ids, _ = _verify_unchanged(test_command, baseline,
-                                       evidence_dir / "baseline.xml", test_timeout, verify_suite, tracked)
+    for stale_name in ("baseline.xml", "regression-red.xml", "fixed-green.xml"):
+        (evidence_dir / stale_name).unlink(missing_ok=True)
+    baseline_ids_raw, _ = _verify_unchanged(test_command, baseline,
+                                            evidence_dir / "baseline.xml", test_timeout, verify_suite, tracked)
+    baseline_ids = set(baseline_ids_raw)
     for path in regressions:
+        _assert_not_overwriting_existing_test(path, tracked, regressions)
         _write_file(pin_only, path, files[path])
-    try:
-        _verify_unchanged(test_command, pin_only, evidence_dir / "regression-red.xml", test_timeout,
-                          verify_suite, tracked | regressions)
-    except Exception as exc:
-        from .exhaustive_core import NonGreen, _junit
-
-        if not isinstance(exc, NonGreen):
-            raise FixError("regression proof unavailable; runner failure is not a red pin") from exc
-        red_path = evidence_dir / "regression-red.xml"
-        red_ids, green, _ = _junit(red_path)
-        root = ET.fromstring(red_path.read_bytes())
-        if green or not root.findall(".//testcase/failure") or root.findall(".//testcase/error") \
-                or root.findall(".//testcase/skipped") or not set(baseline_ids).issubset(red_ids):
-            raise FixError("regression proof needs assertion failures and the complete baseline")
-    else:
-        raise FixError("regression pins did not fail on the original source")
+    new_pin_ids = _verify_red_pin(
+        test_command, pin_only, evidence_dir / "regression-red.xml",
+        test_timeout, verify_suite, tracked | regressions, baseline_ids,
+    )
     for path, content in files.items():
+        _assert_not_overwriting_existing_test(path, tracked, regressions)
         _write_file(fixed, path, content)
-    test_ids, junit_hash = _verify_unchanged(test_command, fixed,
-                                           evidence_dir / "fixed-green.xml", test_timeout,
-                                           verify_suite, tracked | set(files))
-    baseline_ids, test_ids = set(baseline_ids), set(test_ids)
+    test_ids_raw, junit_hash = _verify_unchanged(test_command, fixed,
+                                                 evidence_dir / "fixed-green.xml", test_timeout,
+                                                 verify_suite, tracked | set(files))
+    test_ids = set(test_ids_raw)
     if not baseline_ids or not baseline_ids.issubset(test_ids):
         raise FixError("full test baseline was not preserved")
+    if new_pin_ids and not new_pin_ids.issubset(test_ids):
+        raise FixError("new regression test IDs missing from fixed green suite")
     return fixed, test_ids, junit_hash, baseline_ids
+
+
+def _junit_outcome_flags(root: ET.Element) -> tuple[bool, bool, bool]:
+    """Namespace-aware scan for testcase failure/error/skipped elements."""
+    def _local(tag: str) -> str:
+        return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+    has_fail = has_err = has_skip = False
+    for el in root.iter():
+        if _local(el.tag) != "testcase":
+            continue
+        for child in el:
+            name = _local(child.tag)
+            if name == "failure":
+                has_fail = True
+            elif name == "error":
+                has_err = True
+            elif name == "skipped":
+                has_skip = True
+    return has_fail, has_err, has_skip
 
 
 def _commit_tested_patch(fixed: Path, files: dict[str, str], reviewed_head: str) -> tuple[set[str], str]:
@@ -330,6 +372,7 @@ def _commit_tested_patch(fixed: Path, files: dict[str, str], reviewed_head: str)
     tested_tree = _tree_hash(fixed)
     commit_time = seams._git(["show", "-s", "--format=%ct", reviewed_head], fixed) + " +0000"
     seams._git(["-c", "user.name=fl4write bot", "-c", "user.email=fl4write@invalid",
+                "-c", "commit.gpgsign=false",
                 "commit", "-m", f"fix: exhaustive findings at {reviewed_head[:12]}"], fixed,
                env={"GIT_AUTHOR_DATE": commit_time, "GIT_COMMITTER_DATE": commit_time})
     commit_sha = seams._git(["rev-parse", "HEAD"], fixed)
@@ -338,29 +381,48 @@ def _commit_tested_patch(fixed: Path, files: dict[str, str], reviewed_head: str)
     return changed, commit_sha
 
 
-def _prepared_patch(config, reviewed_head, findings, repo, evidence_dir, test_command=None):
+def _patch_request_sha(config, reviewed_head, findings, test_command=None) -> str:
+    request = {"head": reviewed_head, "findings": findings,
+               "config": config.model_dump(mode="json"), "test_command": test_command or []}
+    return hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+
+
+def _save_prepared_patch(config, reviewed_head, findings, evidence_dir: Path,
+                         test_command, files: dict[str, str], regressions: set[str]) -> None:
+    request_sha = _patch_request_sha(config, reviewed_head, findings, test_command)
+    patch: dict[str, Any] = {"files": [{"path": p, "content": text, "regression": p in regressions}
+                                       for p, text in sorted(files.items())]}
+    _validate_patch(patch)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    path = evidence_dir / "prepared-patch.json"
+    fd, tmp_name = tempfile.mkstemp(prefix=".prepared-patch-", suffix=".tmp", dir=evidence_dir)
+    temporary = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o400)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"reviewed_head": reviewed_head, "request_sha256": request_sha,
+                       "patch": patch}, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _prepared_patch(config, reviewed_head, findings, repo, evidence_dir,
+                    test_command=None, *, persist: bool = True):
     """Reuse the exact model patch on pending-PR retries."""
     from . import exhaustive_fix as seams
 
     path = evidence_dir / "prepared-patch.json"
-    request = {"head": reviewed_head, "findings": findings,
-               "config": config.model_dump(mode="json"), "test_command": test_command or []}
-    request_sha = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+    request_sha = _patch_request_sha(config, reviewed_head, findings, test_command)
     if path.exists():
         saved = json.loads(path.read_bytes())
         if saved.get("reviewed_head") != reviewed_head or saved.get("request_sha256") != request_sha:
             raise FixError("prepared patch belongs to another repair request")
         return _validate_patch(saved["patch"])
     files, regressions = seams._model_patch(config, reviewed_head, findings, repo)
-    patch: dict[str, Any] = {"files": [{"path": p, "content": text, "regression": p in regressions}
-                                       for p, text in sorted(files.items())]}
-    _validate_patch(patch)
-    temporary = evidence_dir / ".prepared-patch.tmp"
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump({"reviewed_head": reviewed_head, "request_sha256": request_sha,
-                   "patch": patch}, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.chmod(0o400)
-    temporary.replace(path)
+    if persist:
+        _save_prepared_patch(config, reviewed_head, findings, evidence_dir, test_command, files, regressions)
     return files, regressions

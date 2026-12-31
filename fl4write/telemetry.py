@@ -18,6 +18,7 @@ Event kinds:
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -33,6 +34,7 @@ from . import scrub as _scrub
 
 _STREAM: Path | None = None
 _STREAM_ENV: str | None = None
+_log = logging.getLogger("fl4write.telemetry")
 _ROUTE_LOCK = threading.Lock()
 
 # --- custody sink (card t_dd1d922a) -----------------------------------------
@@ -328,8 +330,8 @@ def record_route(model: str, ok: bool, latency_s: float, parse_ok: bool,
             st["latency_s"] += latency_s
             st["prompt_tokens"] += pt
             st["completion_tokens"] += ct
-    except Exception:  # telemetry never raises (Sol#5)
-        pass
+    except Exception as exc:  # noqa: BLE001 — telemetry never raises (Sol#5)
+        _log.debug("record_route skipped: %s", type(exc).__name__)
 
 
 def _read_tail(path, max_bytes: int = 8 * 1024 * 1024) -> str:

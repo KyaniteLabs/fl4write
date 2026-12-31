@@ -63,7 +63,7 @@ from .engine_steps import (_Cycle, _PMStep, _budget_short, _escalate_non_github,
                            _fixable_findings, _gate_findings, _is_dependency_skip,
                            _list_merged_guarded, _list_open_prs_guarded, _load_pm_shadow,
                            _merged_since, _on_model_unavailable, _park_plane_down,
-                           _pm_belt_hit, _publish_review, _run_verify_gate)
+                           _pm_belt_hit, _publish_review, _run_static_gate, _run_verify_gate)
 from .engine_steps import MODEL_FAILURE_CAP as MODEL_FAILURE_CAP  # noqa: F401 re-export
 from .engine_steps import _DIR_TEST_RE as _DIR_TEST_RE  # noqa: F401 re-export
 from .engine_steps import _TEST_FILE_RE as _TEST_FILE_RE  # noqa: F401 re-export
@@ -80,7 +80,7 @@ def _mirror_shas(mirrors: list[ForgeAdapter], repo: str, report: CycleReport) ->
             shas |= {pr.head_sha for pr in m.list_open_prs(repo)}
         except (OutOfBoundsWrite, TelemetryCustodyError):
             raise
-        except Exception as exc:  # mirror degrade law
+        except Exception as exc:  # noqa: BLE001 — mirror degrade law
 
             report.mirror_degraded += 1
             log.warning("mirror %s degraded (log+skip, never abort): %s", m.name, exc)
@@ -126,6 +126,12 @@ def _review_pr(
     deferred = _run_verify_gate(pr, config, primary, diff_files, findings, report, deadline)
     if deferred is not None:
         return deferred
+    _run_static_gate(pr, config, primary, diff_files, diff_text, findings, report)
+    if config.static_only:
+        findings, dropped_here = _gate_findings(findings, [], config, report)
+        _publish_review(pr, findings, False, dropped_here, config, primary,
+                        shadow_sink, st, report, post_merge)
+        return ReviewStep.SHADOW if config.shadow else ReviewStep.REVIEWED
 
     try:
         doc = analyze(pr, diff_files, diff_text, config)
@@ -294,7 +300,7 @@ def _poll_fix_merges(config: RepoConfig, primary: ForgeAdapter, report: CycleRep
         report.fix_prs_merged += len(merged)  # Sol audit: was int += list
     except (OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception as exc:  # merge scan must not kill the cycle
+    except Exception as exc:  # noqa: BLE001 — merge scan must not kill the cycle
         log.warning("merge scan failed for %s: %s", config.repo, exc)
         report.alerts.append("owned fix merge scan unavailable — will retry")
 
@@ -676,6 +682,7 @@ def run_cycle(
     run_issues: bool = False,
     run_fixes: bool = False,
     deadline: float | None = None,
+    only_pr: int | None = None,
 ) -> CycleReport:
     """One poll-invariant cycle. `reason` is annotation only — the predicate
     in state.needs_review decides; nothing bypasses it. `get_diff` is
@@ -690,7 +697,14 @@ def run_cycle(
                        run_fixes, deadline)
             mirror_shas = _mirror_shas(mirrors, config.repo, report)
             prs, listing_failed = _list_open_prs_guarded(primary, config, report)
+            if only_pr is not None:
+                prs = [p for p in prs if p.number == only_pr]
             open_numbers, truncated_by_deadline = _open_pr_sweep(c, prs, mirror_shas, trigger_reason)
+
+            # Targeted single-PR invocation never touches unrelated lanes or state pruning.
+            if only_pr is not None:
+                state.save_state(state_path, st)
+                return report
 
             # F11-C011 (reopened F6-C016/C017): every post-review lane checks
             # the remaining budget BEFORE starting — the deadline used to stop

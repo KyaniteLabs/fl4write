@@ -108,7 +108,7 @@ def _forgejo_ci_green(config: RepoConfig, binding: ForgeBinding, sha: str,
                 return False
             if context not in latest or ident > latest[context]["id"]:
                 latest[context] = row
-        if len(rows) < 50:
+        if not rows:
             break
         page += 1
     # Non-vacuous: no statuses at all is NOT green; pending is NOT green.
@@ -177,7 +177,7 @@ def _forgejo_merge(binding: ForgeBinding, repo: str, number: int,
             or observed["head"].get("sha") != head_sha):
         return {}
     merge_sha = observed.get("merge_commit_sha")
-    if not isinstance(merge_sha, str) or not merge_sha:
+    if not isinstance(merge_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", merge_sha):
         return {}
     return {"merged": True, "sha": merge_sha}
 
@@ -204,7 +204,7 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
         prs = _list_open_prs_for_merge(config, binding, page_param, page_size, deadline)
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — scan failure degrades cleanly
 
         log.warning("own-PR scan failed for %s: %s", config.repo, exc)
         return merged
@@ -242,7 +242,7 @@ def check_and_merge_own_prs(config: RepoConfig, bot_identity: str,
             raise
         except FixLaneBlocked as exc:
             log.info("PR #%s not mergeable yet: %s", number, exc)  # per-PR skip, scan continues
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — per-PR failure skips only this row
 
             log.warning("merge failed for #%s: %s", number, exc)
     return merged
@@ -291,18 +291,17 @@ def _own_fix_head_sha(pr_data: dict, config: RepoConfig, number: int) -> str | N
     if not isinstance(head_obj, dict):
         return None
     head_ref = head_obj.get("ref")
-    if not isinstance(head_ref, str) or not head_ref.startswith("fl4write/"):
+    if not isinstance(head_ref, str) or not head_ref.startswith("fl4write/fix-"):
         return None
     head_sha = head_obj.get("sha")
     if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", head_sha):
         log.warning("own-PR scan: unusable head sha on #%s skipped", number)
         return None
-    if "repo" in head_obj:
-        hr = head_obj.get("repo")
-        hr_name = hr.get("full_name") if isinstance(hr, dict) else None
-        if not isinstance(hr_name, str) or hr_name.casefold() != config.repo.casefold():
-            log.warning("own-PR scan: refusing fork/deleted-fork PR #%s", number)
-            return None
+    hr = head_obj.get("repo")
+    hr_name = hr.get("full_name") if isinstance(hr, dict) else None
+    if not isinstance(hr_name, str) or hr_name.casefold() != config.repo.casefold():
+        log.warning("own-PR scan: refusing fork/deleted-fork/unattributed PR #%s", number)
+        return None
     return head_sha
 
 
@@ -331,6 +330,10 @@ def _merge_own_fix_pr(config: RepoConfig, bot_identity: str, binding: ForgeBindi
             return None
         fresh = _ex._commit_ci_green(config, head_sha, number,
                                      deadline=deadline)
+        if fresh is None:
+            log.warning("merge of %s#%s deferred: CI re-probe inconclusive/deadline",
+                        config.repo, number)
+            return None
         if not fresh:
             log.warning("merge of %s#%s deferred: CI flipped since scan",
                         config.repo, number)
@@ -350,7 +353,8 @@ def _merge_own_fix_pr(config: RepoConfig, bot_identity: str, binding: ForgeBindi
                        else _ex._pr_changed_files(config.repo, number, binding=binding)),
         gate_policy=config.gate)
     _ex.merge_own_pr(author=author, bot_identity=bot_identity, ci_green=ci_green,
-                     config=config, merge_decision=merge_decision)
+                     config=config, merge_decision=merge_decision,
+                     expected_head=head_sha, expected_repo=config.repo)
     if forgejo is None:
         _resp = _ex._gh_api("PUT", f"/repos/{config.repo}/pulls/{number}/merge", {
             "merge_method": "squash",
@@ -366,7 +370,7 @@ def _merge_own_fix_pr(config: RepoConfig, bot_identity: str, binding: ForgeBindi
     # proves completion via merged:true plus a real returned sha
     if not isinstance(_resp, dict) or _resp.get("merged") is not True \
             or not isinstance(_resp.get("sha"), str) \
-            or not _resp.get("sha"):
+            or not re.fullmatch(r"[0-9a-fA-F]{40}", _resp["sha"]):
         log.warning("merge of %s#%s did not prove completion: %s",
                     config.repo, number, str(_resp)[:160])
         return False

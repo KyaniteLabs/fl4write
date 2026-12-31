@@ -91,20 +91,25 @@ def _parse_origin(raw: str) -> tuple[str, str, int] | None:
     return scheme, host.casefold(), port if port is not None else _DEFAULT_PORTS[scheme]
 
 
-def _org_forgejo_hosts() -> frozenset[str]:
-    """The DNS name plus the tailnet base the RUNNER exported.
+def _normalize_forgejo_base(raw: str) -> str | None:
+    raw = raw.strip()
+    if not raw:
+        return None
+    if "://" in raw:
+        return raw
+    host = raw.split("/", 1)[0].split(":", 1)[0].strip("[]").lower()
+    if host == "localhost" or host.endswith(".localhost") or host in ("127.0.0.1", "::1"):
+        return f"http://{raw}"
+    return None  # Require explicit scheme for non-loopback Forgejo bases.
 
-    ``FL4WRITE_FORGEJO_API_BASE`` is how the tracked ``*.fj`` configs already
-    receive the tailnet literal (it never lives in the public repo); the
-    guard reads the same runner-owned variable so a config cannot smuggle in
-    a different "org" server.
-    """
+
+def _org_forgejo_hosts() -> frozenset[str]:
+    """The DNS name plus the tailnet base the RUNNER exported."""
     hosts = {ORG_FORGEJO_HOST}
-    raw = os.environ.get("FL4WRITE_FORGEJO_API_BASE", "").strip()
-    if raw:
+    norm = _normalize_forgejo_base(os.environ.get("FL4WRITE_FORGEJO_API_BASE", ""))
+    if norm:
         try:
-            parsed = urllib.parse.urlsplit(raw if "://" in raw else f"http://{raw}")
-            host = parsed.hostname
+            host = urllib.parse.urlsplit(norm).hostname
         except ValueError:
             host = None
         if host:
@@ -114,9 +119,9 @@ def _org_forgejo_hosts() -> frozenset[str]:
 
 def _org_forgejo_origins() -> frozenset[tuple[str, str, int]]:
     origins = {("https", ORG_FORGEJO_HOST, 443)}
-    raw = os.environ.get("FL4WRITE_FORGEJO_API_BASE", "").strip()
-    if raw:
-        origin = _parse_origin(raw if "://" in raw else f"http://{raw}")
+    norm = _normalize_forgejo_base(os.environ.get("FL4WRITE_FORGEJO_API_BASE", ""))
+    if norm:
+        origin = _parse_origin(norm)
         if origin is not None:
             origins.add(origin)
     return frozenset(origins)
@@ -145,11 +150,16 @@ def _has_traversal_segment(raw_path: str) -> bool:
     for seg in raw_path.split("/"):
         if not seg:
             continue
-        once = urllib.parse.unquote(seg)
-        twice = urllib.parse.unquote(once)
-        for cand in (seg, once, twice):
-            if cand in (".", "..") or "/" in cand or "\\" in cand or "\x00" in cand:
+        cur = seg
+        for _ in range(16):
+            if cur in (".", "..") or "/" in cur or "\\" in cur or "\x00" in cur:
                 return True
+            nxt = urllib.parse.unquote(cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        if cur in (".", "..") or "/" in cur or "\\" in cur or "\x00" in cur:
+            return True
     return False
 
 
@@ -227,6 +237,12 @@ def _classify_base(base: str, repo: str | None, *, allow_git_web: bool = False) 
         return False, "host_not_allowlisted", h
     if not _valid_repo_name(repo):
         return False, "unparseable_write_target", h
+    if allow_git_web:
+        clean_path = parsed.path.strip("/")
+        if clean_path.endswith(".git"):
+            clean_path = clean_path[:-4]
+        if clean_path.casefold() != repo.casefold():
+            return False, "unparseable_write_target", h
     owner = repo.split("/", 1)[0].casefold()
     if owner not in owners:
         return False, denied, h

@@ -32,14 +32,16 @@ import math
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from dataclasses import dataclass
 
-from . import http_client, scrub
+from . import http_client, scrub, writeguard
 from .capabilities import RISK_SEVERITY_MAP
 from .config import ModelRoute, RepoConfig
 from .models import Finding, PullRequest, ReviewDoc
+from .telemetry import TelemetryCustodyError
 from .diff_texts import _diff_path_texts, _git_diff_path as _git_diff_path, _split_lines  # Cycle-2 leaf re-import; _git_diff_path re-exported for tests
 # Split modules (structure pass): the hostile-input envelope parser and the
 # semantic severity gates. Names are re-exported so `from fl4write.analyzer
@@ -67,6 +69,13 @@ log = logging.getLogger("fl4write.analyzer")
 MAX_DIFF_CHARS = 60_000
 MAX_FILE_BYTES = 200_000
 _MAX_MODEL_RESPONSE_BYTES = 4 * 1024 * 1024
+_CONTEXT_OVERFLOW_MARKERS = (
+    "exceed_context_size",
+    "context_length_exceeded",
+    "maximum context length",
+    "context window",
+    "n_ctx",
+)
 _ORIG_URLOPEN = urllib.request.urlopen
 _NoRedirect = http_client.NoRedirectHandler
 
@@ -94,25 +103,25 @@ def _diff_line_spans(diff_text: str) -> dict[str, list[tuple[int, int]]]:
         spans[path] = []
         cur: dict | None = None
 
-        def _flush() -> None:
-            if cur is None:
+        def _flush(block: dict | None, target_path: str) -> None:
+            if block is None:
                 return
-            claimed = cur["start"] + max(cur["count"] - 1, 0)
-            if cur["count"] == 0:
+            claimed = block["start"] + max(block["count"] - 1, 0)
+            if block["count"] == 0:
                 return  # pure deletion: no new-file lines exist
-            if cur["present"] == 0:
+            if block["present"] == 0:
                 return  # nothing groundable on the page (e.g. submodule
                 # pointers only, malformed bodies): no span to cite
             # New-file lines present = added (+) plus context (" ") lines;
             # removed (-) lines and the "+++" header are not new-file lines.
-            if cur["present"] < cur["count"]:
-                spans[path].append((cur["start"], cur["start"] + cur["present"] - 1))
+            if block["present"] < block["count"]:
+                spans[target_path].append((block["start"], block["start"] + block["present"] - 1))
             else:
-                spans[path].append((cur["start"], claimed))
+                spans[target_path].append((block["start"], claimed))
 
         for line in _split_lines(text):
             if line.startswith("@@"):
-                _flush()
+                _flush(cur, path)
                 m = re.search(r"\+(\d+)(?:,(\d+))? @@", line)
                 if m:
                     cur = {"start": int(m.group(1)), "count": int(m.group(2) or "1"),
@@ -128,7 +137,7 @@ def _diff_line_spans(diff_text: str) -> dict[str, list[tuple[int, int]]]:
                 # gitlink pointers (a commit hash is not reviewable code)
                 # are not new-file lines.
                 cur["present"] += 1
-        _flush()
+        _flush(cur, path)
     return spans
 
 
@@ -272,11 +281,21 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
         data = request(proxy, route.endpoint, payload)
     else:
         req = urllib.request.Request(route.endpoint, data=json.dumps(payload).encode(), headers=headers, method="POST")
-        with _urlopen(req, timeout=180) as resp:
-            try:
-                raw_bytes = resp.read(_MAX_MODEL_RESPONSE_BYTES + 1)
-            except TypeError:
-                raw_bytes = resp.read()
+        try:
+            with _urlopen(req, timeout=180) as resp:
+                try:
+                    raw_bytes = resp.read(_MAX_MODEL_RESPONSE_BYTES + 1)
+                except TypeError:
+                    raw_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400:
+                detail = f"{exc} {getattr(exc, '_fl4write_body_snippet', '')}".lower()
+                if any(marker in detail for marker in _CONTEXT_OVERFLOW_MARKERS):
+                    raise _ModelBadPayload(
+                        f"route {route.model}: context_overflow (HTTP 400) — "
+                        "lower model.max_diff_chars or use a larger-context fallback"
+                    ) from exc
+            raise
         if len(raw_bytes) > _MAX_MODEL_RESPONSE_BYTES:
             raise _ModelBadPayload(f"route {route.model}: response exceeds {_MAX_MODEL_RESPONSE_BYTES} bytes")
         try:
@@ -431,7 +450,9 @@ def _sample_findings_envelope(pr: PullRequest, routes: list[ModelRoute], prompt:
         for attempt in range(max_attempts):
             try:
                 content = _call_sample(route, prompt, mode, slot=slot)
-            except Exception as exc:  # transport AND validation failures (Sol#4:
+            except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+                raise
+            except Exception as exc:  # noqa: BLE001 — transport AND validation failures (Sol#4:
                 # parse used to happen after the loop — a bad primary never
                 # reached the fallback)
                 if isinstance(exc, _ModelBadPayload):
@@ -487,9 +508,16 @@ class _Grounding:
     file_line_count: int
 
 
+def _effective_diff_limit(config: RepoConfig) -> int:
+    route_cap = getattr(config.model, "max_diff_chars", None)
+    if isinstance(route_cap, int) and route_cap > 0:
+        return min(MAX_DIFF_CHARS, route_cap)
+    return MAX_DIFF_CHARS
+
+
 def _grounding_for(diff_files: set[str], diff_text: str, config: RepoConfig,
                    mode: str, source_limit: int) -> _Grounding:
-    diff_truncated = mode != "file" and len(diff_text or "") > MAX_DIFF_CHARS
+    diff_truncated = mode != "file" and len(diff_text or "") > source_limit
     # Cycle-1 fix: the gates below must judge the text the model actually
     # saw (the truncated slice), not the full diff — checking the full text
     # accepted findings on hunks that were never sent (inert guard).
@@ -597,7 +625,7 @@ def _ground_finding(item: object, g: _Grounding) -> tuple[Finding | None, str | 
     """(grounded, scrubbed finding, None) or (None, drop reason)."""
     try:
         f = _parse_finding(item)
-    except Exception:  # malformed findings are dropped, logged
+    except Exception:  # noqa: BLE001 — malformed findings are dropped, logged
         # MECE round-6 (terra F6-003): redact BEFORE the length slice —
         # slicing first leaked truncated credential prefixes into logs
         return None, f"malformed: {scrub.redact_credentials(str(item))[:80]}"
@@ -638,7 +666,7 @@ def _analyze_once(
     sample fills (0 when voting is off)."""
     if mode == "file" and len(diff_text.encode("utf-8")) > MAX_FILE_BYTES:
         raise ModelUnavailable("whole-file source exceeds the supported byte bound")
-    source_limit = len(diff_text) if mode == "file" else MAX_DIFF_CHARS
+    source_limit = len(diff_text) if mode == "file" else _effective_diff_limit(config)
     prompt = _analysis_prompt(pr, diff_text, config, source_limit)
     raw = _sample_findings_envelope(pr, _model_routes(config), prompt, mode, slot)
 
@@ -717,6 +745,8 @@ def _screen_says_skip(pr: PullRequest, diff_text: str, config: RepoConfig, mode:
                 raise ValueError(f"flag is not a boolean: {type(verdict).__name__}")
             if verdict:
                 return False  # max-aggregation short-circuit: any flagged window goes deep
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 — fall through to the deep model
         log.warning("screen failed for %s#%s (%s) — falling through to the primary model",
                     pr.repo, pr.number, scrub.inline(str(exc), 120))
@@ -725,8 +755,10 @@ def _screen_says_skip(pr: PullRequest, diff_text: str, config: RepoConfig, mode:
     try:
         from . import telemetry as _tel_screen
         _tel_screen.emit("screen_skipped", repo=pr.repo, pr=pr.number, model=route.model)
-    except Exception:  # noqa: BLE001 — telemetry never gates a review
-        pass
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
+    except Exception as exc:  # noqa: BLE001 — telemetry never gates a review
+        log.debug("screen_skipped telemetry emit failed: %s", type(exc).__name__)
     return True
 
 

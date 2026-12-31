@@ -15,7 +15,7 @@ from test_quality_tranche import make_config
 def test_prompt_identity_keeps_and_demotes_exact_path_without_collision(monkeypatch, path):
     paths = [path, 'normal.py', '__fl4write_path_0__', path]
     findings = [Finding(path=p, line=12, severity='Major', rule_id=r, message='bug')
-                for p, r in zip(paths, ['general', 'general', 'general', 'other'])]
+                for p, r in zip(paths, ['general', 'general', 'general', 'other'], strict=True)]
 
     def model(route, prompt, **kwargs):
         rows = re.findall(r'^- \[Major\] (.*):12 \((\w+)\):', prompt, re.MULTILINE)

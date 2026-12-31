@@ -484,6 +484,9 @@ class ForgeAdapter:
         # Fail closed on missing/deleted head.repo (GitHub/Forgejo set head.repo=null
         # when a fork author deletes their fork): unknown origin is treated as a fork.
         is_fork = not (isinstance(head_repo, str) and head_repo.casefold() == repo.casefold())
+        head_ref = head.get("ref")
+        base_raw = p.get("base")
+        base_ref = base_raw.get("ref") if isinstance(base_raw, dict) else None
         try:
             return PullRequest(
                 forge=self.name,
@@ -496,6 +499,8 @@ class ForgeAdapter:
                 author=login or "",
                 is_bot_author=str(user.get("type", "")).lower() == "bot",
                 merged_at=p.get("merged_at") or "",
+                head_ref=head_ref if isinstance(head_ref, str) else "",
+                base_ref=base_ref if isinstance(base_ref, str) else "",
             )
         except Exception as exc:  # noqa: BLE001 — pydantic rejection of a
             # still-odd row degrades THIS row; the listing survives

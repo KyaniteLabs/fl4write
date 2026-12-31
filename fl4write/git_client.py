@@ -23,20 +23,24 @@ from typing import Any, Mapping
 
 from . import writeguard
 
-# Options that consume the NEXT token, before the git subcommand.
-_VALUE_OPTS = ("-c", "-C", "--git-dir", "--work-tree")
+# Options allowed before the git subcommand (value-taking and boolean).
+_FORWARD_VALUE_OPTS = ("-C", "--git-dir", "--work-tree")
+_ALLOWED_FLAG_OPTS = ("-q", "--quiet", "--no-pager", "--bare")
+_FORBIDDEN_CFG_KEYS = ("insteadof", "pushinsteadof", "pushurl", "hookspath")
+_STRIPPED_ENV_KEYS = (
+    "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_EXEC_PATH",
+    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "all_proxy",
+)
+_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 
 
 def hardened_git_env(extra: Mapping[str, str] | None = None, *,
                      base: Mapping[str, str] | None = None,
                      home: str | None = None) -> dict[str, str]:
-    """Env for PRIVILEGED git: global/system config and prompts disabled
-    (GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM -> /dev/null, GIT_CONFIG_NOSYSTEM).
-
-    ``base`` is the env to harden (default: minimal PATH/LANG from the
-    process). ``extra`` is layered LAST (askpass helpers, identity vars).
-    HOME comes from ``base`` when present, else ``home``, else the temp dir.
-    """
+    """Env for PRIVILEGED git: global/system config, hooks, proxies, and
+    prompts disabled."""
     if base is None:
         out: dict[str, str] = {
             "PATH": os.environ.get("PATH", ""),
@@ -44,6 +48,8 @@ def hardened_git_env(extra: Mapping[str, str] | None = None, *,
         }
     else:
         out = dict(base)
+    for k in _STRIPPED_ENV_KEYS:
+        out.pop(k, None)
     out.update({
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_SYSTEM": os.devnull,
@@ -56,41 +62,98 @@ def hardened_git_env(extra: Mapping[str, str] | None = None, *,
     return out
 
 
-def push_remote_target(cmd: list[str], cwd: Path | None,
-                       env: Mapping[str, str] | None) -> tuple[str, str] | None:
-    """(remote_url, owner/repo) when ``cmd`` is a ``git push``, else None."""
-    if not cmd or Path(cmd[0]).name != "git":
-        return None
-    i = 1
-    while i < len(cmd):
-        tok = cmd[i]
-        if tok in _VALUE_OPTS:
-            i += 2
-            continue
-        if tok.startswith("-"):
-            i += 1
-            continue
-        break
-    if i >= len(cmd) or cmd[i] != "push":
-        return None
-    rest = [a for a in cmd[i + 1:] if not a.startswith("-")]
-    remote = rest[0] if rest else "origin"
-    if "://" in remote or remote.startswith("git@"):
-        remote_url = remote
-    else:
-        probe = subprocess.run(
-            ["git", "-c", "core.hooksPath=/dev/null", "remote", "get-url", remote],
-            cwd=str(cwd) if cwd else None, env=dict(env) if env is not None else None,
-            capture_output=True, text=True, timeout=15,
-        )
-        remote_url = probe.stdout.strip() if probe.returncode == 0 else remote
+def _is_forbidden_cfg(entry: str) -> bool:
+    key, sep, val = entry.partition("=")
+    key = key.strip().lower()
+    val = val.strip() if sep else ""
+    if key.startswith("url.") and (key.endswith(".insteadof") or key.endswith(".pushinsteadof")):
+        return True
+    if key.startswith("remote.") and key.endswith(".pushurl"):
+        return True
+    if key == "core.hookspath":
+        return val != os.devnull
+    return False
+
+
+def _extract_repo_from_url(remote_url: str) -> str:
     parsed = urllib.parse.urlsplit(remote_url)
     path = parsed.path.strip("/")
     if path.endswith(".git"):
         path = path[:-4]
     parts = [p for p in path.split("/") if p]
-    repo = f"{parts[-2]}/{parts[-1]}" if len(parts) >= 2 else ""
-    return remote_url, repo
+    return f"{parts[0]}/{parts[1]}" if len(parts) == 2 else ""
+
+
+def _parse_push_remote(args: list[str]) -> str:
+    """Extract target remote (honoring --repo=<url> and --repo <url>)."""
+    i = 0
+    positional: list[str] = []
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            positional.extend(args[i + 1:])
+            break
+        if tok.startswith("--repo="):
+            return tok.split("=", 1)[1]
+        if tok == "--repo" and i + 1 < len(args):
+            return args[i + 1]
+        if tok.startswith("-"):
+            i += 1
+            continue
+        positional.append(tok)
+        i += 1
+    return positional[0] if positional else "origin"
+
+
+def push_remote_target(cmd: list[str], cwd: Path | None,
+                       env: Mapping[str, str] | None) -> tuple[str, str] | None:
+    """(remote_url, owner/repo) when ``cmd`` is a ``git push``, else None.
+
+    Unknown global flags or forbidden ``-c`` URL/push rewrites fail closed
+    when ``push`` appears anywhere in ``cmd``.
+    """
+    if not cmd or Path(cmd[0]).name != "git":
+        return None
+    forward: list[str] = []
+    i = 1
+    while i < len(cmd):
+        tok = cmd[i]
+        if tok == "-c":
+            if i + 1 >= len(cmd):
+                return ("", "") if "push" in cmd[1:] else None
+            if _is_forbidden_cfg(cmd[i + 1]) and "push" in cmd[1:]:
+                return ("", "")
+            i += 2
+            continue
+        if tok in _FORWARD_VALUE_OPTS:
+            if i + 1 >= len(cmd):
+                return ("", "") if "push" in cmd[1:] else None
+            forward.extend([tok, cmd[i + 1]])
+            i += 2
+            continue
+        if any(tok.startswith(f"{opt}=") for opt in _FORWARD_VALUE_OPTS):
+            forward.append(tok)
+            i += 1
+            continue
+        if tok in _ALLOWED_FLAG_OPTS:
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return ("", "") if "push" in cmd[1:] else None
+        break
+    if i >= len(cmd) or cmd[i] != "push":
+        return None
+    remote = _parse_push_remote(cmd[i + 1:])
+    if "://" in remote or remote.startswith("git@"):
+        remote_url = remote
+    else:
+        probe = subprocess.run(
+            ["git", *forward, "-c", f"core.hooksPath={os.devnull}", "remote", "get-url", "--push", remote],
+            cwd=str(cwd) if cwd else None, env=dict(env) if env is not None else None,
+            capture_output=True, text=True, timeout=15,
+        )
+        remote_url = probe.stdout.strip() if probe.returncode == 0 else remote
+    return remote_url, _extract_repo_from_url(remote_url)
 
 
 def guard_git_push(cmd: list[str], cwd: Path | None, env: Mapping[str, str] | None,
@@ -172,6 +235,18 @@ def run_subprocess(cmd: list[str], cwd: Path | None = None, timeout: int = 120,
             except subprocess.TimeoutExpired:
                 _close_pipes(proc)
                 out, err = empty, empty
-        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
+    except BaseException:
+        # SIGTERM/SystemExit/KeyboardInterrupt must still tear down the group.
+        kill_group(pgid)
+        try:
+            proc.communicate(timeout=2)
+        except (subprocess.TimeoutExpired, OSError):
+            _close_pipes(proc)
+        raise
     kill_group(pgid)
+    if len(out) > _MAX_OUTPUT_BYTES:
+        out = out[:_MAX_OUTPUT_BYTES]
+    if len(err) > _MAX_OUTPUT_BYTES:
+        err = err[:_MAX_OUTPUT_BYTES]
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)

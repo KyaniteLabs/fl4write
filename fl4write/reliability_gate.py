@@ -1,4 +1,4 @@
-"""Paired model promotion gate (CS ruling RULING-fl4write-nucbox-20261123.md).
+"""Paired model promotion gate (ruling 2026-11-23).
 
 Evaluates a candidate model against the incumbent on the frozen >= 50-defect
 reliability corpus across paired runs and enforces all four promotion criteria:
@@ -69,9 +69,20 @@ def evaluate_promotion_gate(
     cand_prec = (int(candidate["grounded_tp"]) / cand_denom) if cand_denom > 0 else 0.0
     inc_prec = (int(incumbent["grounded_tp"]) / inc_denom) if inc_denom > 0 else 0.0
 
-    total_calls = max(1, int(candidate["total_calls"]))
-    malformed_rate = int(candidate["malformed_after_retry"]) / total_calls
-    grounding_fail_rate = int(candidate["grounding_failures"]) / total_calls
+    raw_calls = int(candidate["total_calls"])
+    malformed = int(candidate["malformed_after_retry"])
+    grounding = int(candidate["grounding_failures"])
+    if raw_calls <= 0 or malformed < 0 or grounding < 0:
+        malformed_rate = 1.0
+        grounding_fail_rate = 1.0
+    else:
+        malformed_rate = malformed / raw_calls
+        grounding_fail_rate = grounding / raw_calls
+    if not all(
+        math.isfinite(val)
+        for val in (delta, ci_lo, ci_hi, cand_prec, inc_prec, malformed_rate, grounding_fail_rate)
+    ):
+        raise ValueError("promotion gate inputs produced non-finite metric")
 
     checks: dict[str, dict[str, Any]] = {
         "recall_within_5pp_ci95": {

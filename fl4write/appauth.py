@@ -12,7 +12,7 @@ hardcoded (the hardcoded org ID 404'd every personal repo for days).
 Resolution: GET /repos/{owner}/{repo}/installation with the app JWT returns
 the installation covering that exact repo, whichever account owns it.
 
-The private key lives at ~/.sinter/forgejo/github-app-key.pem (never committed).
+The private key lives at ~/.config/fl4write/github-app-key.pem (or FL4WRITE_KEY_PATH; never committed).
 Token generation: JWT from the app key → installation token → use as Bearer.
 Tokens expire in 1 hour; minted once per installation per process, refreshed
 after 50 minutes if a process lives that long.
@@ -21,8 +21,10 @@ after 50 minutes if a process lives that long.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, TypeGuard
 import urllib.error
 import urllib.request
@@ -32,7 +34,7 @@ from . import http_client, writeguard
 
 APP_ID = 3592379
 DEFAULT_INSTALLATION_ID = 129423294  # KyaniteLabs org — used when no repo given
-KEY_PATH = Path.home() / ".sinter" / "forgejo" / "github-app-key.pem"
+KEY_PATH = Path(os.environ.get("FL4WRITE_KEY_PATH", str(Path.home() / ".config" / "fl4write" / "github-app-key.pem")))
 
 # Cycle-6: bound every app-auth body read (a compromised endpoint or
 # MITM must not OOM the cycle) — mirrors forges._bounded_read at API-JSON
@@ -88,14 +90,39 @@ def _key_fingerprint() -> str:
 def _cache_hit(key: object) -> str | None:
     with _CACHE_LOCK:
         entry = _TOKEN_CACHE.get(key)
-    if not entry or len(entry) != 3:
+    if not entry or len(entry) not in (3, 4):
         return None
-    token, minted, fingerprint = entry
-    if time.monotonic() - minted >= _TOKEN_TTL:
+    if len(entry) == 4:
+        token, minted, fingerprint, ttl = entry
+    else:
+        token, minted, fingerprint = entry
+        ttl = _TOKEN_TTL
+    if not fingerprint:
         return None
-    if fingerprint != _key_fingerprint():
+    if time.monotonic() - minted >= ttl:
+        return None
+    current_fp = _key_fingerprint()
+    if not current_fp or fingerprint != current_fp:
         return None
     return token
+
+
+def _token_ttl_from_response(data: dict) -> float:
+    """Derive cache TTL from GitHub's expires_at with 60s margin, capped at _TOKEN_TTL."""
+    raw = data.get("expires_at")
+    if not isinstance(raw, str) or not raw:
+        return float(_TOKEN_TTL)
+    try:
+        text = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        remaining = dt.timestamp() - time.time() - 60.0
+        if remaining <= 0:
+            return 0.0
+        return min(float(_TOKEN_TTL), remaining)
+    except ValueError:
+        return float(_TOKEN_TTL)
 
 
 def _make_jwt_with_fingerprint() -> tuple[str, str]:
@@ -161,13 +188,16 @@ def resolve_installation_id(repo: str) -> int:
             f"({type(data).__name__})"
         )
     account = data.get("account")
-    if isinstance(account, dict) and isinstance(account.get("login"), str):
-        expected_owner = repo.split("/", 1)[0].casefold()
-        if account["login"].casefold() != expected_owner:
-            raise RuntimeError(
-                f"installation resolution for {repo}: returned installation belongs to "
-                f"different account {account['login']!r}"
-            )
+    if not isinstance(account, dict) or not isinstance(account.get("login"), str) or not account["login"]:
+        raise RuntimeError(
+            f"installation resolution for {repo}: missing account login"
+        )
+    expected_owner = repo.split("/", 1)[0].casefold()
+    if account["login"].casefold() != expected_owner:
+        raise RuntimeError(
+            f"installation resolution for {repo}: returned installation belongs to "
+            f"different account {account['login']!r}"
+        )
     iid = data.get("id")
     if isinstance(iid, bool) or not isinstance(iid, int) or iid <= 0:
         raise RuntimeError(
@@ -186,8 +216,7 @@ def get_installation_token(repo: str | None = None) -> str:
     hit = _cache_hit(installation_id)
     if hit is not None:
         return hit
-    jwt_token = _make_jwt()
-    key_fp = _key_fingerprint()
+    jwt_token, key_fp = _make_jwt_with_fingerprint()
     req = urllib.request.Request(
         f"https://api.github.com/app/installations/{installation_id}/access_tokens",
         method="POST",
@@ -211,8 +240,10 @@ def get_installation_token(repo: str | None = None) -> str:
     # whole cache lifetime while the CLI still selected the bot identity
     if not _valid_token(token):
         raise RuntimeError("app token response: unusable token — refusing to cache/export")
-    with _CACHE_LOCK:
-        _TOKEN_CACHE[installation_id] = (token, time.monotonic(), key_fp)
+    ttl = _token_ttl_from_response(data)
+    if key_fp and ttl > 0:
+        with _CACHE_LOCK:
+            _TOKEN_CACHE[installation_id] = (token, time.monotonic(), key_fp, ttl)
     return token
 
 
@@ -261,8 +292,7 @@ def get_repository_token(repo: str, bot_login: str) -> str:
         raise RuntimeError("configured bot does not match the signing GitHub App")
     permissions = {"contents": "write", "pull_requests": "write", "issues": "write",
                    "actions": "read", "statuses": "read"}
-    jwt_token = _make_jwt()
-    key_fp = _key_fingerprint()
+    jwt_token, key_fp = _make_jwt_with_fingerprint()
     req = urllib.request.Request(
         f"https://api.github.com/app/installations/{installation_id}/access_tokens",
         data=json.dumps({"repositories": [repo.split("/", 1)[1]],
@@ -292,6 +322,8 @@ def get_repository_token(repo: str, bot_login: str) -> str:
         raise RuntimeError(
             "GitHub App token scope could not be verified: "
             f"got {data.get('permissions')!r}, want {permissions!r}")
-    with _CACHE_LOCK:
-        _TOKEN_CACHE[cache_key] = (token, time.monotonic(), key_fp)
+    ttl = _token_ttl_from_response(data)
+    if key_fp and ttl > 0:
+        with _CACHE_LOCK:
+            _TOKEN_CACHE[cache_key] = (token, time.monotonic(), key_fp, ttl)
     return token

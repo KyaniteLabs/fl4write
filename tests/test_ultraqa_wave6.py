@@ -178,7 +178,7 @@ class TestReliabilityHarnessHardening:
             return subprocess.CompletedProcess(cmd, 1, "", "refused")
 
         monkeypatch.setattr(subprocess, "run", fake_run)
-        reliability.gather_remote_serving_state("nucbox")
+        reliability.gather_remote_serving_state("serving-host.example")
         assert "StrictHostKeyChecking=no" not in " ".join(captured["cmd"])
         assert "BatchMode=yes" in captured["cmd"]
         assert "--" in captured["cmd"]

@@ -403,7 +403,7 @@ class TestMergeScanRegression:
 
         monkeypatch.setattr("fl4write.executor.check_and_merge_own_prs", fake_scan)
         c = make_config()
-        c = c.model_copy(update={"fix": cfg.FixLaneConfig(enabled=True)})
+        c = c.model_copy(update={"fix": cfg.FixLaneConfig(enabled=True, merge_own_prs=True)})
         monkeypatch.setattr("fl4write.engine.adapter_for", lambda b: forge)
         monkeypatch.setattr(
             "fl4write.analyzer._call_model",

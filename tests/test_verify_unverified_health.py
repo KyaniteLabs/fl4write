@@ -31,7 +31,8 @@ def events(monkeypatch):
     # git steps succeed; anything else must never run on a policy exit
     def fake_run(argv, **kw):
         if argv[0] == "git":
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            out = "b" * 40 if argv[:2] == ["git", "rev-parse"] else ""
+            return subprocess.CompletedProcess(argv, 0, out, "")
         raise AssertionError(f"policy-unverified path ran a test command: {argv}")
     monkeypatch.setattr(executor, "_run", fake_run)
     return got
@@ -82,7 +83,11 @@ def test_passed_and_failed_outcomes_are_reported(monkeypatch, events):
     def evidence(green):
         def fake(argv, wd, timeout, env, junit):
             if not green:
-                junit.write_text('<testsuite tests="1" failures="1" errors="0"/>')
+                junit.write_text(
+                    '<testsuite tests="1" failures="1" errors="0">'
+                    '<testcase classname="t" name="t0"><failure message="fail"/></testcase>'
+                    '</testsuite>'
+                )
             return green, subprocess.CompletedProcess(argv, 0 if green else 1, "1 failed", "")
         return fake
 

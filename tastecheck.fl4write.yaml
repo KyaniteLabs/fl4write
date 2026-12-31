@@ -2,7 +2,7 @@ repo: KyaniteLabs/tastecheck
 forges:
   forgejo:
     role: primary
-    api_base: https://git.kyanitelabs.tech/api/v1
+    api_base: ${FL4WRITE_FORGEJO_API_BASE}
     token_env: CODESITTER_FORGEJO_TOKEN
   github:
     role: mirror

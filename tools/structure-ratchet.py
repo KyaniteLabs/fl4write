@@ -40,6 +40,11 @@ def compare(measured: dict, baseline: dict) -> list[str]:
         got_pct, cap_pct = float(measured[PCT_KEY]), float(baseline[PCT_KEY])
         if got_pct > cap_pct + PCT_TOLERANCE:
             problems.append(f"{PCT_KEY}: {got_pct} > baseline {cap_pct} (+{PCT_TOLERANCE} tolerance)")
+        elif got_pct < cap_pct - PCT_TOLERANCE:
+            problems.append(
+                f"{PCT_KEY}: {got_pct} < baseline {cap_pct} — improvement! lower "
+                f"tools/structure-baseline.json {PCT_KEY} to {got_pct} in this change"
+            )
     return problems
 
 

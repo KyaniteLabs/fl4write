@@ -1,4 +1,4 @@
-"""Tests for CS ruling (RULING-fl4write-nucbox-20261123.md) Q3 & Q4 controls."""
+"""Tests for promotion/screen ruling (2026-11-23) Q3 & Q4 controls."""
 from __future__ import annotations
 
 import json

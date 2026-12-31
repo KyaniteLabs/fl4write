@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -124,6 +125,10 @@ class TestStructureRatchet:
     def test_pct_tolerance_absorbs_float_noise(self, tmp_path):
         assert self._run(tmp_path, {**self.BASE, "duplicated_lines_pct": 3.70}) == 0
 
+    def test_pct_improvement_demands_lower_baseline(self, tmp_path, capsys):
+        assert self._run(tmp_path, {**self.BASE, "duplicated_lines_pct": 3.50}) == 1
+        assert "lower tools/structure-baseline.json duplicated_lines_pct to 3.5" in capsys.readouterr().err
+
     def test_missing_or_garbage_fails(self, tmp_path):
         assert self._run(tmp_path, {"large_files": 13}) == 1
         (tmp_path / "m.json").write_text("{not json")
@@ -135,6 +140,34 @@ class TestStructureRatchet:
         for k in ratchet.COUNT_KEYS:
             assert isinstance(base[k], int) and base[k] >= 0
         assert isinstance(base[ratchet.PCT_KEY], float)
+
+    def test_repo_tree_stays_under_large_file_ceiling(self):
+        """Layer 6 runs LAST in CI, from shared tooling this repo cannot import,
+        so an oversized file only surfaced as a red final step after every
+        other gate had passed. Measure the tracked source tree here with the
+        same rule (non-blank, not lone punctuation; 800 significant lines) so
+        the fast gate names the offending path instead."""
+        # Mirrors scripts/structure_signals.py in KyaniteLabs/.github.
+        LARGE_FILE_LINES = 800
+        SOURCE_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".swift"}
+        SKIP_PARTS = {"node_modules", "dist", "build", "vendor", "third_party", ".venv", "venv", "__pycache__",
+                      "coverage", ".ci-results", ".ci-contract"}
+        trivial = re.compile(r"^[\s{}()\[\];,:]*$")
+        listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, check=True).stdout
+        sizes = []
+        for name in sorted(n for n in listed.decode("utf-8").split("\0") if n):
+            rel = Path(name)
+            if rel.suffix not in SOURCE_SUFFIXES or ".min." in rel.name or SKIP_PARTS.intersection(rel.parts):
+                continue
+            path = ROOT / rel
+            if not path.is_file() or path.is_symlink() or path.stat().st_size > 1_000_000:
+                continue
+            count = sum(1 for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if not trivial.match(line))
+            sizes.append((count, name))
+        assert sizes, "git ls-files listed no source files"
+        oversize = sorted((n, p) for n, p in sizes if n > LARGE_FILE_LINES)
+        assert not oversize, f"files over {LARGE_FILE_LINES} significant lines: {oversize}"
 
 
 class TestDocTruthStamp:
@@ -242,3 +275,27 @@ class TestWorkflowInvariants:
         assert "python3 -m mypy" in text and "set -euo pipefail" in text
         for rel in (".forgejo/workflows/ci.yml", ".github/workflows/ci.yml"):
             assert "FL4WRITE_STAMP" not in (ROOT / rel).read_text(), rel
+
+    def test_pr_checkout_fetches_history_for_base_diff_gates(self):
+        """The coverage ratchet and diff-mutmut diff against origin/<base>,
+        which only exists when the PR checkout fetches every branch. A
+        shallow PR checkout failed two hosted runs with "diff-base
+        'origin/main' could not be resolved or diffed" after every test
+        had passed."""
+        def depth_for(event: str, expr: str) -> int:
+            # act/JS truthiness: `cond && a || b` falls through to b when a is 0.
+            m = re.fullmatch(r"\$\{\{\s*github\.event_name\s*(==|!=)\s*'([\w-]+)'\s*&&\s*(\d+)\s*\|\|\s*(\d+)\s*\}\}", expr)
+            assert m, f"unexpected fetch-depth expression: {expr!r}"
+            cond = (event == m[2]) if m[1] == "==" else (event != m[2])
+            left = int(m[3]) if cond else 0
+            return left or int(m[4])
+
+        assert "origin/${GITHUB_BASE_REF}" in (ROOT / "tools" / "ci-fast.sh").read_text(encoding="utf-8")
+        assert "origin/$BASE_REF" in (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
+        # Both hosts run ci-fast.sh on pull_request, so both carry the expression.
+        for ci_rel in (".forgejo/workflows/ci.yml", ".github/workflows/ci.yml"):
+            checkout = [s for s in _steps(_wf(ci_rel)) if "actions/checkout@" in str(s.get("uses", ""))][0]
+            expr = checkout["with"]["fetch-depth"]
+            assert depth_for("pull_request", expr) == 0, ci_rel
+            for other_event in ("push", "schedule", "workflow_dispatch"):
+                assert depth_for(other_event, expr) == 1, (ci_rel, other_event)

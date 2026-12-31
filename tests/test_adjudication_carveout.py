@@ -196,18 +196,21 @@ class TestEnvExpansion:
     def test_tracked_config_resolves_the_endpoint_from_the_environment(self, monkeypatch):
         endpoint = "http://192.168.1.72:8908/v1/chat/completions"
         monkeypatch.setenv("FL4WRITE_MODEL_ENDPOINT", endpoint)
+        monkeypatch.setenv("FL4WRITE_FORGEJO_API_BASE", "https://git.kyanitelabs.tech/api/v1")
         config = load_config(TRACKED)
         assert config.model.endpoint == endpoint
 
     def test_expanded_endpoint_is_accepted_by_the_destination_guard(self, monkeypatch):
         endpoint = "http://192.168.1.72:8908/v1/chat/completions"
         monkeypatch.setenv("FL4WRITE_MODEL_ENDPOINT", endpoint)
+        monkeypatch.setenv("FL4WRITE_FORGEJO_API_BASE", "https://git.kyanitelabs.tech/api/v1")
         config = load_config(TRACKED)
         assert credential_endpoint_trusted(config.model.endpoint, trusted="192.168.1.72:8908")
         assert not credential_endpoint_trusted(config.model.endpoint, trusted="")
 
     def test_missing_endpoint_environment_fails_loudly(self, monkeypatch):
         monkeypatch.delenv("FL4WRITE_MODEL_ENDPOINT", raising=False)
+        monkeypatch.setenv("FL4WRITE_FORGEJO_API_BASE", "https://git.kyanitelabs.tech/api/v1")
         with pytest.raises(ValueError, match="FL4WRITE_MODEL_ENDPOINT"):
             load_config(TRACKED)
 

@@ -31,16 +31,18 @@ flock -n 9 2>>"$LOG" || {
     exit 1
 }
 
-export CODESITTER_GITHUB_TOKEN=$(gh auth token 2>/dev/null)
-if [ -z "$CODESITTER_GITHUB_TOKEN" ]; then
-    echo "$(date -Iseconds) ERROR: no gh token available" >> "$LOG"
-    exit 1
+if [ -z "${CODESITTER_GITHUB_TOKEN:-}" ]; then
+    _gh_tok=$(gh auth token 2>/dev/null || true)
+    export CODESITTER_GITHUB_TOKEN="$_gh_tok"
+    unset _gh_tok
 fi
-# Cycle-5: fail fast on a revoked/expired token instead of burning a full
-# cycle that dies on its first authenticated call.
-if ! gh auth status --hostname github.com >/dev/null 2>&1; then
-    echo "$(date -Iseconds) ERROR: gh token invalid (gh auth status failed) — cycle ABORTED" >> "$LOG"
-    exit 1
+if [ -n "${CODESITTER_GITHUB_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
+    if ! gh auth status --hostname github.com >/dev/null 2>&1; then
+        echo "$(date -Iseconds) WARN: gh auth status failed — GitHub mirror/PRs degraded this cycle (Forgejo continues)" >> "$LOG"
+        unset CODESITTER_GITHUB_TOKEN
+    fi
+elif [ -z "${CODESITTER_GITHUB_TOKEN:-}" ]; then
+    echo "$(date -Iseconds) WARN: no GitHub token available — GitHub repos skipped/degraded (Forgejo continues)" >> "$LOG"
 fi
 
 # MECE round-6 (sol F6-E05): a failed cd silently ran the cycle from an
@@ -65,7 +67,7 @@ if ! git pull -q origin main 2>>"$LOG"; then
     exit 1
 fi
 
-# Hosts without ~/.sinter/config.json read the model key from .bashrc.
+# Hosts without a local model config store read the model key from .bashrc.
 # Non-interactive shells never reach .bashrc exports, so pull it here.
 # Cycle-4: strip exactly one wrapping quote layer (single or double).
 # The old `tr -d '"'` deleted every INTERIOR quote and never touched
@@ -95,7 +97,7 @@ _bashrc_export() {  # $1 = VAR name; prints the unquoted value or nothing
 FL4WRITE_ENV_FILE=${FL4WRITE_ENV_FILE:-$HOME/.config/fl4write/env}
 _ENV_FILE_USABLE=no
 if [ -f "$FL4WRITE_ENV_FILE" ]; then
-    _env_mode=$(stat -c %a "$FL4WRITE_ENV_FILE" 2>/dev/null || echo '?')
+    _env_mode=$(stat -c %a "$FL4WRITE_ENV_FILE" 2>/dev/null || stat -f %Lp "$FL4WRITE_ENV_FILE" 2>/dev/null || echo '?')
     case "$_env_mode" in
         600|400) _ENV_FILE_USABLE=yes ;;
         *)
@@ -129,18 +131,26 @@ done
 unset _cred _env_mode
 # --- end credential delivery --------------------------------------------
 if [ -z "${CODESITTER_DEEPSEEK_KEY:-}" ]; then
-    export CODESITTER_DEEPSEEK_KEY=$(_bashrc_export CODESITTER_DEEPSEEK_KEY)
+    _ds_key=$(_bashrc_export CODESITTER_DEEPSEEK_KEY)
+    export CODESITTER_DEEPSEEK_KEY="$_ds_key"
+    unset _ds_key
 fi
 # Forgejo fleet (2026-09-01, CEO-approved): same .bashrc-invisible-to-cron
 # extraction for the Forgejo bot token — inert until the key exists (empty
 # export + zero active forgejo configs = never called).
 if [ -z "${CODESITTER_FORGEJO_TOKEN:-}" ]; then
-    export CODESITTER_FORGEJO_TOKEN=$(_bashrc_export CODESITTER_FORGEJO_TOKEN)
+    _fj_tok=$(_bashrc_export CODESITTER_FORGEJO_TOKEN)
+    export CODESITTER_FORGEJO_TOKEN="$_fj_tok"
+    unset _fj_tok
 fi
 
 # Lever 3b (2026-09-27): the tracked fl4write config takes its LAN model
 # endpoint from the environment (${FL4WRITE_MODEL_ENDPOINT} placeholder).
 # Without it the hourly scheduler alert-fallbacks this repo every cycle.
+if [ -z "${CODESITTER_FORGEJO_TOKEN:-}" ] && [ -z "${CODESITTER_GITHUB_TOKEN:-}" ]; then
+    echo "$(date -Iseconds) ERROR: neither CODESITTER_FORGEJO_TOKEN nor CODESITTER_GITHUB_TOKEN is set — cycle ABORTED" >> "$LOG"
+    exit 1
+fi
 if [ -z "${FL4WRITE_MODEL_ENDPOINT:-}" ]; then
     export FL4WRITE_MODEL_ENDPOINT=http://127.0.0.1:46378/v1/chat/completions
 fi
@@ -168,7 +178,9 @@ echo "$(date -Iseconds) custody: $CUSTODY_PROBE" >> "$LOG"
 # aborts config load fail-loud (config.py, Lever 3b) and the Forgejo repos
 # alert-fallback the cycle until the runner host's ~/.bashrc exports it.
 if [ -z "${FL4WRITE_FORGEJO_API_BASE:-}" ]; then
-    export FL4WRITE_FORGEJO_API_BASE=$(_bashrc_export FL4WRITE_FORGEJO_API_BASE)
+    _fj_base=$(_bashrc_export FL4WRITE_FORGEJO_API_BASE)
+    export FL4WRITE_FORGEJO_API_BASE="$_fj_base"
+    unset _fj_base
 fi
 if [ -z "${FL4WRITE_FORGEJO_API_BASE:-}" ]; then
     echo "$(date -Iseconds) WARN: FL4WRITE_FORGEJO_API_BASE empty after extraction — the Forgejo configs' api_base placeholder fails load-loud and those repos alert-fallback this cycle (export it in ~/.bashrc on the runner host)" >> "$LOG"
@@ -248,7 +260,7 @@ run_one() {
     exec 9>&-  # NEVER inherit the flock fd — orphaned workers must not
                # silently block the next cycle (the Architect's trap)
     slug=$(printf '%s' "$f" | tr '/' '_')
-    OUT=$(timeout 900 python3 -m fl4write.cli "$f" --fixes --issues 2>&1)
+    OUT=$(timeout -k 30 900 python3 -m fl4write.cli "$f" --fixes --issues 2>&1)
     rc=$?
     # full detail to the per-repo log; runner.log keeps the aggregate surface
     printf '%s\n' "$OUT" >> "logs/$slug.log" 2>/dev/null || true
@@ -291,3 +303,6 @@ echo "$(date -Iseconds) cycle: $OK ok / $ERR errors" >> "$LOG"
 
 # Cap the log (slow growth, but nothing trimmed it ever).
 tail -c 1M "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG" || rm -f "$LOG.tmp"
+if [ "$ERR" -gt 0 ]; then
+    exit 1
+fi

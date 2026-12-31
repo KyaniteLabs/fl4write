@@ -30,10 +30,38 @@ from typing import Any, Callable
 Transport = Callable[[str, str, "dict[str, Any] | None"], Any]
 
 MAX_PAGES = 10
+MAX_BODY = 4 * 1024 * 1024
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"redirect refused ({code})", headers, fp,
+        )
+
+
+def _safe_opener() -> urllib.request.OpenerDirector:
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        _NoRedirectHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_OPENER = _safe_opener()
 
 
 def _http_transport(token: str) -> Transport:
     def call(method: str, url: str, data: dict[str, Any] | None = None) -> Any:
+        scheme = (urllib.parse.urlsplit(url).scheme or "").lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"refused non-HTTP(S) URL scheme: {scheme!r}")
         body = json.dumps(data).encode() if data is not None else None
         req = urllib.request.Request(url, data=body, method=method, headers={
             "Authorization": f"token {token}",
@@ -41,8 +69,10 @@ def _http_transport(token: str) -> Transport:
             "Content-Type": "application/json",
             "User-Agent": "fl4write-ci-failure-issue/1",
         })
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            raw = resp.read()
+        with _OPENER.open(req, timeout=20) as resp:
+            raw = resp.read(MAX_BODY + 1)
+        if len(raw) > MAX_BODY:
+            raise RuntimeError(f"response exceeds {MAX_BODY} bytes")
         return json.loads(raw) if raw else None
     return call
 
@@ -61,7 +91,7 @@ def find_open_issue(call: Transport, api: str, repo: str, title: str) -> int | N
             num = it.get("number")
             if it.get("title") == title and isinstance(num, int) and not isinstance(num, bool):
                 return num
-        if len(items) < 50:
+        if not items:
             return None
     return None
 

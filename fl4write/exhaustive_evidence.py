@@ -19,6 +19,13 @@ def _canonical(value) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
+def _summarize_ids(ids: Any) -> dict[str, Any]:
+    return {
+        "count": len(ids),
+        "sha256": hashlib.sha256(_canonical(ids)).hexdigest(),
+    }
+
+
 def recon_ledger_context(ledger: dict) -> dict:
     """Summarize test identities for inference only; preserve the evidence ledger."""
     if "ledger" not in ledger:
@@ -27,10 +34,11 @@ def recon_ledger_context(ledger: dict) -> dict:
     for row in ledger["ledger"]:
         projected = {key: value for key, value in row.items() if key != "test_ids"}
         if "test_ids" in row:
-            projected["test_ids_summary"] = {
-                "count": len(row["test_ids"]),
-                "sha256": hashlib.sha256(_canonical(row["test_ids"])).hexdigest(),
-            }
+            projected["test_ids_summary"] = _summarize_ids(row["test_ids"])
+        if isinstance(row.get("fix"), dict) and "test_ids" in row["fix"]:
+            fix_copy = {k: v for k, v in row["fix"].items() if k != "test_ids"}
+            fix_copy["test_ids_summary"] = _summarize_ids(row["fix"]["test_ids"])
+            projected["fix"] = fix_copy
         rows.append(projected)
     return {**ledger, "ledger": rows}
 

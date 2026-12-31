@@ -38,6 +38,13 @@ log = logging.getLogger("fl4write.config")
 _SEVERITY_ORDER = ["Critical", "Major", "Minor", "Nit"]
 _TONE_PATTERN = "^(quiet|balanced|assertive|roast)$"
 _FORK_TONE_PATTERN = "^(quiet|balanced|assertive)$"
+_FORBIDDEN_TOKEN_ENVS = frozenset({"PATH", "PYTHONPATH", "HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SHELL", "IFS"})
+_FORBIDDEN_TOKEN_PREFIXES = ("GIT_", "SSH_", "LD_", "DYLD_")
+_RESERVED_MODEL_KEY_ENVS = frozenset({
+    "GH_TOKEN", "CODESITTER_GITHUB_TOKEN", "CODESITTER_FORGEJO_TOKEN",
+    "GITHUB_TOKEN", "FORGEJO_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+})
+_VALID_PATH_FILTER_KEYS = frozenset({"include", "exclude", "ignore"})
 
 
 class UntrustedConfigError(ValueError):
@@ -161,6 +168,9 @@ class ForgeBinding(_StrictModel):
     def _token_env_nonblank(cls, v: str) -> str:
         if not v.strip() or any(c.isspace() or ord(c) < 0x20 for c in v):
             raise ValueError(f"token_env must be a non-blank env var name, got {v!r}")
+        up = v.upper()
+        if up in _FORBIDDEN_TOKEN_ENVS or up.startswith(_FORBIDDEN_TOKEN_PREFIXES):
+            raise ValueError(f"token_env {v!r} targets a reserved process environment variable")
         return v
     # REQUIRED + NON-EMPTY: no default — a default or empty value silently
     # omits auth instead of failing (MECE round-1, sol F1-005); "" would make
@@ -189,11 +199,19 @@ class ModelRoute(_StrictModel):
         return v
 
     key_env: str = ""  # empty = no auth header
+
+    @field_validator("key_env")
+    @classmethod
+    def _key_env_safe(cls, v: str) -> str:
+        if v and (any(c.isspace() or ord(c) < 0x20 for c in v) or v != v.strip()):
+            raise ValueError(f"key_env must not contain whitespace/control characters, got {v!r}")
+        return v
     # MECE round-5 (luna F5-003): NaN/Infinity temperature serializes as
     # invalid JSON and <=0 max_tokens is an unusable request — bound both
     # (pydantic ge/le comparisons reject NaN by construction)
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4000, ge=1, le=1_048_576)
+    max_diff_chars: int | None = Field(default=None, ge=1000, le=500_000)
     seed: int | None = None  # reproducibility for regression triage
     thinking: typing.Literal["enabled", "disabled"] | None = None
     reasoning_effort: typing.Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
@@ -214,7 +232,7 @@ class ModelRoute(_StrictModel):
 
 class FixLaneConfig(_StrictModel):
     enabled: bool = False
-    merge_own_prs: bool = True  # asserted in code at the merge call site too
+    merge_own_prs: bool = False  # explicit opt-in; asserted in code at merge call site too
     max_fix_depth: int = Field(default=2, ge=0, le=20)  # re-review x fix loop cap; escalate on exceed
     fork_policy: str = Field(default="comment-only", pattern="^comment-only$")
     dependency_policy: str = Field(
@@ -561,6 +579,9 @@ class RepoConfig(_StrictModel):
     shadow: bool = False  # True = log findings, post nothing
     gatekeeper: bool = True  # nit-filter second pass (fail-open)
     issues_enabled: bool = False  # issues-lane triage (comment-only)
+    static_checks: bool = False  # opt-in deterministic MP1-MP9 static checks
+    static_only: bool = False  # deterministic-only mode: zero LLM calls
+    comorbidity_sweep: bool = False  # opt-in recursive comorbidity twin-hunting sweep
     bot_login: str = Field(default="fl4write[bot]", min_length=1)  # the account comments post AS; the
     # hijack-defense author check must match this or we reject our own
     # persistent comment and double-post (inaugural finding)
@@ -611,10 +632,10 @@ class RepoConfig(_StrictModel):
         # auth implicitly exports the forge credential as GH_TOKEN and
         # CODESITTER_GITHUB_TOKEN — a model key_env using either name would
         # receive the App token as the model endpoint's Bearer
-        for _reserved in ("GH_TOKEN", "CODESITTER_GITHUB_TOKEN"):
+        for _reserved in _RESERVED_MODEL_KEY_ENVS:
             if _reserved in _key_envs:
                 raise ValueError(
-                    f"model key_env {_reserved!r} is reserved for forge app auth")
+                    f"model key_env {_reserved!r} is reserved and cannot be sent to a model endpoint")
         _forges = raw.get("forges")
         if isinstance(_forges, dict):
             _seen_envs: dict[str, str] = {}
@@ -654,9 +675,30 @@ class RepoConfig(_StrictModel):
             if not rule_id or rule_id.strip() != rule_id:
                 raise ValueError(f"invalid rule id: {rule_id!r}")
             if len(rule_id) > 80 or any(ord(c) < 0x20 or c.isspace() or c == "\x00" for c in rule_id):
-                # F14-A08: control/whitespace/oversize rule ids fail on model validate too;
-                # load_config additionally rejects backticks for YAML files.
                 raise ValueError(f"review rule id {rule_id!r} contains unsafe characters")
+        return v
+
+    @field_validator("path_filters")
+    @classmethod
+    def _path_filter_keys_valid(cls, v: dict[str, list[str]]) -> dict[str, list[str]]:
+        bad = sorted(set(v) - _VALID_PATH_FILTER_KEYS)
+        if bad:
+            raise ValueError(f"unknown path_filters key(s): {bad}; expected {sorted(_VALID_PATH_FILTER_KEYS)}")
+        return v
+
+    @field_validator("known_env_failures")
+    @classmethod
+    def _known_env_failures_clean(cls, v: list[str]) -> list[str]:
+        for item in v:
+            if not item.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in item):
+                raise ValueError(f"known_env_failures entry must be non-blank without control chars: {item!r}")
+        return v
+
+    @field_validator("signature_vote_n")
+    @classmethod
+    def _vote_n_odd(cls, v: int) -> int:
+        if v % 2 == 0:
+            raise ValueError(f"signature_vote_n must be odd to avoid ties, got {v}")
         return v
 
     @field_validator("severity_vocab")
@@ -761,7 +803,7 @@ def _iter_model_fields(obj) -> Iterator[tuple[str, object]]:
             ann = args[0] if len(args) == 1 and args[0] is bool else ann
         if ann is bool:
             yield name, getattr(obj, name)
-    for name, field in obj.model_fields.items():
+    for name, _field in obj.model_fields.items():
         val = getattr(obj, name)
         if hasattr(val, "model_fields"):  # nested model
             yield from _iter_model_fields(val)
@@ -846,7 +888,7 @@ def _expand_env(value, source: str, *, allow_expand: bool = True):
 
 def load_config(path: str | Path, *, expand_env: bool = True) -> RepoConfig:
     """Fail-loud loader: config errors abort the cycle, never silently skip."""
-    raw = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+    raw = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)  # noqa: S506 — subclasses yaml.SafeLoader
     if not isinstance(raw, dict):
         raise ValueError(f"config {path!s} must be a YAML mapping, got {type(raw).__name__}")
     raw = _expand_env(raw, source=str(path), allow_expand=expand_env)

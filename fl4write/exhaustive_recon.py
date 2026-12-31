@@ -154,7 +154,9 @@ class ReconProgress:
     def cascade(self, index, prompt, request, route, screen_route, call):
         """Screen-then-deep dispatch for one chunk: the cheap route flags
         suspect chunks and only flagged chunks reach the primary route. Both
-        passes are charged — screening never rides free on the call budget."""
+        passes are charged — screening never rides free on the call budget.
+        System-1 screen routes split oversized chunk content via window_lines
+        and OR the window verdicts."""
         from .exhaustive_core import Deferred, _RECON_SYSTEM, _SCREEN_SYSTEM
 
         key = _digest(prompt)
@@ -168,10 +170,15 @@ class ReconProgress:
                     or (not entry["flagged"] and entry["response"] is not None)):
                 raise Deferred("recon checkpoint chunk differs from current request")
             return entry["flagged"], (entry["response"] if entry["flagged"] else None), True
-        verdict = self._charged_call(request, screen_route, prompt, call, _SCREEN_SYSTEM, "flag")
-        if set(verdict) != {"flag"} or not isinstance(verdict["flag"], bool):
-            raise Deferred("model unavailable or returned unusable output: screen verdict is not a boolean flag")
-        if not verdict["flag"]:
+        flagged = False
+        for sub_prompt in _screen_prompts(prompt, screen_route):
+            verdict = self._charged_call(request, screen_route, sub_prompt, call, _SCREEN_SYSTEM, "flag")
+            if set(verdict) != {"flag"} or not isinstance(verdict["flag"], bool):
+                raise Deferred("model unavailable or returned unusable output: screen verdict is not a boolean flag")
+            if verdict["flag"]:
+                flagged = True
+                break
+        if not flagged:
             return False, None, False
         return True, self._charged_call(request, route, prompt, call, _RECON_SYSTEM, "findings"), False
 
@@ -186,6 +193,26 @@ class ReconProgress:
                 {"prompt_sha256": _digest(prompt), "flagged": flagged, "response": response}
             )
             self.save()
+
+
+def _screen_prompts(prompt: str, screen_route: ModelRoute) -> list[str]:
+    """Apply systemone.window_lines to the JSON envelope's content field when
+    the screen route uses the /v1/systemone protocol."""
+    if getattr(screen_route, "protocol", "chat") != "systemone":
+        return [prompt]
+    from .systemone import window_lines
+
+    try:
+        payload = json.loads(prompt)
+    except (ValueError, TypeError):
+        return [prompt]
+    if not isinstance(payload, dict) or not isinstance(payload.get("content"), str):
+        return [prompt]
+    max_chars = getattr(screen_route, "screen_window_chars", 1400) or 1400
+    wins = window_lines(payload["content"], max_chars=max_chars)
+    if len(wins) <= 1:
+        return [prompt]
+    return [json.dumps({**payload, "content": w}, sort_keys=True) for w in wins]
 
 
 def _fake_call(queue, ordinal):
@@ -319,32 +346,42 @@ class _ConcurrentPass:
             raise Deferred("model call or reserved output-token budget exhausted before full coverage")
 
     def cascade_window(self, window: list[_Task], admissible: int) -> None:
-        from .exhaustive_core import Deferred, _RECON_SYSTEM, _SCREEN_SYSTEM
+        from .exhaustive_core import Deferred, _RECON_SYSTEM, _SCREEN_SYSTEM, _validated
 
         progress = self.progress
-        # Cascade window, phase one: dispatch every admissible screen leg.
-        screens = []
+        # Cascade window, phase one: dispatch every admissible screen leg
+        # (systemone routes split oversized content into windows and OR verdicts).
+        screen_groups: list[list[Future[dict[Any, Any]]]] = []
         for offset in range(admissible):
-            progress.charge()
             path, source, digest, start, end, prompt = window[offset]
-            screens.append(self.pool.submit(
-                _invoke, self._call_for(self.fresh_dispatched + offset), self.screen_route, prompt,
-                _SCREEN_SYSTEM, "flag"))
-        self.fresh_dispatched += admissible
+            group: list[Future[dict[Any, Any]]] = []
+            for sub_prompt in _screen_prompts(prompt, self.screen_route):
+                if not progress.admits(self.request, self.screen_route, progress.value["attempts"]):
+                    raise Deferred("model call or reserved output-token budget exhausted before full coverage")
+                progress.charge()
+                group.append(self.pool.submit(
+                    _invoke, self._call_for(self.fresh_dispatched), self.screen_route, sub_prompt,
+                    _SCREEN_SYSTEM, "flag"))
+                self.fresh_dispatched += 1
+            screen_groups.append(group)
         # Phase two: consume the screens in coverage order. Clean verdicts
         # ahead of the first flagged chunk accept immediately (nothing can
         # precede them); flagged ones reserve-then-dispatch their deep leg
         # into the same pool.
-        # A row is True (clean, accepted ahead of the first flag), None
-        # (clean but held behind a flag) or the deep leg's findings dict.
         deeps: list[tuple[int, Future[dict[Any, Any]]]] = []
         rows: list[dict[Any, Any] | Literal[True] | None] = [None] * admissible
-        for offset, future in enumerate(screens):
+        resolved_clean: list[bool] = [False] * admissible
+        for offset, group in enumerate(screen_groups):
             path, source, digest, start, end, prompt = window[offset]
-            verdict = _await_leg(future, keep_deferred=True)
-            if set(verdict) != {"flag"} or not isinstance(verdict["flag"], bool):
-                raise Deferred("model unavailable or returned unusable output: screen verdict is not a boolean flag")
-            if not verdict["flag"]:
+            flagged = False
+            for future in group:
+                verdict = _await_leg(future, keep_deferred=True)
+                if set(verdict) != {"flag"} or not isinstance(verdict["flag"], bool):
+                    raise Deferred("model unavailable or returned unusable output: screen verdict is not a boolean flag")
+                if verdict["flag"]:
+                    flagged = True
+            if not flagged:
+                resolved_clean[offset] = True
                 if not deeps:
                     rows[offset] = True
                     progress.accept_screened(prompt, False, None)
@@ -356,11 +393,34 @@ class _ConcurrentPass:
             deeps.append((offset, self.pool.submit(
                 _invoke, self._call_for(self.fresh_dispatched), self.route, prompt, _RECON_SYSTEM, "findings")))
             self.fresh_dispatched += 1
-        # Phase three: consume the deep legs in coverage order — findings
-        # and entries are held, never written here, so the window's accepts
-        # stay strictly in index order.
+        # Phase three: consume the deep legs in coverage order and flush each
+        # contiguous completed prefix to the checkpoint immediately.
+        commit_cursor = 0
+        while commit_cursor < admissible and rows[commit_cursor] is True:
+            commit_cursor += 1
         for offset, future in deeps:
             rows[offset] = self._await_findings_leg(future, window[offset][5], keep_deferred=True)
+            while commit_cursor < admissible:
+                cur_row = rows[commit_cursor]
+                if cur_row is True:
+                    commit_cursor += 1
+                    continue
+                if cur_row is not None:
+                    cpath, csrc, cdig, cstart, cend, cprompt = window[commit_cursor]
+                    self.findings += _validated(cur_row, cpath, cstart, cend, csrc)
+                    progress.accept_screened(cprompt, True, cur_row)
+                    self.coverage.append(_coverage_row(cpath, csrc, cdig, cstart, cend))
+                    rows[commit_cursor] = True
+                    commit_cursor += 1
+                    continue
+                if resolved_clean[commit_cursor]:
+                    cpath, csrc, cdig, cstart, cend, cprompt = window[commit_cursor]
+                    progress.accept_screened(cprompt, False, None)
+                    self.coverage.append(_coverage_row(cpath, csrc, cdig, cstart, cend))
+                    rows[commit_cursor] = True
+                    commit_cursor += 1
+                    continue
+                break
         self._accept_cascade_rows(window, rows)
 
     def _accept_cascade_rows(self, window: list[_Task],
@@ -406,7 +466,8 @@ def _concurrent_pass(sources, request, route, screen_route, ledger, progress, ca
     ]
     run = _ConcurrentPass(request, route, screen_route, progress, caller, fake_queue)
     run.replay_prefix(tasks, screened)
-    with ThreadPoolExecutor(max_workers=request["concurrency"]) as pool:
+    pool = ThreadPoolExecutor(max_workers=request["concurrency"])
+    try:
         run.pool = pool
         window_start = len(run.coverage)
         while window_start < len(tasks):
@@ -419,6 +480,11 @@ def _concurrent_pass(sources, request, route, screen_route, ledger, progress, ca
             else:
                 run.plain_window(window, admissible)
             window_start += admissible
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
     return run.findings, run.coverage
 
 

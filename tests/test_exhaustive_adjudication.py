@@ -12,6 +12,11 @@ from fl4write.exhaustive_publication import PublicationError, ledger_body
 from test_exhaustive import _args, _git, _repo, _responses, _state
 
 
+@pytest.fixture(autouse=True)
+def _trust_fixture_forge_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FL4WRITE_FORGEJO_API_BASE", "http://127.0.0.1:9/api")
+
+
 FINDING = {"path": "value.py", "line": 1, "evidence": "VALUE = 1", "severity": "Major", "message": "bad value"}
 
 
@@ -58,7 +63,7 @@ def test_three_desk_verified_rounds_preserve_raw_findings_and_streak(tmp_path, m
         assert len(calls) == previous + 1
         assert state["round"] == previous
         _accept(args, state["pending_round"])
-        assert exhaustive.run(args) == (0 if previous == 2 and ledger_issue else 2)
+        assert exhaustive.run(args) == 2
         state = _state(args.state_dir)
         assert len(calls) == previous + 1  # Resume reuses sealed recon.
         assert state["consecutive_green"] == previous + 1
@@ -68,7 +73,7 @@ def test_three_desk_verified_rounds_preserve_raw_findings_and_streak(tmp_path, m
         assert row["test_ids"] and row["tested_head"] == _git(repo, "rev-parse", "HEAD")
         assert row["recon_evidence_bundle"] != row["evidence_bundle"]
         exhaustive._load_state(next(args.state_dir.glob("*/state.json")), exhaustive._identity(repo)[1])
-    assert state["certified_sha"] == (_git(repo, "rev-parse", "HEAD") if ledger_issue else None)
+    assert state["certified_sha"] is None  # process isolation never certifies on forge ledger
     public = ledger_body(state, "fixture/repo")
     assert '"valid_finding_count": 0' in public and '"finding_count": 1' in public
     assert "PRIVATE_DESK_EVIDENCE" not in public and "value.py" not in public

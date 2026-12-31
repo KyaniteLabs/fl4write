@@ -50,8 +50,8 @@ def _loopback_host(host: str) -> bool:
 
 
 def _trust_entry(entry: str) -> tuple[str | None, str, int | None] | None:
-    """Parse one FL4WRITE_TRUSTED_MODEL_ENDPOINTS entry: `host`, `host:port`,
-    or `scheme://host[:port]/...`. Malformed entries return None (fail closed)."""
+    """Parse one FL4WRITE_TRUSTED_MODEL_ENDPOINTS entry: `host` (https:443),
+    `host:port`, or `scheme://host[:port]/...`. Malformed entries return None."""
     import ipaddress
     from urllib.parse import urlsplit
 
@@ -83,10 +83,10 @@ def _trust_entry(entry: str) -> tuple[str | None, str, int | None] | None:
             if not (1 <= port <= 65535):
                 return None
             return None, host, port
-        return None, host, None
+        return "https", host, 443
     try:
         ipaddress.ip_address(entry)
-        return None, entry, None
+        return "https", entry, 443
     except ValueError:
         pass
     host, sep, port_str = entry.partition(":")
@@ -99,24 +99,12 @@ def _trust_entry(entry: str) -> tuple[str | None, str, int | None] | None:
         if not (1 <= port <= 65535):
             return None
         return None, host, port
-    return None, host, None
+    return "https", host, 443
 
 
-def credential_endpoint_trusted(endpoint: str, trusted: str | None = None) -> bool:
-    """May the host send an environment credential to `endpoint`?
-
-    Fail-closed and destination-keyed (the credential NAME cannot be
-    enumerated — any host secret is a valid `key_env`). Loopback is trusted
-    implicitly; anything else must appear in FL4WRITE_TRUSTED_MODEL_ENDPOINTS.
-    `trusted` overrides the environment list (test seam)."""
+def _matches_trusted_list(scheme: str, host: str, port: int | None, trusted: str | None) -> bool:
     import os
 
-    destination = _endpoint_destination(endpoint)
-    if destination is None:
-        return False
-    scheme, host, port = destination
-    if _loopback_host(host):
-        return True
     raw = os.environ.get(TRUSTED_MODEL_ENDPOINTS_ENV) if trusted is None else trusted
     for entry in (raw or "").replace(",", " ").split():
         parsed = _trust_entry(entry)
@@ -130,10 +118,51 @@ def credential_endpoint_trusted(endpoint: str, trusted: str | None = None) -> bo
     return False
 
 
+def credential_endpoint_trusted(endpoint: str, trusted: str | None = None) -> bool:
+    """May the host send an environment credential to `endpoint`?
+
+    Fail-closed and destination-keyed (the credential NAME cannot be
+    enumerated — any host secret is a valid `key_env`). Loopback is trusted
+    implicitly; anything else must appear in FL4WRITE_TRUSTED_MODEL_ENDPOINTS.
+    `trusted` overrides the environment list (test seam)."""
+    destination = _endpoint_destination(endpoint)
+    if destination is None:
+        return False
+    scheme, host, port = destination
+    if _loopback_host(host):
+        return True
+    return _matches_trusted_list(scheme, host, port, trusted)
+
+
+def _trusted_forge_origins() -> set[tuple[str, str, int]]:
+    import os
+
+    origins: set[tuple[str, str, int]] = {
+        ("https", "api.github.com", 443),
+        ("https", "git.kyanitelabs.tech", 443),
+    }
+    raw = os.environ.get("FL4WRITE_FORGEJO_API_BASE", "").strip()
+    if raw:
+        dest = _endpoint_destination(raw)
+        if dest is not None and dest[2] is not None:
+            origins.add((dest[0], dest[1], dest[2]))
+    return origins
+
+
+def forge_endpoint_trusted(api_base: str, trusted: str | None = None) -> bool:
+    """May the host send a forge token_env credential to ``api_base``?"""
+    dest = _endpoint_destination(api_base)
+    if dest is None or dest[2] is None:
+        return False
+    scheme, host, port = dest
+    if (scheme, host, port) in _trusted_forge_origins():
+        return True
+    return _matches_trusted_list(scheme, host, port, trusted)
+
+
 def assert_credential_endpoints_trusted(config: RepoConfig, *, source: str) -> None:
-    """Refuse to admit a config whose credential-bearing route aims at an
-    endpoint the operator has not authorized. `source` names the config path
-    for the operator-facing error."""
+    """Refuse to admit a config whose credential-bearing model OR forge route
+    aims at an endpoint the operator has not authorized."""
     for name, route in (("model", config.model), ("fallback_model", config.fallback_model),
                         ("screen_model", config.screen_model)):
         if route is None or not route.key_env:
@@ -143,3 +172,11 @@ def assert_credential_endpoints_trusted(config: RepoConfig, *, source: str) -> N
                 f"{name}.key_env {route.key_env!r} would send a host credential to "
                 f"untrusted endpoint {route.endpoint!r} (config: {source}); name that "
                 f"host in {TRUSTED_MODEL_ENDPOINTS_ENV} to authorize the destination")
+    for fname, binding in config.forges.items():
+        if not binding.token_env:
+            continue
+        if not forge_endpoint_trusted(binding.api_base):
+            raise ValueError(
+                f"forges.{fname}.token_env {binding.token_env!r} would send a host credential to "
+                f"untrusted forge api_base {binding.api_base!r} (config: {source}); name that "
+                f"origin in FL4WRITE_FORGEJO_API_BASE or {TRUSTED_MODEL_ENDPOINTS_ENV}")

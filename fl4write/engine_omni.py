@@ -276,6 +276,8 @@ def _probe_head(primary: ForgeAdapter, repo: str) -> str | None:
     import re as _re_sha
     try:
         _h = primary.head_check_runs(repo)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception:  # noqa: BLE001 - probing never blocks a sweep
         _h = None
     if isinstance(_h, (tuple, list)) and len(_h) == 2 \
@@ -290,6 +292,8 @@ def _probe_head(primary: ForgeAdapter, repo: str) -> str | None:
     if callable(_hs):
         try:
             _sha = _hs(repo)
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception:  # noqa: BLE001 - probing never blocks a sweep
             return None
         if isinstance(_sha, str) and _re_sha.fullmatch(r"[0-9a-f]{40}", _sha):

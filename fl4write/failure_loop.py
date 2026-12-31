@@ -112,17 +112,21 @@ def scrub_output(output: str, exact_secrets: Iterable[str] = ()) -> list[str]:
 
 
 def protected_path(path: str) -> bool:
-    """True when a path's parts name a guard/auth/merge surface or match the configured merge policy."""
+    """True when a path's parts name a guard/auth/merge surface or match the configured merge policy.
+
+    Fails closed when ``FL4WRITE_PROTECTED_PATHS`` is unset or unreadable.
+    """
     parts = [p.lower() for p in Path(path).parts]
     if any(tok in part for part in parts for tok in PROTECTED_TOKENS):
         return True
-    if os.environ.get(mergepolicy.POLICY_ENV, "").strip():
-        try:
-            patterns = mergepolicy.load_protected_paths()
-            if any(mergepolicy._matches(path, pat) for pat in patterns):
-                return True
-        except mergepolicy.PolicyUnavailable:
+    if not os.environ.get(mergepolicy.POLICY_ENV, "").strip():
+        return True
+    try:
+        patterns = mergepolicy.load_protected_paths()
+        if any(mergepolicy._matches(path, pat) for pat in patterns):
             return True
+    except mergepolicy.PolicyUnavailable:
+        return True
     return False
 
 
@@ -177,6 +181,17 @@ class FailureEvent:
         }
 
 
+def _valid_node_id(node_id: str) -> bool:
+    if not node_id:
+        return True
+    if not node_id.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in node_id):
+        return False
+    file_part = node_id.split("::", 1)[0]
+    if file_part.startswith(("/", "\\")) or "\\" in file_part or ".." in Path(file_part).parts:
+        return False
+    return True
+
+
 def record_failure(
     *,
     kind: str,
@@ -193,9 +208,9 @@ def record_failure(
 ) -> FailureEvent:
     """Append the telemetry event and the generated registry row.
 
-    Raises on malformed structured metadata (kind/repo/SHA) — a row that
-    cannot name its target is not evidence. Scrubbing happens before either
-    sink sees the output.
+    Raises on malformed structured metadata (kind/repo/SHA/node_id) — a row
+    that cannot name its target is not evidence. Scrubbing happens before
+    either sink sees the output.
     """
     if kind not in EVENT_KINDS:
         raise ValueError(f"unknown failure kind {kind!r}; expected one of {EVENT_KINDS}")
@@ -207,6 +222,12 @@ def record_failure(
     if not node:
         match = _FAILED_RE.search(output or "")
         node = match.group(1) if match else ""
+    if not _valid_node_id(node):
+        raise ValueError(f"unsafe pytest node_id: {scrub.redact_credentials(node)!r}")
+    node = scrub.redact_credentials(scrub.controls(node))
+    for value in exact_secrets:
+        if value and len(value) >= 8:
+            node = node.replace(value, "[scrubbed-secret]")
     ts = _now()
     event_id = hashlib.sha256(
         f"{ts}|{kind}|{repo}|{head_sha}|{cmd}|{node}".encode("utf-8")
@@ -329,9 +350,9 @@ def regression_test_source(event: FailureEvent) -> str:
             '    assert "guardrail" in reason\n'
         )
     elif event.kind == "test_failure":
-        if not event.node_id:
+        if not event.node_id or not _valid_node_id(event.node_id):
             raise ValueError(
-                "cannot generate a regression test: the event has no failing pytest node id")
+                "cannot generate a regression test: the event has no safe failing pytest node id")
         body += (
             "import subprocess\n"
             "import sys\n"
@@ -411,12 +432,12 @@ def _junit_output(path: Path, rc: int) -> str:
     row and `FAILED <node>` extraction work exactly as for a host run. The
     container returns only the report; classnames map back to paths by the
     dotted-module / `TestClass` convention."""
-    import xml.etree.ElementTree as ET
+    from .junit_parse import JUnitParseError, read_safe_xml_root
 
     lines: list[str] = []
     try:
-        root = ET.parse(path).getroot()
-    except (OSError, ET.ParseError) as exc:
+        root, _raw = read_safe_xml_root(path)
+    except JUnitParseError as exc:
         return f"isolated run produced no readable junit report: {exc}"
     failed = total = 0
     for case in root.iter("testcase"):
@@ -504,12 +525,29 @@ def run_command(workdir: Path | str, cmd: str, pass_env: Iterable[str] = (),
     if image:
         return _run_command_isolated(Path(workdir), argv, timeout, image, cmd)
     home = tempfile.mkdtemp(prefix="fl4write-loop-home-")
+    py_path = str(workdir)
+    try:
+        import importlib.util as _iu
+        import site as _site
+
+        _user_site = _site.getusersitepackages()
+        _spec = _iu.find_spec("pytest")
+        _need_user_site = _spec is None
+        if not _need_user_site and isinstance(_user_site, str) and _spec is not None and _spec.origin:
+            try:
+                _need_user_site = Path(_spec.origin).resolve().is_relative_to(Path(_user_site).resolve())
+            except (OSError, ValueError):
+                _need_user_site = False
+        if _need_user_site and isinstance(_user_site, str) and Path(_user_site).is_dir():
+            py_path = f"{py_path}{os.pathsep}{_user_site}"
+    except (ImportError, OSError, ValueError):
+        pass
     env = {
         "PATH": os.environ.get("PATH", ""),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
         "HOME": home,
-        "PYTHONPATH": str(workdir),
+        "PYTHONPATH": py_path,
     }
     for name in pass_env:
         if name in os.environ:
@@ -566,7 +604,7 @@ def _commit_and_push(workdir: Path, paths: list[str], *, repo: str, branch: str,
     _run(["git", "branch", "-M", "--", branch], cwd=workdir, env=git_env)
     push_env = _git_hardened_env(_push_token_env(workdir, token))
     try:
-        push = _run(["git", "push", "-q", push_url,
+        push = _run(["git", "push", "-q", "--", push_url,
                      f"HEAD:refs/heads/{branch}"],
                     cwd=workdir, timeout=120, env=push_env)
     finally:
@@ -677,6 +715,9 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-push", action="store_true", help="local only: no commit, push or fix PR")
     args = ap.parse_args(argv)
 
+    if not _SHA_RE.fullmatch(args.head or ""):
+        print(json.dumps({"ok": False, "error": f"head must be a full 40-hex commit SHA, got {args.head!r}"}))
+        return 2
     config = load_config(args.config)
     if args.model_endpoint:
         from .config import ModelRoute
@@ -700,7 +741,7 @@ def _cli(argv: list[str] | None = None) -> int:
             _run(["git", "init", "-q"], cwd=workdir, env=git_env)
             env = _git_hardened_env(_push_token_env(workdir, token))
             try:
-                fetch = _run(["git", "fetch", "-q", "--depth", "1", fetch_url, args.head],
+                fetch = _run(["git", "fetch", "-q", "--depth", "1", "--", fetch_url, args.head],
                              cwd=workdir, timeout=300, env=env)
             finally:
                 _drop_askpass(env)

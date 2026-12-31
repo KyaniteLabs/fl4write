@@ -291,7 +291,7 @@ class TestMECERound8SolB:
 
         p = tmp_path / "telemetry.jsonl"
         lines = ['{"kind": "model_call", "model": "m1", "ok": true}']
-        for i in range(1501):
+        for _i in range(1501):
             lines.append('{"kind": "review", "model": "m1"}')
         p.write_text("\n".join(lines) + "\n", encoding="utf-8")
         monkeypatch.setattr(tel, "_path", lambda: p)

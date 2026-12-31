@@ -79,13 +79,13 @@ class TestSandboxEnv:
 
         monkeypatch.setenv("CODESITTER_GITHUB_TOKEN", "ghs_secret")
         monkeypatch.setenv("CODESITTER_DEEPSEEK_KEY", "di_secret")
-        monkeypatch.setenv("HOME", "/home/simon")
+        monkeypatch.setenv("HOME", "/home/runneruser")
         monkeypatch.setenv("PYTHONPATH", "/custom")
         env = executor._sandbox_env()
         assert "CODESITTER_GITHUB_TOKEN" not in env and "CODESITTER_DEEPSEEK_KEY" not in env
         # MECE round-1 (luna F1-02): executed code must not see the real home
         # (~/.sinter etc.) — HOME points at a throwaway sandbox dir
-        assert env.get("HOME") != "/home/simon"
+        assert env.get("HOME") != "/home/runneruser"
         assert env["HOME"].startswith(tempfile.gettempdir()) or "sandbox-home" in env["HOME"]
         assert set(env) <= set(executor._TEST_ENV_ALLOW) | {"HOME", "PYTHONPATH"}
 

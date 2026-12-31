@@ -37,42 +37,31 @@ done
 OUT_DIR="$OUT_BASE/run-$STAMP"
 mkdir -p "$OUT_DIR"
 
-# --- endpoint: the CHAMPION route (CHAMPION-ROUTE-HASH route=127.0.0.1:46377
-# on the serving host).  The llama-server binds 127.0.0.1, so the tailnet-IP
-# form (http://100.113.174.74:46377/...) is REFUSED from every host including
-# the serving host itself (verified 2026-10-15: curl -> 000 everywhere;
-# loopback answers).  The measurement therefore runs ON the serving host
-# against loopback.  NOTE (route story, decision pending): run-cycle.sh
-# exports FL4WRITE_MODEL_ENDPOINT=http://127.0.0.1:46399 (CRACK-Ornith);
-# this cadence deliberately measures the CHAMPION route, not that one.
+# --- endpoint: the CHAMPION route (configured via FL4WRITE_REL_ENDPOINT;
+# defaults to local loopback so no private/tailnet IP is committed).
 ENDPOINT="${FL4WRITE_REL_ENDPOINT:-http://127.0.0.1:46377/v1/chat/completions}"
 
 # --- derive serving host from endpoint if not explicitly given ---
 if [ "$SERVING_HOST_GIVEN" = 0 ]; then
-  # Extract host:port from URL; strip protocol and path
   _ep_host="${ENDPOINT#http://}"
   _ep_host="${_ep_host#https://}"
   _ep_host="${_ep_host%%/*}"
   _ep_ip="${_ep_host%%:*}"
-  # Map endpoint host -> authorized ssh target (LAW 20: bare tailnet IPs are
-  # refused by tailscale policy; only ssh-config aliases are authorized).
-  # Loopback / this machine -> local collection.  Unmapped hosts fail with an
-  # actionable message instead of a broken ssh attempt later.
   case "$_ep_ip" in
     127.0.0.1|localhost|::1|"$(hostname)"|"$(hostname -s 2>/dev/null || true)")
       SERVING_HOST="" ;;
-    100.113.174.74|nucbox)
-      # Endpoint is this machine's own address -> collect locally on the
-      # serving host; otherwise reach it via the authorized alias.
-      if hostname -I 2>/dev/null | tr ' ' '\n' | grep -qx "$_ep_ip"; then
-        SERVING_HOST=""
-      else
-        SERVING_HOST="${FL4WRITE_SERVING_SSH:-nucbox}"
-      fi ;;
     *)
-      echo "PREFLIGHT FAILED: cannot derive an authorized ssh target for endpoint host '$_ep_ip'." >&2
-      echo "Pass --serving-host HOST (authorized ssh alias) or --serving-host '' for local collection." >&2
-      exit 1 ;;
+      if [ -n "${FL4WRITE_SERVING_SSH:-}" ] && { [ -z "${FL4WRITE_SERVING_HOST:-}" ] || [ "$_ep_ip" = "$FL4WRITE_SERVING_HOST" ]; }; then
+        if hostname -I 2>/dev/null | tr ' ' '\n' | grep -qx "$_ep_ip"; then
+          SERVING_HOST=""
+        else
+          SERVING_HOST="${FL4WRITE_SERVING_SSH}"
+        fi
+      else
+        echo "PREFLIGHT FAILED: cannot derive an authorized ssh target for endpoint host '$_ep_ip'." >&2
+        echo "Set FL4WRITE_SERVING_SSH (and optionally FL4WRITE_SERVING_HOST), or pass --serving-host HOST / ''." >&2
+        exit 1
+      fi ;;
   esac
 fi
 

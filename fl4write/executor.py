@@ -76,13 +76,15 @@ PATCH_SYSTEM = (
     "and the repo's law. Reply ONLY with JSON: {\"fixed_content\": str} where "
     "fixed_content is the ENTIRE file with the fix applied. Do not add comments "
     "explaining what you did. Do not change anything except what the finding "
-    'requires. If you cannot fix it, reply {"fixed_content": null}.'
+    "requires. Preserve existing passing behavior (when patching tests, keep "
+    "preservation assertions alongside the regression check for the defect). "
+    'If you cannot fix it, reply {"fixed_content": null}.'
 )
 
 # Test subprocesses see a MINIMAL environment — model-generated patches and
 # organic-PR tests are EXECUTED CODE and must never reach tokens, keys, or the
 # secret store (the lethal trifecta). MECE round-1 audit (luna F1-02): keeping
-# the real HOME let executed code read ~/.sinter/config.json (all org keys) —
+# the real HOME let executed code read ~/.config secret stores (all org keys) —
 # HOME now points at a throwaway sandbox dir created per process.
 _TEST_ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TMPDIR", "PYTHONPATH", "SYSTEMROOT")
 _SANDBOX_HOME: str | None = None
@@ -118,7 +120,7 @@ _kill_group = git_client.kill_group
 def _sandbox_home() -> str:
     """One throwaway HOME per process for executed code. Residual boundary
     (documented, MECE round 1): a determined same-user process can still read
-    ABSOLUTE paths (/Users/<runner>/.sinter/...) — true isolation needs OS
+    ABSOLUTE paths (/Users/<runner>/.config/...) — true isolation needs OS
     privilege separation (dedicated runner user), tracked for the sandbox
     tranche. This closes every HOME-relative secret store (~/.sinter, ~/.ssh,
     ~/.aws, ~/.codex/auth.json) and the env-var secret surface."""
@@ -142,16 +144,26 @@ def _sandbox_env_for(home: str) -> dict[str, str]:
     if py_bin and py_bin not in cur_path.split(os.pathsep):
         out["PATH"] = py_bin + (os.pathsep + cur_path if cur_path else "")
     out["HOME"] = home
-    # user-site packages (e.g. pytest) live under the REAL home's .local —
-    # re-expose ONLY that library dir (never the secret stores in ~/.sinter)
+    # user-site packages (e.g. pytest) live under the REAL home's .local /
+    # Library/Python — re-expose that dir when pytest is missing or resolves
+    # inside user site-packages, since HOME is redirected to the sandbox dir.
     try:
+        import importlib.util as _iu
         import site as _site
-        real_user = Path(_site.getusersitepackages())
-        if real_user.is_dir():
+        _user_site = _site.getusersitepackages()
+        real_user = Path(_user_site) if isinstance(_user_site, str) else None
+        _spec = _iu.find_spec("pytest")
+        _need_user_site = _spec is None
+        if not _need_user_site and real_user is not None and _spec is not None and _spec.origin:
+            try:
+                _need_user_site = Path(_spec.origin).resolve().is_relative_to(real_user.resolve())
+            except (OSError, ValueError):
+                _need_user_site = False
+        if _need_user_site and real_user is not None and real_user.is_dir():
             prev = out.get("PYTHONPATH")
             out["PYTHONPATH"] = str(real_user) + (os.pathsep + prev if prev else "")
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 — sandbox user-site probe never blocks
+        log.debug("user-site pytest probe skipped: %s", type(exc).__name__)
     for k in list(out):
         if any(s in k.upper() for s in _SECRET_ENV_KEYS):
             out.pop(k, None)
@@ -385,8 +397,12 @@ def _push_token_env(workdir: Path, token: str) -> dict[str, str]:
     temp dir; callers MUST call _drop_askpass() before running any tests."""
     askpass_dir = Path(tempfile.mkdtemp(prefix="fl4write-askpass-"))
     helper = askpass_dir / "askpass.sh"
-    helper.write_text("#!/bin/sh\necho " + shlex.quote(token) + "\n")
-    helper.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        helper.write_text("#!/bin/sh\nprintf '%s\\n' " + shlex.quote(token) + "\n")
+        helper.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    except BaseException:
+        shutil.rmtree(askpass_dir, ignore_errors=True)
+        raise
     env = _sandbox_env()
     env["GIT_ASKPASS"] = str(helper)
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -454,10 +470,10 @@ def _pytest_evidence(argv: list[str], cwd: Path, timeout: int,
     i = 0
     while i < len(xml_argv):
         tok = xml_argv[i]
-        if tok in ("--junitxml", "--junit-prefix"):
+        if tok in ("--junitxml", "--junit-xml", "--junit-prefix"):
             i += 2  # drop the option and its separate value
             continue
-        if tok.startswith("--junitxml=") or tok.startswith("--junit-prefix="):
+        if tok.startswith(("--junitxml=", "--junit-xml=", "--junit-prefix=")):
             i += 1
             continue
         cleaned.append(tok)
@@ -483,30 +499,22 @@ def _pytest_evidence(argv: list[str], cwd: Path, timeout: int,
     if result.returncode != 0:
         return False, result
     try:
-        import xml.etree.ElementTree as ET
+        from .junit_parse import JUnitParseError, parse_junit
+
         if not junit_path.exists():
             log.warning("pytest exited 0 but wrote no junit evidence — treating as "
                         "failure (killed-suite class, UltraQA P4)")
             return False, result
-        root = ET.parse(junit_path).getroot()
-        # pytest emits <testsuites><testsuite tests=.. failures=.. errors=..>
-        suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
-        if not suites:
-            log.warning("pytest junit evidence has no testsuite element — failure")
+        _ids, green, _digest, counts = parse_junit(junit_path)
+        executed = counts["tests"] - counts["skipped"]
+        if executed <= 0 or counts["failures"] or counts["errors"] \
+                or counts["disabled"] or counts["ignored"]:
+            log.warning("pytest junit evidence not green (tests=%s skipped=%s failures=%s errors=%s disabled=%s ignored=%s)",
+                        counts["tests"], counts["skipped"], counts["failures"],
+                        counts["errors"], counts["disabled"], counts["ignored"])
             return False, result
-        # MECE round-4 (glm F4-1): aggregate every testsuite (some runners
-        # emit several) — reading only the first could bless hidden failures
-        tests = sum(int(s.get("tests", "0") or 0) for s in suites)
-        failures = sum(int(s.get("failures", "0") or 0) for s in suites)
-        errors = sum(int(s.get("errors", "0") or 0) for s in suites)
-        skipped = sum(int(s.get("skipped", "0") or 0) for s in suites)
-        executed = tests - skipped
-        if executed <= 0 or failures or errors:
-            log.warning("pytest junit evidence not green (tests=%s skipped=%s failures=%s errors=%s)",
-                        tests, skipped, failures, errors)
-            return False, result
-        return True, result
-    except Exception as exc:  # noqa: BLE001 — evidence failure is a gate failure
+        return green, result
+    except (JUnitParseError, Exception) as exc:  # noqa: BLE001 — evidence failure is a gate failure
         log.warning("pytest junit evidence unreadable (%s) — treating as failure", exc)
         return False, result
 
@@ -528,7 +536,7 @@ def _run_tests(cwd: Path, config: RepoConfig, test_image: str | None = None) -> 
     credentials, read-only tree) and fails CLOSED when the image/runtime is
     invalid or unavailable. Unset keeps the process sandbox.
     """
-    default = os.environ.get("CODESITTER_TEST_CMD", "python3 -m pytest tests/ -x -q --tb=line")
+    default = os.environ.get("CODESITTER_TEST_CMD", f"{sys.executable} -m pytest tests/ -x -q --tb=line")
     if config.test_cmd and any(m in config.test_cmd for m in ("&&", ";", "|")):
         log.warning("fix-gate fail-closed: chained test_cmd %r has no host-controlled "
                     "runner evidence (UltraQA P4)", config.test_cmd)
@@ -541,7 +549,8 @@ def _run_tests(cwd: Path, config: RepoConfig, test_image: str | None = None) -> 
         return False
     is_pytest = bool(argv) and (
         Path(argv[0]).name == "pytest"
-        or (len(argv) >= 3 and argv[1] == "-m" and argv[2] == "pytest")
+        or (len(argv) >= 3 and Path(argv[0]).name.startswith("python")
+            and argv[1] == "-m" and argv[2] == "pytest")
     )
     if is_pytest:
         for excl in config.known_env_failures:

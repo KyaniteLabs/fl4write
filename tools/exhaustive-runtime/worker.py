@@ -115,9 +115,32 @@ def _supervise(command, env, uid, gid, timeout):
                 except (ProcessLookupError, PermissionError):
                     pass
                 process.wait()
+            _kill_uid_stragglers(uid)
     except OSError:
         result = {"kind": "deferred", "reason": "test process unavailable"}
     return result
+
+
+def _kill_uid_stragglers(uid):
+    """SIGKILL any surviving process owned by ``uid`` (e.g. setsid escapees)."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return
+    me = os.getpid()
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == me:
+            continue
+        try:
+            for line in (entry / "status").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("Uid:"):
+                    if any(int(tok) == uid for tok in line.split()[1:]):
+                        os.kill(pid, signal.SIGKILL)
+                    break
+        except (OSError, ValueError):
+            continue
 
 
 def _run_suite():

@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Offline reliability-replay ratchet over sanitized v3 transcripts."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from fl4write import analyzer_gates, comorbidity, config, reliability  # noqa: E402
+from fl4write.models import Finding  # noqa: E402
+from fl4write.reliability_corpus_v3 import CLEAN_CASES_V3, DEFECT_CASES_V3  # noqa: E402
+
+
+def _eval_config() -> config.RepoConfig:
+    return config.RepoConfig.model_validate({
+        "repo": "eval/reliability",
+        "forges": {
+            "forgejo": {
+                "role": "primary",
+                "api_base": "https://git.kyanitelabs.tech/api/v1",
+                "token_env": "CODESITTER_FORGEJO_TOKEN",
+            }
+        },
+        "model": {"endpoint": "http://127.0.0.1:8908/v1/chat/completions", "model": "replay", "key_env": ""},
+        "review": {
+            "security": "s", "security-threat": "s", "api-services": "a",
+            "testing-quality": "t", "tests": "t", "secrets-config": "s", "observability": "o",
+        },
+        "severity_vocab": ["Critical", "Major", "Minor", "Nit"],
+        "static_checks": True,
+    })
+
+
+def _synth_diff(files: dict[str, str]) -> str:
+    chunks: list[str] = []
+    for rel, body in sorted(files.items()):
+        lines = body.splitlines()
+        chunks.extend([f"diff --git a/{rel} b/{rel}", "--- /dev/null", f"+++ b/{rel}", f"@@ -0,0 +1,{len(lines)} @@"])
+        chunks.extend(f"+{ln}" for ln in lines)
+    return "\n".join(chunks) + "\n"
+
+
+def _replay_lane(records: list[dict[str, Any]], cases_by_id: dict[str, dict[str, Any]], cfg: config.RepoConfig) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for rec in records:
+        fs = [Finding.model_validate(f) for f in rec.get("findings", [])]
+        analyzer_gates.apply_severity_ceilings(fs, cfg, "pr", {}, "")
+        seen = {(f.path, f.line, f.message) for f in fs}
+        for sh in comorbidity.scan_diff(_synth_diff(cases_by_id[rec["case_id"]]["files"]), cfg):
+            key = (sh.path, sh.line, sh.message)
+            if key not in seen:
+                seen.add(key)
+                fs.append(sh)
+        out.append({
+            **rec,
+            "findings": [f.model_dump() for f in fs],
+            "flag": "defect" if fs else "clean",
+            "actionable": any(f.severity in ("Critical", "Major") for f in fs),
+        })
+    return out
+
+
+def measure_replay(fixture: dict[str, Any]) -> dict[str, Any]:
+    """Measure live static v3 checks plus offline replay over frozen findings."""
+    cfg = _eval_config()
+    defect_caught = sum(1 for c in DEFECT_CASES_V3 if comorbidity.scan_diff(_synth_diff(c["files"]), cfg))
+    clean_fp = sum(1 for c in CLEAN_CASES_V3 if comorbidity.scan_diff(_synth_diff(c["files"]), cfg))
+    cases_by_id = {c["id"]: c for c in DEFECT_CASES_V3 + CLEAN_CASES_V3}
+    recall_recs = _replay_lane(fixture["recall"], cases_by_id, cfg)
+    clean_recs = _replay_lane(fixture["clean"], cases_by_id, cfg)
+    rm = reliability.recall_metrics(recall_recs)
+    crit_major_fp = sum(
+        1 for rec in clean_recs for f in rec["findings"] if f.get("severity") in ("Critical", "Major")
+    )
+    return {
+        "static_defect_recall": round(defect_caught / len(DEFECT_CASES_V3), 4),
+        "static_clean_fp": clean_fp,
+        "replay_recall_actionable": round(float(rm["recall_actionable"]), 4),
+        "replay_clean_crit_major_findings": crit_major_fp,
+    }
+
+
+def compare_replay(measured: dict[str, Any], baseline: dict[str, Any]) -> list[str]:
+    """Bidirectional check: fail on regressions AND unrecorded FP reductions."""
+    problems: list[str] = []
+    for key in ("static_defect_recall", "replay_recall_actionable"):
+        got, cap = float(measured[key]), float(baseline[key])
+        if got < cap:
+            problems.append(f"{key}: {got:.4f} < baseline {cap:.4f} (recall regression)")
+        elif got > cap:
+            problems.append(f"{key}: {got:.4f} > baseline {cap:.4f} — raise baseline")
+    for key in ("static_clean_fp", "replay_clean_crit_major_findings"):
+        got, cap = int(measured[key]), int(baseline[key])
+        if got > cap:
+            problems.append(f"{key}: {got} > baseline {cap} (false-positive regression)")
+        elif got < cap:
+            problems.append(f"{key}: {got} < baseline {cap} — lower baseline in this PR")
+    return problems
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".replay-base.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Offline reliability replay ratchet.")
+    parser.add_argument("--fixture", type=Path, default=Path("tests/fixtures/reliability_replay_v3.json"))
+    parser.add_argument("--baseline", type=Path, default=Path("tools/ci-replay-baseline.json"))
+    parser.add_argument("--write", action="store_true", help="Stamp measured metrics into baseline JSON")
+    args = parser.parse_args(argv)
+    try:
+        fixture = json.loads(args.fixture.read_text(encoding="utf-8"))
+        measured = measure_replay(fixture)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"replay ratchet FAIL: {exc}", file=sys.stderr)
+        return 1
+    if args.write:
+        _atomic_write_json(args.baseline, measured)
+        print(f"replay baseline stamped: {measured}")
+        return 0
+    try:
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"replay ratchet FAIL: unreadable baseline: {exc}", file=sys.stderr)
+        return 1
+    problems = compare_replay(measured, baseline)
+    if problems:
+        for msg in problems:
+            print(f"replay ratchet FAIL: {msg}", file=sys.stderr)
+        return 1
+    print(f"replay ratchet ok: {measured}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

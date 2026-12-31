@@ -72,7 +72,7 @@ def collect_new_issues(forge: ForgeAdapter, repo: str, last_number: int,
         # holds and the issues stay collectable next cycle.
         all_issues = []
         size_param = getattr(forge, "page_size_param", "per_page")
-        short_page = 50 if size_param == "limit" else 100
+        is_github = size_param == "per_page"
         try:
             for page in range(1, 11):
                 batch = forge._call(
@@ -82,7 +82,7 @@ def collect_new_issues(forge: ForgeAdapter, repo: str, last_number: int,
                 if not batch:
                     break
                 all_issues += batch
-                if len(batch) < short_page:
+                if is_github and len(batch) < 100:
                     break
             else:
                 return _IssueList(complete=False)  # ten full pages: incomplete
@@ -169,7 +169,7 @@ def triage_issue(issue: dict[str, Any], config: RepoConfig) -> dict[str, Any] | 
         return raw
     except (OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception as exc:  # audit A6b: fail-open means except Exception
+    except Exception as exc:  # noqa: BLE001 — audit A6b: fail-open issue triage
         log.warning("issue triage failed for #%s: %s", issue.get("number"), exc)
         return None
 

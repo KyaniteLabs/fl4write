@@ -47,6 +47,10 @@ CRITICAL = {
     "guard_git_push": "outbound git push guard",
     "hardened_git_env": "hardened git environment",
     "push_remote_target": "push target resolution for the guard",
+    "parse_junit": "shared fail-closed JUnit parser",
+    "protected_path": "failure loop protected-path guard",
+    "run_isolated": "Docker sandbox runner",
+    "run_cycle": "engine cycle orchestrator",
 }
 
 

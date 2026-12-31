@@ -34,6 +34,7 @@ import urllib.request
 from pathlib import Path
 
 from . import forge_urls, http_client, scrub, writeguard
+from .telemetry import TelemetryCustodyError
 from .timestamps import parse_iso
 
 TIER_CADENCE_S = {"hot": 3600, "warm": 4 * 3600, "cold": 24 * 3600}
@@ -190,6 +191,8 @@ def _probe_pushed(owner_type: str, owner: str, token_env: str = "CODESITTER_GITH
             if dt is not None and isinstance(name, str) and name:
                 out[name] = dt.timestamp()
         return out
+    except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception:  # noqa: BLE001 — probe failure never blocks scheduling
         return {}
 

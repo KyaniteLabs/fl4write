@@ -125,6 +125,21 @@ _COVERAGE_GAP_RE = re.compile(
     r"|\bfail(?:s|ed|ing)? to (?:adequately |fully |properly |actually |really )?"
     r"(?:cover|exercise)\b")
 
+_HYPOTHETICAL_TEST_RE = re.compile(
+    r"\bno (?:assertion|test|check)s? (?:that|for|covering|verifying)\b[^.!?\n]*[.!;]?"
+    r"|\b(?:does not|fails? to|never)\s+(?:assert|test|verify|check)\s+"
+    r"(?:that|whether|how)\b[^.!?\n]*[.!;]?")
+
+_SPECULATIVE_IMPORT_RE = re.compile(
+    r"\bimports?\b[^.!?\n]{0,80}\b(?:does not appear|not (?:appear|present|defined|included))"
+    r"\b[^.!?\n]{0,40}\bthis diff\b")
+_NOT_IN_DIFF_RE = re.compile(
+    r"\bnot (?:appear|present|defined|included) (?:anywhere )?in this diff\b")
+_CONDITIONAL_EXISTENCE_RE = re.compile(
+    r"\bif\b[^.!?\n]{0,60}\bnot (?:already )?(?:present|defined|available|exist)\b"
+    r"|\bmay not exist\b|\bcannot verify\b")
+_DELETED_IN_DIFF_RE = re.compile(r"\b(?:deleted|removed|renamed)\b")
+
 
 def _failure_claimed(text: str) -> bool:
     """F13-A6-follow-on: a failure verb is a CLAIM unless a negation ends
@@ -182,6 +197,7 @@ def apply_severity_ceilings(
     demotions)."""
     _apply_testing_critical_ceiling(findings, config)
     _apply_coverage_note_ceiling(findings)
+    _apply_speculative_import_ceiling(findings, mode)
     verified_secrets = _apply_secrets_gate(findings, mode, path_texts, diff_text)
     _apply_scenario_gate(findings, verified_secrets)
 
@@ -214,12 +230,32 @@ def _apply_coverage_note_ceiling(findings: list[Finding]) -> None:
         if f.severity in ("Critical", "Major") and f.rule_id in _TESTING_FAMILY:
             msg_low = f.message.lower()
             low = _COVERAGE_VERB_RE.sub(" ", _REFUTATION_SPAN_RE.sub(
-                " ", _normalize_negations(msg_low)))
+                " ", _HYPOTHETICAL_TEST_RE.sub(" ", _normalize_negations(msg_low))))
             if _COVERAGE_GAP_RE.search(msg_low) and not (
                     _failure_claimed(low) or re.search(r"\bred\b", low)):
                 f.severity = "Minor"
                 log.info("demoted testing-family finding->Minor (coverage note): %s:%s",
                          scrub.inline(f.path, 200), f.line)
+
+
+def _apply_speculative_import_ceiling(findings: list[Finding], mode: str) -> None:
+    """Demote speculative diff-only 'imported module not in this diff' Major/Critical claims."""
+    if mode == "file":
+        return
+    for f in findings:
+        if f.severity not in ("Critical", "Major"):
+            continue
+        low = _normalize_negations(f.message.lower())
+        if _DELETED_IN_DIFF_RE.search(low):
+            continue
+        speculative = bool(
+            _SPECULATIVE_IMPORT_RE.search(low)
+            or (_NOT_IN_DIFF_RE.search(low) and _CONDITIONAL_EXISTENCE_RE.search(low))
+        )
+        if speculative:
+            f.severity = "Minor"
+            log.info("demoted speculative unchanged-import finding->Minor: %s:%s",
+                     scrub.inline(f.path, 200), f.line)
 
 
 def _entropy(s: str) -> float:

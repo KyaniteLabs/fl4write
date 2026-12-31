@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared fast verification entrypoint used by both Forgejo CI and GitHub PR CI.
-# Runs ruff + mypy + cgroup-aware pytest (xdist worksteal when workers > 1) + JUnit doc-truth check.
-# Local restamp after adding tests: FL4WRITE_STAMP=1 tools/ci-fast.sh
+# Runs ruff + mypy + self-dogfood + replay ratchet + cgroup-aware pytest (branch cov) + coverage ratchet + JUnit doc-truth check.
+# Local restamp after adding tests/raising coverage: FL4WRITE_STAMP=1 tools/ci-fast.sh
 set -euo pipefail
 
 resolve_pytest_workers() {
@@ -44,16 +44,32 @@ PY
 }
 
 JUNIT_TMP="$(mktemp "${TMPDIR:-/tmp}/fl4write-ci-junit.XXXXXX.xml")"
-trap 'rm -f "$JUNIT_TMP"' EXIT
+COV_TMP="$(mktemp "${TMPDIR:-/tmp}/fl4write-ci-cov.XXXXXX.json")"
+trap 'rm -f "$JUNIT_TMP" "$COV_TMP"' EXIT
 
 python3 -m ruff check .
 python3 -m mypy
-workers="$(resolve_pytest_workers)"
-if [ "$workers" -gt 1 ]; then
-  FL4WRITE_DOC_TRUTH_NESTED=1 python3 -m pytest tests/ -n "$workers" --dist worksteal -q --junitxml="$JUNIT_TMP"
+if [ -n "${FL4WRITE_SARIF_OUT:-}" ]; then
+  python3 -m fl4write.comorbidity . --format sarif --fail-on any > "$FL4WRITE_SARIF_OUT"
 else
-  FL4WRITE_DOC_TRUTH_NESTED=1 python3 -m pytest tests/ -q --junitxml="$JUNIT_TMP"
+  python3 -m fl4write.comorbidity . --fail-on any
 fi
+python3 tools/fleet-config-audit.py . --fail-on-leak
+python3 tools/ci-replay-ratchet.py --fixture tests/fixtures/reliability_replay_v3.json --baseline tools/ci-replay-baseline.json
+
+workers="$(resolve_pytest_workers)"
+cov_args=(--cov=fl4write --cov-branch --cov-report="json:$COV_TMP")
+if [ "$workers" -gt 1 ]; then
+  HYPOTHESIS_PROFILE=ci FL4WRITE_DOC_TRUTH_NESTED=1 python3 -m pytest tests/ -n "$workers" --dist worksteal -q "${cov_args[@]}" --junitxml="$JUNIT_TMP"
+else
+  HYPOTHESIS_PROFILE=ci FL4WRITE_DOC_TRUTH_NESTED=1 python3 -m pytest tests/ -q "${cov_args[@]}" --junitxml="$JUNIT_TMP"
+fi
+
 stamp=()
 [ "${FL4WRITE_STAMP:-}" = 1 ] && stamp=(--write)
+diff_args=()
+if [ "${FL4WRITE_STAMP:-}" != 1 ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
+  diff_args=(--diff-base "origin/${GITHUB_BASE_REF}")
+fi
+python3 tools/ci-coverage-ratchet.py --measured "$COV_TMP" --baseline tools/ci-coverage-baseline.json "${diff_args[@]}" "${stamp[@]}"
 python3 tools/verify-doc-truth.py --junit "$JUNIT_TMP" --readme README.md --cli fl4write/cli.py "${stamp[@]}"

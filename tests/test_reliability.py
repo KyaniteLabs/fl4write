@@ -328,7 +328,7 @@ class TestRecallMetrics:
         # explicit flag (even empty) is authoritative
         assert "SERVING_HOST_GIVEN" in script
         # derivation maps to an ssh alias, never a bare tailnet IP
-        assert 'FL4WRITE_SERVING_SSH:-nucbox' in script
+        assert 'FL4WRITE_SERVING_SSH:-' in script
         assert "cannot derive an authorized ssh target" in script
         # endpoint reachability is preflighted before state capture
         assert script.index("_ep_code=") < script.index("BEFORE_STATE_FILE=")

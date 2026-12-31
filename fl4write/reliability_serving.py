@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 
@@ -43,7 +44,10 @@ def _sha256_file(path):
 # serving state (local /proc + systemd, or remote over SSH)
 # ---------------------------------------------------------------------------
 
-_ROUTE_PATH = Path('/home/simon/exp/CHAMPION-ROUTE-HASH')
+_ROUTE_PATH = Path(
+    os.environ.get("FL4WRITE_ROUTE_HASH_PATH", str(Path.home() / "exp" / "CHAMPION-ROUTE-HASH"))
+)
+_SERVING_UNIT = os.environ.get("FL4WRITE_SERVING_UNIT", "qwen27.service")
 
 
 def _gather_local_serving_state():
@@ -67,14 +71,14 @@ def _gather_local_serving_state():
     import subprocess
 
     _CANON = 'watchtower-effective/v1'
-    _UNIT = 'qwen27.service'
+    _UNIT = _SERVING_UNIT
 
     try:
         route_text = _ROUTE_PATH.read_text().strip()
         if not route_text:
             raise ValueError("empty route file")
         route_hash = route_text.split()[0]
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — local serving probe reports unavailable
         return {'unavailable': True,
                 'reason': f'route read failed: {exc}',
                 'collected_from': 'local'}
@@ -87,7 +91,7 @@ def _gather_local_serving_state():
              '-p', 'DropInPaths', '-p', 'MainPID'], text=True)
         props = dict(line.split('=', 1) for line in props_raw.splitlines() if '=' in line)
         pid = int(props['MainPID'])
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — systemctl probe reports unavailable
         return {'unavailable': True,
                 'reason': f'systemctl failed: {exc}',
                 'collected_from': 'local'}
@@ -102,8 +106,8 @@ def _gather_local_serving_state():
             continue
         try:
             files.append((p, Path(p).read_text()))
-        except Exception:
-            pass
+        except OSError:
+            continue
 
     proc = Path('/proc') / str(pid)
     try:
@@ -120,7 +124,7 @@ def _gather_local_serving_state():
                    .decode(errors='replace').split('\x00') if '=' in x)
         exe_sha = _sha256_file(proc / 'exe')
         start_ticks = int(stat[19])
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — procfs probe reports unavailable
         return {'unavailable': True,
                 'reason': f'/proc read failed: {exc}',
                 'collected_from': 'local'}
@@ -166,7 +170,7 @@ def _gather_local_serving_state():
                         'sha256': _sha256_file(live[0])},
         }
         manifest_sha256 = _sha256_dict(manifest)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — manifest build reports unavailable
         return {'unavailable': True,
                 'reason': f'manifest build failed: {exc}',
                 'collected_from': 'local'}
@@ -197,7 +201,7 @@ def gather_remote_serving_state(host: str) -> dict:
     import subprocess
 
     _CANON = 'watchtower-effective/v1'
-    _UNIT = 'qwen27.service'
+    _UNIT = _SERVING_UNIT
     _ROUTE = str(_ROUTE_PATH)
 
     # Remote probe script — runs on the serving host, outputs JSON.

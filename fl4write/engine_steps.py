@@ -23,6 +23,8 @@ from .engine_omni import REVIEW_BUDGET_S, ShadowSink, _prior_findings
 from .forges import ForgeAdapter, ForgeError
 from .models import CycleReport, Finding, PullRequest
 from .outcomes import ReviewMark, ReviewStep
+from .telemetry import TelemetryCustodyError
+from .writeguard import OutOfBoundsWrite
 
 # same logger name as the engine: operators and tests filter on it
 log = logging.getLogger("fl4write.engine")
@@ -135,6 +137,35 @@ def _run_verify_gate(pr: PullRequest, config: RepoConfig, primary: ForgeAdapter,
     return None
 
 
+def _run_static_gate(pr: PullRequest, config: RepoConfig, primary: ForgeAdapter,
+                     diff_files: set[str], diff_text: str, findings: list[Finding],
+                     report: CycleReport) -> None:
+    """Deterministic MP1-MP9 static/comorbidity check on changed PR files."""
+    if not (config.static_checks or config.comorbidity_sweep):
+        return
+    from . import comorbidity  # noqa: PLC0415
+
+    try:
+        hits = comorbidity.scan_diff(
+            diff_text,
+            config,
+            file_loader=lambda p: primary.get_file(config.repo, p, pr.head_sha),
+            whole_file=config.comorbidity_sweep,
+        )
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
+    except Exception as exc:  # noqa: BLE001 — static gate degrades without killing review
+        log.warning("static gate failed for %s#%s: %s", config.repo, pr.number, exc)
+        report.alerts.append(f"#{pr.number}: static check degraded: {type(exc).__name__}")
+        return
+    seen = {(f.path, f.line, f.message) for f in findings}
+    for item in hits:
+        key = (item.path, item.line, item.message)
+        if key not in seen:
+            seen.add(key)
+            findings.append(item)
+
+
 def _post_deterministic(pr: PullRequest, deterministic: list[Finding], config: RepoConfig,
                         primary: ForgeAdapter, shadow_sink: ShadowSink | None,
                         post_merge: bool) -> None:
@@ -164,7 +195,7 @@ def _park_plane_down(pr: PullRequest, findings: list[Finding], config: RepoConfi
     burn this prevents: evo-x2-ec#5 hit 2/3 of its cap on the 2026-11-20
     18:00 cycle with the plane down; one more blind cycle would have
     terminalized a real PR SHA with no analysis ever produced."""
-    deterministic = [f for f in findings if f.category == "CI"]
+    deterministic = [f for f in findings if f.category in ("CI", "Static")]
     if deterministic:
         _post_deterministic(pr, deterministic, config, primary, shadow_sink, post_merge)
         report.reviewed += 1
@@ -227,7 +258,7 @@ def _on_model_unavailable(pr: PullRequest, findings: list[Finding], config: Repo
                           primary: ForgeAdapter, shadow_sink: ShadowSink | None,
                           st: dict[str, Any], report: CycleReport, post_merge: bool,
                           exc: Exception) -> ReviewStep:
-    deterministic = [f for f in findings if f.category == "CI"]
+    deterministic = [f for f in findings if f.category in ("CI", "Static")]
     if deterministic:
         return _unavailable_after_deterministic(
             pr, deterministic, config, primary, shadow_sink, st, report, post_merge)
@@ -252,8 +283,8 @@ def _on_model_unavailable(pr: PullRequest, findings: list[Finding], config: Repo
 def _gate_findings(findings: list[Finding], model_findings: list[Finding],
                    config: RepoConfig, report: CycleReport) -> tuple[list[Finding], int]:
     """Gatekeeper-filter the model findings; returns (findings, dropped here)."""
-    deterministic = [f for f in findings if f.category == "CI"]
-    findings = [f for f in findings if f.category != "CI"] + model_findings
+    deterministic = [f for f in findings if f.category in ("CI", "Static")]
+    findings = [f for f in findings if f.category not in ("CI", "Static")] + model_findings
     dropped_here = 0  # MECE round-4 (luna F4-006): per-PR count for the comment
     if findings and config.gatekeeper:
         findings, dropped, failed_open = gatekeeper.filter_findings(findings, config)

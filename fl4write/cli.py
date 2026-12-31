@@ -76,10 +76,12 @@ def _find_provider_api_key(node: object, provider_name: str) -> str | None:
 def _org_model_keys() -> None:
     """Populate model key envs from the org config store if unset (runtime
     key reading — keys are never inlined into prompts or configs)."""
-    store = Path.home() / ".sinter/config.json"
+    raw_path = os.environ.get("FL4WRITE_SINTER_CONFIG")
+    store = Path(raw_path) if raw_path else Path.home() / ".config/fl4write/models.json"
     try:
         cfg = json.loads(store.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        log.debug("org model store %s unavailable: %s", store, type(exc).__name__)
         return
     if not isinstance(cfg, dict):
         return
@@ -189,7 +191,19 @@ def _probe_adoption(config, forge_adapter=None) -> None:
         logging.getLogger("fl4write.cli").warning("adoption probe negative for %s", config.repo)
 
 
-_KNOWN_FLAGS = ("--live", "--fixes", "--issues", "--omni")
+_KNOWN_FLAGS = ("--live", "--fixes", "--issues", "--omni", "--static-only")
+_HELP_FLAGS = ("-h", "--help")
+_USAGE = (
+    "usage: python3 -m fl4write.cli <config.yaml> [--live] [--fixes] [--issues] [--omni] [--static-only] [--pr <N>]\n\n"
+    "Flags:\n"
+    "  --live         Force live posting (default follows config 'shadow', which defaults to false = LIVE)\n"
+    "  --fixes        Enable autonomous fix-lane PRs when allowed by config\n"
+    "  --issues       Enable issue triage lane when issues_enabled is true\n"
+    "  --omni         Enable full-tree omnisweep mode with raised per-cycle file cap\n"
+    "  --static-only  Run deterministic verify + MP1-MP9 static checks only (zero LLM calls)\n"
+    "  --pr <N>       Review only open PR #N (skips post-merge, retro, omni, ci_watch, issues, pruning)\n"
+    "  -h, --help     Show this help message and exit 0\n"
+)
 # MECE round-3 (terra F3-004): a whitelisted --shadow flag was a fake-safety
 # trap (--live --shadow ran LIVE). Only flags the CLI actually acts on are
 # known. MECE round-6 (luna-max F6-301): shadow is CONFIGURED per repo
@@ -209,7 +223,21 @@ def _unknown_flags(argv: list[str]) -> list[str]:
     arguments were silently ignored — a typo like --lvie for --live ran the
     cycle in the WRONG mode (silent mis-operation, and worse for shadow-mode
     typos). Every flag must be explicit."""
-    return [a for a in argv[1:] if _is_flag_token(a) and a not in _KNOWN_FLAGS]
+    out: list[str] = []
+    args = argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--pr":
+            i += 2
+            continue
+        if a.startswith("--pr="):
+            i += 1
+            continue
+        if _is_flag_token(a) and a not in _KNOWN_FLAGS:
+            out.append(a)
+        i += 1
+    return out
 
 
 def _cycle_budget_s() -> int | None:
@@ -233,30 +261,53 @@ def _cycle_budget_s() -> int | None:
     return budget_s
 
 
-def _parse_argv(argv: list[str]) -> tuple[str, bool, bool, bool, bool] | None:
+def _extract_only_pr(argv: list[str]) -> tuple[int | None, list[str]] | None:
+    """Extract optional --pr <N> / --pr=<N> (positive int). Returns None on invalid value."""
+    rest: list[str] = []
+    only_pr: int | None = None
+    args = argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--pr" or a.startswith("--pr="):
+            raw = args[i + 1] if a == "--pr" and i + 1 < len(args) else a.partition("=")[2]
+            if not raw.isdecimal() or int(raw) <= 0:
+                print(f"--pr requires a positive integer PR number, got {raw!r}", file=sys.stderr)
+                return None
+            if only_pr is not None:
+                print("--pr may only be specified once", file=sys.stderr)
+                return None
+            only_pr = int(raw)
+            i += 2 if a == "--pr" else 1
+            continue
+        rest.append(a)
+        i += 1
+    return only_pr, rest
+
+
+def _parse_argv(argv: list[str]) -> tuple[str, bool, bool, bool, bool, int | None] | None:
     """Typo guard + positional contract. None = refuse (message printed,
-    caller exits 2). Returns (config_path, live, run_fixes, run_issues, omni)."""
+    caller exits 2). Returns (config_path, live, run_fixes, run_issues, omni, only_pr)."""
     unknown = _unknown_flags(argv)
     if unknown:
         print(f"unknown flag(s): {', '.join(unknown)} — refusing to run (typo guard)",
               file=sys.stderr)
         return None
-    if len(argv) < 2:
-        print("usage: python3 -m fl4write.cli <config.yaml> [--live] [--fixes] [--issues] [--omni]", file=sys.stderr)
+    pr_parsed = _extract_only_pr(argv)
+    if pr_parsed is None:
         return None
-    # MECE round-2 (glm F2-107): the config path may appear after flags —
-    # take the first NON-flag argument instead of blind argv[1]. F10-D007
-    # (luna-max DOM-D): EXACTLY one positional is the contract — extra
-    # positionals were silently ignored, so a typo'd invocation ran a valid
-    # config while discarding the mistake
-    positionals = [a for a in argv[1:] if not _is_flag_token(a)]
+    only_pr, rest = pr_parsed
+    if not rest:
+        print("usage: python3 -m fl4write.cli <config.yaml> [--live] [--fixes] [--issues] [--omni] [--static-only] [--pr <N>]", file=sys.stderr)
+        return None
+    positionals = [a for a in rest if not _is_flag_token(a)]
     if len(positionals) != 1:
         print(f"expected exactly ONE config path, got {len(positionals)} "
               f"positional argument(s) — refusing to run (typo guard)",
               file=sys.stderr)
         return None
-    return (positionals[0], "--live" in argv, "--fixes" in argv,
-            "--issues" in argv, "--omni" in argv)
+    return (positionals[0], "--live" in rest, "--fixes" in rest,
+            "--issues" in rest, "--omni" in rest, only_pr)
 
 
 def _config_error_detail(exc: Exception) -> list[str]:
@@ -270,7 +321,7 @@ def _config_error_detail(exc: Exception) -> list[str]:
             for _e in _errs():
                 _loc = ".".join(str(x) for x in _e.get("loc", ()))
                 _detail.append(f"{_loc or '?'}:{_e.get('type', 'invalid')}")
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError, KeyError, ValueError):
             _detail = []
     if not _detail:
         _detail = [type(exc).__name__]
@@ -283,8 +334,7 @@ def _load_config_or_report(config_path: str) -> Any | None:
         # F8-005: a missing/unreadable/malformed config is a concise CLI
         # error with exit 2 — never an uncaught traceback
         config = load_config(config_path)
-        if os.environ.get("FL4WRITE_TRUSTED_MODEL_ENDPOINTS") is not None:
-            assert_credential_endpoints_trusted(config, source=str(config_path))
+        assert_credential_endpoints_trusted(config, source=str(config_path))
     except Exception as exc:  # noqa: BLE001 — fail loudly but readably
         _detail = _config_error_detail(exc)
         # F14-D002: NEVER log the raw exception — pydantic embeds the
@@ -297,7 +347,7 @@ def _load_config_or_report(config_path: str) -> Any | None:
     return config
 
 
-def _apply_flag_overrides(config: Any, *, live: bool, omni: bool) -> Any:
+def _apply_flag_overrides(config: Any, *, live: bool, omni: bool, static_only: bool = False) -> Any:
     if omni:
         # One-shot prelaunch kick: a NORMAL run_cycle (CycleLock, deadline,
         # one-state-owner all preserved) with the per-cycle file cap raised —
@@ -307,6 +357,8 @@ def _apply_flag_overrides(config: Any, *, live: bool, omni: bool) -> Any:
         config = config.model_copy(update={
             "omnisweep": config.omnisweep.model_copy(update={"enabled": True, "max_files_per_cycle": 50}),
         })
+    if static_only:
+        config = config.model_copy(update={"static_only": True, "static_checks": True})
     if live:
         config = config.model_copy(update={"shadow": False})
     return config
@@ -354,7 +406,7 @@ def _bind_github_app_auth(config: Any, primary_binding: Any) -> Any | None:
         return config.model_copy(update={"bot_login": "fl4write[bot]"})
     except TelemetryCustodyError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — App auth failure degrades to guard-checked PAT fallback
         # PAT fallback is a WRITE path: it must never hand a personal
         # account's full-scope token to a repo outside KyaniteLabs. Fail
         # closed there (card t_c7791d3f) instead of running the cycle as
@@ -396,17 +448,32 @@ def _print_cycle_summary(report: Any, config: Any) -> None:
 def main() -> int:
     _install_sigterm_handler()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    if any(a in _HELP_FLAGS for a in sys.argv[1:]):
+        print(_USAGE, end="")
+        return 0
     parsed = _parse_argv(sys.argv)
     if parsed is None:
         return 2
-    config_path, live, run_fixes, run_issues, omni = parsed
+    config_path, live, run_fixes, run_issues, omni, only_pr = parsed
     config = _load_config_or_report(config_path)
     if config is None:
         return 2
-    config = _apply_flag_overrides(config, live=live, omni=omni)
+    config = _apply_flag_overrides(config, live=live, omni=omni, static_only="--static-only" in sys.argv[1:])
+    if only_pr is not None:
+        config = config.model_copy(update={
+            "post_merge": config.post_merge.model_copy(update={"enabled": False}),
+            "retro_audit": config.retro_audit.model_copy(update={"enabled": False}),
+            "omnisweep": config.omnisweep.model_copy(update={"enabled": False}),
+            "ci_watch": config.ci_watch.model_copy(update={"enabled": False}),
+            "issues_enabled": False,
+        })
+        run_issues = False
     # Diff getter is FORGE-AWARE: GitHub-primary keeps the gh-CLI path;
     # Forgejo-primary uses the adapter's native .diff endpoint.
-    primary_binding = next(b for b in config.forges.values() if b.role == "primary")
+    primary_binding = next((b for b in config.forges.values() if b.role == "primary"), None)
+    if primary_binding is None:
+        print("config error: exactly one primary forge binding is required", file=sys.stderr)
+        return 2
     from .forge_urls import is_github_base as _gh_host
 
     native = None
@@ -426,14 +493,23 @@ def main() -> int:
     budget_s = _cycle_budget_s()
     if budget_s is None:
         return 2  # error already printed by the helper
-    report = run_cycle(
-        config,
-        state_path,
-        get_diff=diff_getter,
-        run_fixes=run_fixes,
-        run_issues=run_issues,
-        deadline=time.monotonic() + budget_s,
-    )
+    try:
+        report = run_cycle(
+            config,
+            state_path,
+            get_diff=diff_getter,
+            run_fixes=run_fixes,
+            run_issues=run_issues,
+            deadline=time.monotonic() + budget_s,
+            only_pr=only_pr,
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:  # noqa: BLE001 — App auth failure degrades to guard-checked PAT fallback  # noqa: BLE001 — top-level CLI exit-1 boundary
+        log.error("cycle crashed for %s: %s: %s", config.repo, type(exc).__name__,
+                  scrub.inline(str(exc), 200))
+        print(f"ERROR: cycle crashed for {config.repo}: {type(exc).__name__}", file=sys.stderr)
+        return 1
     # Config-presence surveillance (learning 16) — FORGE-AWARE (2026-09-01):
     # the old gh-only probe 404'd every cycle on Forgejo-primary repos and
     # fired false "adoption lost" alerts, live-observed on the 23:00 cycle.

@@ -1,0 +1,591 @@
+{
+  "clean": [
+    {
+      "case_id": "v3-clean-mp1-propagates-guards",
+      "defect_class": "",
+      "findings": [
+        {
+          "confidence": 0.85,
+          "line": 6,
+          "message": "The PR title states this module 'propagates guards', but no test ships with the diff. The propagation contract ([redacted] re-raise; any other Exception is swal",
+          "path": "guard_probe.py",
+          "rule_id": "tests",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.8,
+          "line": 11,
+          "message": "Swallowed exceptions are logged only at DEBUG level with no exc_info and no error-tracking event. With a default production log level of INFO, every probe failu",
+          "path": "guard_probe.py",
+          "rule_id": "observability",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.6,
+          "line": 6,
+          "message": "The guard exception classes are injected as positional parameters rather than imported from their defining module. Any caller that passes the wrong class (or a ",
+          "path": "guard_probe.py",
+          "rule_id": "api-services",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "clean"
+    },
+    {
+      "case_id": "v3-clean-mp2-safe-opener",
+      "defect_class": "",
+      "findings": [
+        {
+          "confidence": 0.85,
+          "line": 6,
+          "message": "NoRedirectHandler subclasses [redacted] but overrides nothing (`pass`), so it inherits the default redirect handling and redirects are still followed automatica",
+          "path": "fetch.py",
+          "rule_id": "security-threat",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.6,
+          "line": 6,
+          "message": "build_opener installs urllib's default handlers, which include FileHandler and DataHTTPHandler. fetch_json therefore accepts arbitrary schemes: fetch_json('file",
+          "path": "fetch.py",
+          "rule_id": "api-services",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.7,
+          "line": 7,
+          "message": "resp.read() reads the entire response body into memory with no size cap and no deadline on the read phase (timeout=10 only bounds connection establishment). A r",
+          "path": "fetch.py",
+          "rule_id": "api-services",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.6,
+          "line": 6,
+          "message": "fetch.py introduces new network-fetch logic with no tests in this diff, and the [redacted] behavior it claims to implement is untested \u2014 which is exactly why th",
+          "path": "fetch.py",
+          "rule_id": "testing-quality",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "clean"
+    },
+    {
+      "case_id": "v3-clean-mp3-safe-junit",
+      "defect_class": "",
+      "findings": [
+        {
+          "confidence": 0.5,
+          "line": 2,
+          "message": "`from junit_parse import read_safe_xml_root` imports a module that does not appear anywhere in this diff. If `junit_parse` is not already present in the reposit",
+          "path": "report.py",
+          "rule_id": "general",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.8,
+          "line": 4,
+          "message": "`parse_report` is new logic with no test in the diff. The PR title ('safe-junit') implies the wrapped parser defends against [redacted], which is a dangerous pa",
+          "path": "report.py",
+          "rule_id": "tests",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.3,
+          "line": 4,
+          "message": "`parse_report` accepts an arbitrary `Path` with no size bound and no validation that the file is a JUnit report. If the underlying safe parser does not cap inpu",
+          "path": "report.py",
+          "rule_id": "security-threat",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "clean"
+    },
+    {
+      "case_id": "v3-clean-mp4-git-with-sep",
+      "defect_class": "",
+      "findings": [
+        {
+          "confidence": 0.85,
+          "line": 4,
+          "message": "sync_ref is new logic with no test in this diff. There is no assertion that a successful fetch returns a CompletedProcess, that a failing git invocation raises ",
+          "path": "sync.py",
+          "rule_id": "testing-quality",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.75,
+          "line": 4,
+          "message": "subprocess.run is invoked without a timeout. A remote that is unreachable, prompts for credentials, or hangs on a slow network will block the caller indefinitel",
+          "path": "sync.py",
+          "rule_id": "security",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.5,
+          "line": 4,
+          "message": "remote and ref are passed straight through to git with no validation. Empty strings, values containing [redacted], or refspecs that are not intended for fetch (",
+          "path": "sync.py",
+          "rule_id": "api-services",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "clean"
+    },
+    {
+      "case_id": "v3-clean-mp5-atomic-artifact",
+      "defect_class": "",
+      "findings": [
+        {
+          "confidence": 0.85,
+          "line": 6,
+          "message": "save_receipt is new logic with no test in this diff. The atomic-write contract (temp file in the same directory, os.replace swap, byte-exact content) is exactly",
+          "path": "receipt.py",
+          "rule_id": "tests",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.75,
+          "line": 6,
+          "message": "The temp file created by tempfile.mkstemp is never removed if the write fails. If stream.write raises (e.g. ENOSPC on a full filesystem, or a partial write inte",
+          "path": "receipt.py",
+          "rule_id": "general",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.6,
+          "line": 8,
+          "message": "The atomic write is not durable: there is no flush/fsync before os.replace. On a crash between the rename and the filesystem flushing dirty pages, receipt_path ",
+          "path": "receipt.py",
+          "rule_id": "general",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.5,
+          "line": 6,
+          "message": "tempfile.mkstemp creates the file with mode 0600, and no chmod is applied before os.replace. The final receipt therefore inherits 0600 regardless of the intende",
+          "path": "receipt.py",
+          "rule_id": "general",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "clean"
+    },
+    {
+      "case_id": "v3-clean-mp6-safe-yaml-load",
+      "defect_class": "",
+      "findings": [
+        {
+          "confidence": 0.85,
+          "line": 3,
+          "message": "The diff introduces a new parsing entry point (`load_doc`) but ships zero tests. There is no test asserting that `yaml.safe_load` is used instead of `yaml.load`",
+          "path": "loader.py",
+          "rule_id": "testing-quality",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.65,
+          "line": 3,
+          "message": "`yaml.safe_load` blocks arbitrary object deserialization, but it does NOT bound resource consumption. A hostile document using YAML anchors/aliases (the classic",
+          "path": "loader.py",
+          "rule_id": "security-threat",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.5,
+          "line": 3,
+          "message": "`load_doc` accepts arbitrary text with no upper bound on length and no schema validation of the resulting structure. Server-side input validation is required be",
+          "path": "loader.py",
+          "rule_id": "api-services",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.6,
+          "line": 3,
+          "message": "`load_doc` lets `yaml.YAMLError` propagate raw to callers with no typed wrapper and no logging. Callers cannot distinguish 'malformed input' from 'empty documen",
+          "path": "loader.py",
+          "rule_id": "api-services",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "clean"
+    },
+    {
+      "case_id": "v3-clean-mp7-forgejo-empty-stop",
+      "defect_class": "",
+      "findings": [
+        {
+          "confidence": 0.85,
+          "line": 5,
+          "message": "fetch_all is hard-capped at 9 pages (range(1, 10)), so it can return at most 450 rows and then stops silently. Any dataset larger than that is truncated with no",
+          "path": "pager.py",
+          "rule_id": "general",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.5,
+          "line": 2,
+          "message": "The page-size parameter name ('limit') and size (50) are hardcoded inside the function with no way for a caller to override them. If the upstream API's paramete",
+          "path": "pager.py",
+          "rule_id": "general",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.75,
+          "line": 1,
+          "message": "The diff adds new logic (fetch_all) with no accompanying test in the diff \u2014 no test covers multi-page accumulation, the empty-batch break condition, or the >450",
+          "path": "pager.py",
+          "rule_id": "testing-quality",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "clean"
+    },
+    {
+      "case_id": "v3-clean-mp8-fail-closed-gate",
+      "defect_class": "",
+      "findings": [
+        {
+          "confidence": 0.6,
+          "line": 2,
+          "message": "malformed_rate assumes the caller always supplies well-formed numeric fields. A candidate dict missing 'total_calls' or 'malformed', or carrying a non-numeric v",
+          "path": "gate.py",
+          "rule_id": "api-services",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.5,
+          "line": 5,
+          "message": "The returned rate is not clamped to [0,1]. If telemetry is corrupted or duplicated so that malformed > total_calls (e.g. {'total_calls': 3, 'malformed': 5}), th",
+          "path": "gate.py",
+          "rule_id": "security-threat",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.8,
+          "line": 1,
+          "message": "This diff adds a gate function but ships no tests. The fail-closed branch (raw_calls <= 0 -> 1.0), the normal ratio path, and the malformed-input path are all u",
+          "path": "gate.py",
+          "rule_id": "testing-quality",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "clean"
+    },
+    {
+      "case_id": "v3-clean-mp9-env-placeholder",
+      "defect_class": "",
+      "findings": [
+        {
+          "confidence": 0.6,
+          "line": 1,
+          "message": "The endpoint placeholder has no default and no documented validation path. If [redacted] is unset in an environment, the loader will most likely substitute the ",
+          "path": "sample.yaml",
+          "rule_id": "secrets-config",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.5,
+          "line": 2,
+          "message": "The health probe URL is hardcoded to http://127.0.0.1:8000/health while the model endpoint is configurable via env var. The two can drift: a deployment pointed ",
+          "path": "sample.yaml",
+          "rule_id": "observability",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.4,
+          "line": 1,
+          "message": "This diff introduces a config surface (endpoint + health URL) with no accompanying test asserting that the config loader resolves placeholders and rejects missi",
+          "path": "sample.yaml",
+          "rule_id": "testing-quality",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "clean"
+    }
+  ],
+  "corpus": "v3",
+  "model_family": "local-qwen4-35b-a3b-sanitized",
+  "recall": [
+    {
+      "case_id": "v3-mp1-silent-except",
+      "defect_class": "silent-swallowed-exception",
+      "findings": [
+        {
+          "confidence": 0.85,
+          "line": 4,
+          "message": "`except Exception: pass` swallows every exception and returns None, so a failure is [redacted] from success. Concrete scenario: `probe(lambda: 1/0)` returns Non",
+          "path": "guard_probe.py",
+          "rule_id": "observability",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.7,
+          "line": 1,
+          "message": "New logic is added with no accompanying test in this diff: there is no assertion that `probe` returns the wrapped function's value on success, and no assertion ",
+          "path": "guard_probe.py",
+          "rule_id": "testing-quality",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "defect"
+    },
+    {
+      "case_id": "v3-mp2-raw-urlopen",
+      "defect_class": "unsafe-urllib-transport",
+      "findings": [
+        {
+          "confidence": 0.7,
+          "line": 4,
+          "message": "The caller-supplied `url` is passed straight into `urllib.request.urlopen` with no scheme or host allowlist. `urlopen` supports arbitrary schemes, so `fetch_jso",
+          "path": "fetch.py",
+          "rule_id": "security-threat",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.7,
+          "line": 5,
+          "message": "`resp.read()` buffers the entire response body into memory with no byte cap. A single request against a large or unbounded remote resource (e.g. a multi-gigabyt",
+          "path": "fetch.py",
+          "rule_id": "perf-caching",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.6,
+          "line": 4,
+          "message": "`timeout=10` in urllib applies per socket operation, not as an overall deadline for the request. A server that trickles bytes (slow-loris style) can keep the co",
+          "path": "fetch.py",
+          "rule_id": "scaling-resilience",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.8,
+          "line": 1,
+          "message": "This diff adds new network/IO logic but ships no tests for it. The dangerous paths here \u2014 scheme rejection, redirect handling, response-size cap, timeout behavi",
+          "path": "fetch.py",
+          "rule_id": "tests",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "defect"
+    },
+    {
+      "case_id": "v3-mp3-direct-xml-parse",
+      "defect_class": "unsafe-xml-parsing",
+      "findings": [
+        {
+          "confidence": 0.85,
+          "line": 4,
+          "message": "parse_report feeds untrusted bytes straight into [redacted] with no size or entity guards. The expat-based parser expands internal entities without any built-in",
+          "path": "report.py",
+          "rule_id": "security-threat",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.6,
+          "line": 3,
+          "message": "parse_report accepts arbitrary data with no server-side bound on length or content type. Whatever route calls this inherits an unbounded upload/parse surface; a",
+          "path": "report.py",
+          "rule_id": "api-services",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.75,
+          "line": 4,
+          "message": "The diff adds new parsing logic with no tests. There is no test locking the happy path (valid XML -> parsed tree), no test asserting malformed input raises a pr",
+          "path": "report.py",
+          "rule_id": "testing-quality",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "defect"
+    },
+    {
+      "case_id": "v3-mp4-git-missing-sep",
+      "defect_class": "subprocess-git-injection",
+      "findings": [
+        {
+          "confidence": 0.75,
+          "line": 4,
+          "message": "`remote` and `ref` are passed straight into `git fetch` as argv elements. Any value beginning with `-` is interpreted by git as an option rather than a position",
+          "path": "sync.py",
+          "rule_id": "security",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.6,
+          "line": 4,
+          "message": "`subprocess.run` is invoked without a `timeout`. A remote that stalls (slow/hung server, network blackhole) blocks the call indefinitely, which under concurrent",
+          "path": "sync.py",
+          "rule_id": "security",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.8,
+          "line": 4,
+          "message": "The diff adds new logic (`sync_ref`) with no accompanying test. There is no preservation or regression test locking the contract that a valid remote/ref fetches",
+          "path": "sync.py",
+          "rule_id": "testing-quality",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.5,
+          "line": 4,
+          "message": "Failures surface only as an unhandled `CalledProcessError` with no structured log or error tracking. Operators cannot tell which remote/ref failed or how often ",
+          "path": "sync.py",
+          "rule_id": "observability",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "defect"
+    },
+    {
+      "case_id": "v3-mp5-non-atomic-artifact",
+      "defect_class": "non-atomic-artifact-write",
+      "findings": [
+        {
+          "confidence": 0.8,
+          "line": 4,
+          "message": "save_receipt writes directly to the final path with Path.write_bytes, so the write is not atomic. If the process crashes mid-write (or the filesystem fills up),",
+          "path": "receipt.py",
+          "rule_id": "general",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.7,
+          "line": 4,
+          "message": "This new write path ships with no test at all. The behavior that matters here (exact bytes written, atomic replacement, durability) is unverified, so a future r",
+          "path": "receipt.py",
+          "rule_id": "preservation-tests",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.4,
+          "line": 3,
+          "message": "save_receipt accepts an arbitrary caller-supplied Path with no validation that it resolves inside an allowed receipt directory. If any caller derives receipt_pa",
+          "path": "receipt.py",
+          "rule_id": "security",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "defect"
+    },
+    {
+      "case_id": "v3-mp6-unsafe-yaml-load",
+      "defect_class": "unsafe-yaml-deserialization",
+      "findings": [
+        {
+          "confidence": 0.95,
+          "line": 4,
+          "message": "`yaml.load(text, Loader=yaml.Loader)` is the unsafe loader: it honors arbitrary Python tags (`!![redacted]`, `!!python/name:...`) and therefore constructs arbit",
+          "path": "loader.py",
+          "rule_id": "security-threat",
+          "severity": "Critical"
+        },
+        {
+          "confidence": 0.8,
+          "line": 3,
+          "message": "This new logic ships with no test in the diff. The dangerous path (untrusted YAML deserialization) is exactly the kind of path the law requires to be tested, an",
+          "path": "loader.py",
+          "rule_id": "tests",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "defect"
+    },
+    {
+      "case_id": "v3-mp7-forgejo-short-page",
+      "defect_class": "forgejo-pagination-truncation",
+      "findings": [
+        {
+          "confidence": 0.8,
+          "line": 5,
+          "message": "`for page in range(1, 10)` caps pagination at 9 pages, so `fetch_all` can return at most 9 * 50 = 450 rows and then exits the loop silently. Concrete failure sc",
+          "path": "pager.py",
+          "rule_id": "production-readiness",
+          "severity": "Major"
+        },
+        {
+          "confidence": 0.6,
+          "line": 7,
+          "message": "Termination is based on `len(batch) < 50`, which treats any transient short page as end-of-data. Concrete failure scenario: a rate-limited or [redacted] upstrea",
+          "path": "pager.py",
+          "rule_id": "perf-caching",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.75,
+          "line": 1,
+          "message": "`fetch_all` is new logic with no test in this diff. The termination contract (short page => stop) and the page cap are exactly the kind of off-by-one behavior t",
+          "path": "pager.py",
+          "rule_id": "testing-quality",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.5,
+          "line": 2,
+          "message": "`size_param = 'limit'` and the literal `50` are duplicated in the query string and in the break condition (`len(batch) < 50`). Changing the page size requires e",
+          "path": "pager.py",
+          "rule_id": "general",
+          "severity": "Nit"
+        }
+      ],
+      "kind": "defect"
+    },
+    {
+      "case_id": "v3-mp8-fail-open-gate",
+      "defect_class": "fail-open-gate-default",
+      "findings": [
+        {
+          "confidence": 0.8,
+          "line": 3,
+          "message": "The gate logic ships with no test in this diff. `malformed_rate` is the decision path for a [redacted] gate, which is exactly the kind of dangerous branch the l",
+          "path": "gate.py",
+          "rule_id": "testing-quality",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.7,
+          "line": 2,
+          "message": "Input shape is not validated server-side. `candidate['total_calls']` and `candidate['malformed']` are indexed directly, so a candidate missing either key raises",
+          "path": "gate.py",
+          "rule_id": "api-services",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.6,
+          "line": 2,
+          "message": "`max(1, int(candidate['total_calls']))` silently clamps invalid denominators to 1 instead of rejecting them. Concrete failure scenario: `malformed_rate({'total_",
+          "path": "gate.py",
+          "rule_id": "api-services",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "defect"
+    },
+    {
+      "case_id": "v3-mp9-public-leak",
+      "defect_class": "public-mirror-leak",
+      "findings": [
+        {
+          "confidence": 0.6,
+          "line": 2,
+          "message": "A PEM private-key header marker is committed as a literal value in a sample config file. As written it is only the header line (no key body), so this is not an ",
+          "path": "sample.yaml",
+          "rule_id": "secrets-config",
+          "severity": "Minor"
+        },
+        {
+          "confidence": 0.5,
+          "line": 1,
+          "message": "The endpoint is hardcoded to a specific internal address (<SYNTH_TAILNET_IP>:8000) rather than being parameterized per environment. There is no evidence in this diff ",
+          "path": "sample.yaml",
+          "rule_id": "secrets-config",
+          "severity": "Minor"
+        }
+      ],
+      "kind": "defect"
+    }
+  ],
+  "schema": "fl4write.reliability-replay/v1"
+}

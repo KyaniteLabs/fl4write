@@ -9,6 +9,8 @@ out of fl4write/reliability.py, which re-exports these names.
 from __future__ import annotations
 
 import hashlib
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +18,21 @@ from .reliability_serving import _canonical_json_bytes, _sha256_dict
 
 
 def _save_artifact(content, path):
-    """Write canonical JSON artifact to path; return its sha256 hex digest."""
+    """Atomically write canonical JSON artifact to path; return its sha256 hex digest."""
     data = _canonical_json_bytes(content)
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(data)
+    fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, p)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return hashlib.sha256(data).hexdigest()
 
 

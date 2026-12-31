@@ -52,11 +52,13 @@ _ENDPOINT_LINE = re.compile(r"^\s*endpoint\s*:\s*[\"']?(https?://[^\s\"']+)", re
 _CREDENTIAL_QUERY_MARKERS = (
     "token", "key", "secret", "password", "passwd", "pass", "pwd",
     "auth", "credential", "cred", "signature", "bearer",
+    "jwt", "cookie", "session", "oauth", "webhook", "signing", "pat", "ssrf", "mitm",
 )
 _CREDENTIAL_MESSAGE_MARKERS = (
     "credential", "secret", "token", "password", "passwd", "pwd",
-    "api key", "api-key", "apikey", "bearer", "private key", "private-key",
-    "privatekey", "userinfo",
+    "api key", "api-key", "api_key", "apikey", "bearer", "private key", "private-key",
+    "private_key", "privatekey", "userinfo",
+    "jwt", "cookie", "session", "oauth", "webhook", "signing", "pat", "ssrf", "mitm",
 )
 
 
@@ -95,17 +97,25 @@ def _credential_query_key(name: str) -> bool:
     return any(marker in normalized for marker in _CREDENTIAL_QUERY_MARKERS)
 
 
-def accepted_lan_endpoint(finding: dict) -> bool:
-    """Does this recon finding target the accepted LAN self-hosting posture?
+def _iter_unquote(value: str, limit: int = 16) -> str:
+    cur = value
+    for _ in range(limit):
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
 
-    True only when the finding's cited evidence is a model-transport
-    `endpoint:` line whose URL host is non-routable private/loopback, the URL
-    carries no embedded credential (userinfo or credential query parameter),
-    and the finding's message does not assert a credential leak. The authority
-    is parsed by hand: findings arrive AFTER scrub.redact_credentials, which
-    can collapse an URL's port-and-path into `[redacted]` (a bracketed token
-    urllib refuses as an IPv6 netloc) — the host itself always survives."""
-    match = _ENDPOINT_LINE.match(str(finding.get("evidence", "")))
+
+def _is_fl4write_config_path(path: object) -> bool:
+    if not isinstance(path, str) or not path:
+        return False
+    name = path.rsplit("/", 1)[-1]
+    return name == ".fl4write.yaml" or name.endswith(".fl4write.yaml")
+
+
+def _accepted_endpoint_line(line: str) -> bool:
+    match = _ENDPOINT_LINE.match(line)
     if match is None:
         return False
     url = match.group(1)
@@ -129,8 +139,25 @@ def accepted_lan_endpoint(finding: dict) -> bool:
     if not host or not _non_routable_private(host):
         return False
     query = url.split("?", 1)[1].split("#", 1)[0] if "?" in url else ""
-    if any(_credential_query_key(urllib.parse.unquote(part.split("=", 1)[0]))
+    if any(_credential_query_key(_iter_unquote(part.split("=", 1)[0]))
            for part in query.split("&") if part):
+        return False
+    return True
+
+
+def accepted_lan_endpoint(finding: dict) -> bool:
+    """Does this recon finding target the accepted LAN self-hosting posture?
+
+    True only when the finding sits in ``*.fl4write.yaml`` / ``.fl4write.yaml``,
+    every non-blank, non-comment evidence line is a non-routable private or
+    loopback ``endpoint:`` URL with no embedded credential (iteratively
+    unquoted), and the finding's message does not assert a credential/auth leak.
+    """
+    if "path" in finding and not _is_fl4write_config_path(finding.get("path")):
+        return False
+    evidence_lines = [ln for ln in str(finding.get("evidence", "")).splitlines()
+                      if ln.strip() and not ln.lstrip().startswith("#")]
+    if not evidence_lines or not all(_accepted_endpoint_line(ln) for ln in evidence_lines):
         return False
     message = str(finding.get("message", "")).lower()
     return not _message_asserts_leak(message)

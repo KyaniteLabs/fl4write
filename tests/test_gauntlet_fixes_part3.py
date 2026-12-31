@@ -46,9 +46,9 @@ class TestMECERound4M3Pins:
             ad = self._adapter(cls)
             seen = {}
 
-            def fake_paginated(path, page_size, max_pages=10):
-                seen["max_pages"] = max_pages
-                seen["page_size"] = page_size
+            def fake_paginated(path, page_size, max_pages=10, _seen=seen):
+                _seen["max_pages"] = max_pages
+                _seen["page_size"] = page_size
                 return []
 
             ad._paginated = fake_paginated
@@ -155,8 +155,8 @@ class TestMECERound4M3Pins:
             ad = self._adapter(cls)
             calls: list[str] = []
 
-            def fake_call(method, path):
-                calls.append(path)
+            def fake_call(method, path, _calls=calls):
+                _calls.append(path)
                 if path == "/repos/o/r":
                     return {"default_branch": "release/1.0"}
                 if "/git/trees/" in path:
@@ -294,11 +294,11 @@ class TestMECERound5LunaPins:
         for cls in (GitHubAdapter, ForgejoAdapter):
             ad = self._adapter(cls)
 
-            def fake_call(method, path):
+            def fake_call(method, path, _cls=cls):
                 if path == "/repos/o/r":
                     return {"default_branch": "main"}
                 if "/git/trees/" in path:
-                    if cls is GitHubAdapter:  # one recursive flattened call
+                    if _cls is GitHubAdapter:  # one recursive flattened call
                         return {"tree": [None, 7,
                                          {"type": "blob", "path": "a.py", "size": 3},
                                          {"type": "blob", "path": "d/b.py", "size": 4}]}

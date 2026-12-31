@@ -162,12 +162,16 @@ def _repo_name(payload: Any) -> str | None:
     return f"{owner}/{name}" if owner and isinstance(name, str) and name else None
 
 
+def _same_login(a: str | None, b: str | None) -> bool:
+    return isinstance(a, str) and isinstance(b, str) and bool(a) and a.casefold() == b.casefold()
+
+
 def inspect_owned(adapter: ForgeAdapter, repo: str, issue: int, bot_login: str) -> dict:
     """Read an owned ledger through the same live guards used before writes."""
     canonical = _canonical_repo(repo)
     if isinstance(issue, bool) or not isinstance(issue, int) or issue <= 0:
         raise PublicationError("invalid issue number")
-    if not isinstance(bot_login, str) or not bot_login or bot_login != adapter.bot_login:
+    if not _same_login(bot_login, adapter.bot_login):
         raise PublicationError("configured bot identity mismatch")
     marker = _MARKER_TEMPLATE.format(repo=canonical)
     try:
@@ -176,16 +180,16 @@ def inspect_owned(adapter: ForgeAdapter, repo: str, issue: int, bot_login: str) 
         current = adapter._call("GET", f"/repos/{canonical}/issues/{issue}")
     except (OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001 — normalized to PublicationError
         raise PublicationError("forge ownership preflight failed") from None
 
-    if _login(identity) != bot_login:
+    if not _same_login(_login(identity), bot_login):
         raise PublicationError("authenticated identity mismatch")
     if not _same_repo(_repo_name(repository), canonical):
         raise PublicationError("repository identity mismatch")
     if not isinstance(current, dict) or current.get("number") != issue:
         raise PublicationError("issue identity mismatch")
-    if _issue_author(current) != bot_login:
+    if not _same_login(_issue_author(current), bot_login):
         raise PublicationError("issue is not owned by the configured bot")
     old_body = current.get("body")
     if not isinstance(old_body, str) or marker not in old_body:
@@ -206,9 +210,9 @@ def publish_owned(adapter: ForgeAdapter, repo: str, issue: int, bot_login: str, 
         observed = adapter._call("GET", f"/repos/{canonical}/issues/{issue}")
     except (OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001 — uncertain write normalized to PublicationError
         raise PublicationError("forge write outcome is uncertain; retry the identical body") from None
     if not isinstance(observed, dict) or observed.get("number") != issue or observed.get("body") != body:
         raise PublicationError("forge readback mismatch; retry the identical body")
-    if _issue_author(observed) != bot_login:
+    if not _same_login(_issue_author(observed), bot_login):
         raise PublicationError("forge readback ownership mismatch")
