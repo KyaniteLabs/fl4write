@@ -101,8 +101,12 @@ CAP_MISSING_CRITICAL = 84
 
 
 def default_review_rules() -> dict[str, str]:
-    """The 19 capabilities as FL4WRITE review rules (rule_id -> prose law)."""
-    return {rid: law for rid, _, _, law in CAPABILITIES}
+    """The capability rules plus fleet slop rules (rule_id -> prose law)."""
+    rules = {rid: law for rid, _, _, law in CAPABILITIES}
+    from .slop_signals import slop_review_rules
+
+    rules.update(slop_review_rules())
+    return rules
 
 
 def readiness_score(findings_by_severity: dict[str, int],
