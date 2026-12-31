@@ -23,7 +23,13 @@ concurrency:
 jobs:
   test:
     runs-on: fj-small
-    timeout-minutes: 20
+    # Budget for the slow self-hosted runner that serves PR runs (measured
+    # 2026-12-30/31): setup + fast gate 15.9 min (run 375), wheel smoke +
+    # pip-audit + mutmut install ~3-7 min (scaled from its pip slowdown),
+    # diff-mutmut ~12-17 min for ~3.6k mutants (run 380: 377 mutants in 134 s,
+    # 5.4x the local run), layers 4 s (run 378), plus run-to-run variance.
+    # 20 min would time out a fully green PR run.
+    timeout-minutes: 50
     permissions:
       contents: read
       issues: write
