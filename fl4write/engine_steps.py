@@ -287,8 +287,11 @@ def _on_model_unavailable(pr: PullRequest, findings: list[Finding], config: Repo
         report.alerts.append(f"#{pr.number}: model failed {fails}x at this SHA — needs human look")
         return ReviewStep.MODEL_FAILED_CAP
     if truncated:
+        # "retried" would be false wherever the raised-budget retry cannot run
+        # (budget proxy, no headroom, an opted-out caller); that retry is
+        # logged where it happens — this alert states only the deferral
         report.alerts.append(
-            f"#{pr.number}: {_TRUNCATION_LABEL} — retried and deferred; "
+            f"#{pr.number}: {_TRUNCATION_LABEL} — deferred; "
             f"attempt {fails}/{MODEL_FAILURE_CAP} at this SHA: {exc}")
     log.warning("%s for %s#%s: %s", cause, config.repo, pr.number, exc)
     return ReviewStep.MODEL_UNAVAILABLE

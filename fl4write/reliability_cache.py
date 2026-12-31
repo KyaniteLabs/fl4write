@@ -21,9 +21,10 @@ from .config import ModelRoute
 
 class ResponseCache:
     """Disk cache of RAW model content. Key = endpoint|model|temperature|
-    seed|max_tokens|system-hash|prompt-hash. A hit returns the recorded
-    content — parse + grounding gates re-run in-process, so gate or parser
-    changes always re-measure from cached content without new spend."""
+    seed|max_tokens|thinking|system-hash|prompt-hash, plus the GH #53 thinking
+    controls when the route sets them. A hit returns the recorded content —
+    parse + grounding gates re-run in-process, so gate or parser changes
+    always re-measure from cached content without new spend."""
 
     def __init__(self, dirpath: Path | None):
         self.dir = dirpath
@@ -36,12 +37,20 @@ class ResponseCache:
 
     @staticmethod
     def key(route: ModelRoute, system: str, prompt: str) -> str:
+        parts = [route.endpoint, route.model, repr(route.temperature),
+                 repr(route.seed), repr(route.max_tokens), repr(route.thinking),
+                 hashlib.sha256(system.encode()).hexdigest(),
+                 hashlib.sha256(prompt.encode()).hexdigest()]
+        # GH #53: the template-driven controls change the reply, so they change
+        # the key — otherwise the harness serves one control's recorded replies
+        # to the other. Appended only when set: a default route keeps its key
+        # and no recorded response on disk is invalidated.
+        if route.chat_template_kwargs is not None:
+            parts.append(repr(sorted(route.chat_template_kwargs.items())))
+        if route.reasoning_budget is not None:
+            parts.append(f"reasoning_budget={route.reasoning_budget!r}")
         h = hashlib.sha256()
-        for part in (route.endpoint, route.model, repr(route.temperature),
-                     repr(route.seed), repr(route.max_tokens),
-                     repr(route.thinking),
-                     hashlib.sha256(system.encode()).hexdigest(),
-                     hashlib.sha256(prompt.encode()).hexdigest()):
+        for part in parts:
             raw = part.encode() if isinstance(part, str) else repr(part).encode()
             h.update(f"{len(raw)}:".encode() + raw + b"\x00")
         return h.hexdigest()

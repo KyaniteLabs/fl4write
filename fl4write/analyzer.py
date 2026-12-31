@@ -285,7 +285,9 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
     # reasoning_content and answer with empty final content. That is a budget
     # truncation, not an outage — retry ONCE with a raised budget before the
     # route is judged unusable. Callers that account for every call themselves
-    # (the exhaustive recon) opt out with retry_truncation=False.
+    # (the exhaustive recon) opt out with retry_truncation=False. The budget
+    # proxy carries no retry either: it admits only the route's exact payload
+    # and would refuse the raised budget before charging it.
     budget = route.max_tokens
     truncation: _ModelTruncated | None = None  # evidence from a truncated first attempt
     for attempt in (0, 1):
@@ -300,8 +302,11 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
             content, _usage = _extract_model_output(route, data, budget)
         except _ModelTruncated as exc:
             raised = _raised_budget(budget)
-            if attempt or not retry_truncation or route.protocol == "systemone" or raised <= budget:
-                raise  # exactly one retry; none when no budget headroom is left
+            # exactly one retry; none when no budget headroom is left, and none
+            # through the budget proxy — announcing one there would report the
+            # proxy's refusal as a truncation at a budget that was never tried
+            if attempt or not retry_truncation or proxy or route.protocol == "systemone" or raised <= budget:
+                raise
             log.warning("route %s: completion truncated at max_tokens=%s — retrying once with max_tokens=%s",
                         route.model, budget, raised)
             budget = raised

@@ -20,6 +20,7 @@ Contract pinned here:
 from __future__ import annotations
 
 import json
+import logging
 import re
 import urllib.error
 
@@ -27,6 +28,7 @@ import pytest
 
 from fl4write import analyzer, cli, state
 from fl4write.analyzer import analyze
+from fl4write.model_proxy import ModelProxy
 from fl4write.engine import run_cycle
 from fl4write.models import CycleReport
 from test_fl4write import FakeForge, make_config, make_pr
@@ -169,6 +171,42 @@ def test_retry_opt_out_sends_one_unraised_request(monkeypatch):
     with pytest.raises(analyzer._ModelTruncated):
         analyzer._call_model(make_config().model, "prompt", retry_truncation=False)
     assert _budgets(sent) == [make_config().model.max_tokens]
+
+
+def test_budget_proxy_never_announces_a_retry_it_will_refuse(monkeypatch, caplog):
+    """The budget proxy admits only the route's exact payload (max_tokens
+    included) and charges a window sized on the configured max_tokens, so a
+    raised budget can never be admitted. Announcing "retrying once" and then
+    surfacing the proxy refusal tells the operator the RAISED budget
+    truncated — a budget that was never tried."""
+    route = make_config().model
+    monkeypatch.setenv("MK", "test-key")
+    monkeypatch.delenv("FL4WRITE_MODEL_PROXY_SOCKET", raising=False)
+    with ModelProxy(route, max_calls=5, max_output_tokens=10**9) as proxy:
+        forwarded: list[int] = []
+        selected: list[int] = []
+
+        def fake_forward(payload, endpoint, key):  # scripted provider: always truncated, no network
+            forwarded.append(payload["max_tokens"])
+            return TRUNCATED
+
+        real_selected = proxy._selected
+
+        def counting_selected(value):
+            selected.append(value["payload"]["max_tokens"])
+            return real_selected(value)
+
+        monkeypatch.setattr(proxy, "_forward", fake_forward)
+        monkeypatch.setattr(proxy, "_selected", counting_selected)
+        monkeypatch.setenv("FL4WRITE_MODEL_PROXY_SOCKET", str(proxy.socket_path))
+        with caplog.at_level(logging.WARNING, logger="fl4write.analyzer"):
+            with pytest.raises(analyzer._ModelTruncated) as info:
+                analyzer._call_model(route, "prompt")
+    assert forwarded == [route.max_tokens]  # the configured budget, once
+    assert proxy.calls == 1 and proxy.reserved_output_tokens == route.max_tokens  # no budget leak either way
+    assert selected == [route.max_tokens]  # the raised budget never reaches the selector
+    assert info.value.__cause__ is None  # the truncation is not masked by a proxy refusal
+    assert "retrying once with max_tokens=" not in caplog.text
 
 
 def test_budget_retry_recovers_and_reviews(monkeypatch):
@@ -323,6 +361,35 @@ def test_persistent_truncation_keeps_the_failure_cap_law(monkeypatch, tmp_path):
                            shadow_sink=lambda repo, number, body: forge.posts.append((number, body)))
     assert report.model_truncated == 1 and report.model_unavailable == 0
     assert state.load_state(path)["prs"]["1"]["last_outcome"] == "model-failed-cap"
+
+
+def test_truncation_alert_never_claims_a_retry_that_did_not_run(monkeypatch, tmp_path):
+    """Through the budget proxy the raised-budget retry never runs (the proxy
+    admits only the configured budget), so a cycle alert saying "retried"
+    reported an attempt that was never made. The alert states the deferral
+    only; the retry, where it does run, is logged by the analyzer."""
+    forge = FakeForge()
+    forge.prs = [make_pr()]
+    monkeypatch.setattr("fl4write.engine.adapter_for", lambda binding: forge)
+    route = make_config(shadow=False, signature_vote_n=1).model
+    monkeypatch.setenv("MK", "test-key")
+    monkeypatch.delenv("FL4WRITE_MODEL_PROXY_SOCKET", raising=False)
+    with ModelProxy(route, max_calls=5, max_output_tokens=10**9) as proxy:
+        forwarded: list[int] = []
+
+        def fake_forward(payload, endpoint, key):  # scripted provider: always truncated, no network
+            forwarded.append(payload["max_tokens"])
+            return TRUNCATED
+
+        monkeypatch.setattr(proxy, "_forward", fake_forward)
+        monkeypatch.setenv("FL4WRITE_MODEL_PROXY_SOCKET", str(proxy.socket_path))
+        report = run_cycle(make_config(shadow=False, signature_vote_n=1), tmp_path / "state.json",
+                           get_diff=_diff,
+                           shadow_sink=lambda repo, number, body: forge.posts.append((number, body)))
+    assert forwarded == [route.max_tokens]  # one attempt at the configured budget: no retry ran
+    assert report.model_truncated == 1 and report.model_unavailable == 0
+    assert any("not model-down" in alert and "deferred" in alert for alert in report.alerts)
+    assert not any("retried" in alert for alert in report.alerts)
 
 
 def test_truncation_does_not_starve_a_sibling_pr(monkeypatch, tmp_path):

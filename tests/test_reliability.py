@@ -527,6 +527,47 @@ class TestResponseCache:
                         temperature=0.9)
         assert ResponseCache.key(r1, "s", "p") != ResponseCache.key(r2, "s", "p")
 
+    def test_thinking_controls_change_the_key_only_when_set(self):
+        """GH #53: the template-driven controls change the reply, so they must
+        change the key — or the harness serves one control's recorded replies
+        to the other. Unset, the key stays byte-identical: no recorded
+        response on disk is invalidated."""
+        import hashlib
+        from fl4write.config import ModelRoute
+        base = ModelRoute(endpoint="http://m/v1/chat/completions", model="t")
+        on = base.model_copy(update={"chat_template_kwargs": {"enable_thinking": True}})
+        off = base.model_copy(update={"chat_template_kwargs": {"enable_thinking": False}})
+        capped = base.model_copy(update={"reasoning_budget": 2048})
+        assert len({ResponseCache.key(r, "s", "p") for r in (base, on, off, capped)}) == 4
+        legacy = hashlib.sha256()
+        for part in ("http://m/v1/chat/completions", "t", repr(base.temperature), repr(base.seed),
+                     repr(base.max_tokens), repr(base.thinking),
+                     hashlib.sha256(b"s").hexdigest(), hashlib.sha256(b"p").hexdigest()):
+            legacy.update(f"{len(part.encode())}:".encode() + part.encode() + b"\x00")
+        assert ResponseCache.key(base, "s", "p") == legacy.hexdigest()
+
+    def test_cache_never_serves_one_thinking_control_to_another(self, monkeypatch, tmp_path):
+        import fl4write.analyzer as an
+        from fl4write.config import ModelRoute
+        base = ModelRoute(endpoint="http://m/v1/chat/completions", model="t")
+
+        def fake(route, prompt, mode="pr", system=None):
+            thinking = route.chat_template_kwargs["enable_thinking"]
+            return json.dumps({"findings": [], "enable_thinking": thinking})
+
+        monkeypatch.setattr(an, "_call_model", fake)
+        cache = ResponseCache(tmp_path / "c")
+        uninstall = install_cached_call(cache)
+        try:
+            on = base.model_copy(update={"chat_template_kwargs": {"enable_thinking": True}})
+            off = base.model_copy(update={"chat_template_kwargs": {"enable_thinking": False}})
+            assert '"enable_thinking": true' in an._call_model(on, "p")
+            # a hit here fabricates the thinking-on/off comparison from one route's replies
+            assert '"enable_thinking": false' in an._call_model(off, "p")
+        finally:
+            uninstall()
+        assert cache.real_calls == 2 and cache.hits == 0
+
 
 # ---------------------------------------------------------------------------
 # offline runner through the REAL product path
