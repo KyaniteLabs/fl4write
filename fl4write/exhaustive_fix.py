@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -53,6 +54,7 @@ from .exhaustive_fix_patch import (  # noqa: F401 — re-exports
 )
 
 
+log = logging.getLogger("fl4write.exhaustive_fix")
 _NoRedirect = http_client.NoRedirectHandler  # back-compat alias
 _STDLIB_URLOPEN = urllib.request.urlopen
 _NO_REDIRECT_OPENER = http_client._NO_REDIRECT_OPENER
@@ -454,7 +456,12 @@ def _protected_decision(forge, config: RepoConfig, number: int, head: str):
         files = forge.changed_files(config.repo, number)
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception:  # noqa: BLE001 — unreadable changed-file list = fail closed
+    except Exception as exc:  # noqa: BLE001 — unreadable changed-file list = fail closed
+        # GH #56: the refusal is recorded downstream, but the CAUSE used to
+        # vanish; a merge refused for no visible reason reads like a policy
+        # decision rather than a transport failure
+        log.warning("changed-file list unreadable for %s#%s (%s: %s) — merge treated as protected",
+                    config.repo, number, type(exc).__name__, exc)
         files = None
     return mergepolicy.decide(repo=config.repo, pr=number, head=head,
                               changed_files=files, gate_policy=config.gate)
