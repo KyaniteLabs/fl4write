@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from fl4write import mergepolicy
+from fl4write import config, mergepolicy
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -127,6 +127,22 @@ def test_reusable_workflow_job_without_steps_contributes_no_scripts():
     assert _workflow_run_text([("inline.yml", calls_gate)]) == ""
     beside = {"jobs": {**calls_gate["jobs"], "test": {"steps": [{"run": "./tools/ci-fast.sh"}]}}}
     assert set(_SCRIPT_RE.findall(_workflow_run_text([("inline.yml", beside)]))) == {"tools/ci-fast.sh"}
+
+
+def test_guide_landing_section_names_the_configured_principals_in_their_roles():
+    """The guide once said the second key merges a protected change. The
+    ``gate:`` section of the repository config names two different principals,
+    the approver (second key) and the merger, and the guide must describe each
+    in its own role. The section records the names; this pin reads them and
+    confers nothing."""
+    gate = config.GatePolicy.model_validate(
+        yaml.safe_load((ROOT / ".fl4write.yaml").read_text(encoding="utf-8"))["gate"])
+    assert gate.approver != gate.merger
+    text = (ROOT / "docs" / "PROTECTED-MERGE-POLICY.md").read_text(encoding="utf-8")
+    landing = text[text.index("## Landing a protected change"):]
+    assert f"merges it as `{gate.approver}`" not in landing
+    assert f"second key (`{gate.approver}`) approves" in landing
+    assert f"the merger (`{gate.merger}`) performs the protected merge" in landing
 
 
 def test_module_patterns_are_prefix_globs():

@@ -2,14 +2,15 @@
 
 **Status: merged on `main`; real whole-project dogfood remains open.** One real
 automatic repair→PR→CI→merge→refresh lifecycle passed on the integration branch
-(see [round26 evidence](pm-recovery/ROUND26-REPAIR-CHECKPOINT.md)). The loop is
+(its round-26 evidence report was removed from the tree in the Tranche 1
+hardening, `03cd1dd`, and remains in git history). The loop is
 invoked only by an explicit operator command; no scheduler imports it, so it is
 off unless requested. Product decisions for the trigger, caps, fix floor,
 certification surface and tier scheduling are recorded in
 [EXHAUSTIVE-DECISIONS.md](EXHAUSTIVE-DECISIONS.md).
-Historical draft findings and their repairs are retained under
-`docs/pm-recovery`; those old reports do not describe the current runtime's
-capabilities.
+Historical draft findings and their repairs are no longer in the tree
+(`docs/pm-recovery` went with the same hardening commit; git history keeps
+them); those old reports do not describe the current runtime's capabilities.
 
 The loop reviews archived tracked text in a fresh subprocess, validates grounded
 findings, tests an immutable Docker snapshot, and seals evidence. Three consecutive

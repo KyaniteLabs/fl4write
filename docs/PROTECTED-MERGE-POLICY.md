@@ -163,6 +163,11 @@ same rules with the same classifier and the same gate.
 ## Landing a protected change
 
 FL4WRITE's scan can never merge it. The PR stays open until the external gate
-merges it as `kyanite-factory` after a non-author Security review at the exact
-head (card P3 / `t_6a5c0ffe`). A protected refusal is telemetry, not a target:
-the fix lane must not try to "repair" the guard that refused it.
+lands it, and two different principals take part (card P3 / `t_6a5c0ffe`): the
+second key (`kyanite-factory`) approves at the exact head after a non-author
+Security review, and the merger (`fl4write`) performs the protected merge as a
+separate step. The names come from the `gate:` section of `.fl4write.yaml`
+(schema v3 refuses an identical merger and approver); that section records who
+the two principals are and confers no approval by itself. A protected refusal
+is telemetry, not a target: the fix lane must not try to "repair" the guard
+that refused it.

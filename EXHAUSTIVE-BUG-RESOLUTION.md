@@ -6,10 +6,12 @@ each new round requires fresh inference. Failed attempts remain charged, includi
 calls interrupted before their response is checkpointed. Retries need room within
 the originally selected whole-round budget. Partial coverage never advances a round.
 
-**Status: feature request (CEO word 2026-09-04, PM-3 intake) — behavior spec, not yet
-implemented. Implementation = feature tranche; per standing authority #2 it ships only after a
-delegate quorum audit, and per org habit every defect found while building it lands a regression
-pin + LEARNINGS entry.**
+**Status: behavior spec (CEO word 2026-09-04, PM-3 intake). The loop it specifies
+is implemented and merged on `main`; real whole-project dogfood and certification
+remain open, and no clean round has been recorded (operator guide:
+[docs/EXHAUSTIVE-USAGE.md](docs/EXHAUSTIVE-USAGE.md)). Implementation = feature tranche; per
+standing authority #2 it ships only after a delegate quorum audit, and per org habit every
+defect found while building it lands a regression pin + LEARNINGS entry.**
 
 - Origin: CEO chat, 2026-09-04 (FL4WRITE PM-3 session), before the MECE gauntlet resumed.
 - The same pattern lives in org rules: workspace `AGENTS.md` § EXHAUSTIVE BUG-RESOLUTION LOOP
