@@ -275,3 +275,27 @@ class TestWorkflowInvariants:
         assert "python3 -m mypy" in text and "set -euo pipefail" in text
         for rel in (".forgejo/workflows/ci.yml", ".github/workflows/ci.yml"):
             assert "FL4WRITE_STAMP" not in (ROOT / rel).read_text(), rel
+
+    def test_pr_checkout_fetches_history_for_base_diff_gates(self):
+        """The coverage ratchet and diff-mutmut diff against origin/<base>,
+        which only exists when the PR checkout fetches every branch. A
+        shallow PR checkout failed two hosted runs with "diff-base
+        'origin/main' could not be resolved or diffed" after every test
+        had passed."""
+        def depth_for(event: str, expr: str) -> int:
+            # act/JS truthiness: `cond && a || b` falls through to b when a is 0.
+            m = re.fullmatch(r"\$\{\{\s*github\.event_name\s*(==|!=)\s*'([\w-]+)'\s*&&\s*(\d+)\s*\|\|\s*(\d+)\s*\}\}", expr)
+            assert m, f"unexpected fetch-depth expression: {expr!r}"
+            cond = (event == m[2]) if m[1] == "==" else (event != m[2])
+            left = int(m[3]) if cond else 0
+            return left or int(m[4])
+
+        assert "origin/${GITHUB_BASE_REF}" in (ROOT / "tools" / "ci-fast.sh").read_text(encoding="utf-8")
+        assert "origin/$BASE_REF" in (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
+        # Both hosts run ci-fast.sh on pull_request, so both carry the expression.
+        for ci_rel in (".forgejo/workflows/ci.yml", ".github/workflows/ci.yml"):
+            checkout = [s for s in _steps(_wf(ci_rel)) if "actions/checkout@" in str(s.get("uses", ""))][0]
+            expr = checkout["with"]["fetch-depth"]
+            assert depth_for("pull_request", expr) == 0, ci_rel
+            for other_event in ("push", "schedule", "workflow_dispatch"):
+                assert depth_for(other_event, expr) == 1, (ci_rel, other_event)
