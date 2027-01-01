@@ -19,6 +19,8 @@ from fl4write import analyzer_gates, comorbidity, config, reliability  # noqa: E
 from fl4write.diff_texts import _diff_path_texts  # noqa: E402
 from fl4write.models import Finding  # noqa: E402
 from fl4write.reliability_corpus_v3 import CLEAN_CASES_V3, DEFECT_CASES_V3  # noqa: E402
+from fl4write.telemetry import TelemetryCustodyError  # noqa: E402
+from fl4write.writeguard import OutOfBoundsWrite  # noqa: E402
 
 
 def _eval_config() -> config.RepoConfig:
@@ -41,6 +43,7 @@ def _eval_config() -> config.RepoConfig:
         # this repository's law, mirrored from fl4write.fl4write.yaml: the v3 clean
         # counterpart of mp1 is ABOUT these guard exceptions
         "static_guard_exceptions": ["OutOfBoundsWrite", "TelemetryCustodyError"],
+        "static_guard_bases": ["RuntimeError"],
     })
 
 
@@ -203,6 +206,8 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise

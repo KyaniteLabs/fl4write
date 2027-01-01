@@ -21,6 +21,8 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Mapping
 
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
 from . import writeguard
 
 # Options allowed before the git subcommand (value-taking and boolean).
@@ -236,6 +238,8 @@ def run_subprocess(cmd: list[str], cwd: Path | None = None, timeout: int = 120,
                 _close_pipes(proc)
                 out, err = empty, empty
         raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except BaseException:
         # SIGTERM/SystemExit/KeyboardInterrupt must still tear down the group.
         kill_group(pgid)

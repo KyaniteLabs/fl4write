@@ -34,6 +34,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+from .writeguard import OutOfBoundsWrite
 from . import forge_urls, http_client, scrub, writeguard
 from .telemetry import TelemetryCustodyError
 from .timestamps import parse_iso
@@ -333,6 +334,8 @@ def main() -> int:
                 parked += 1
                 continue
             parsed.append((f, c.repo, github))
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:  # noqa: BLE001 — a bad config cycles anyway
             alerts.append(
                 f"config {f} unparseable ({scrub.redact_credentials(str(exc))[:60]}) — scheduled hot as fallback"

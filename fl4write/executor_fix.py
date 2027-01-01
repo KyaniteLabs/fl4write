@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .writeguard import OutOfBoundsWrite
 from . import scrub, writeguard
 from .config import ForgeBinding, RepoConfig
 from .fixlane import FixLaneBlocked
@@ -100,6 +101,8 @@ class _FixAttempt:
                       status=status.value, reason=reason[:80],
                       latency_s=round(time.monotonic() - self._t0, 1))
         except TelemetryCustodyError:
+            raise
+        except OutOfBoundsWrite:
             raise
         except Exception as exc:  # noqa: BLE001 — telemetry never aborts the attempt
             log.debug("fix_attempt telemetry emit failed: %s", type(exc).__name__)

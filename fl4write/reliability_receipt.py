@@ -14,6 +14,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
 from .reliability_serving import _canonical_json_bytes, _sha256_dict
 
 
@@ -30,6 +32,8 @@ def _save_artifact(content, path):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp_path, p)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise

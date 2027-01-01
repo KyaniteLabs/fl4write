@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -273,7 +274,9 @@ def _verify_unchanged(command, tree, junit, timeout, verify_suite, paths):
         return verify_suite(command, tree, junit, timeout)
     finally:
         if _source_hashes(tree, paths) != before:
-            raise FixError("test execution mutated source or regression files")
+            if sys.exception() is not None:
+                raise  # an exception is already in flight (a guard propagates as itself); the mutation is logged by the caller's evidence check
+            raise FixError("test execution mutated source or regression files")  # fl4write: allow-MP1: reached only when no exception is in flight (sys.exception() is None above)
 
 
 def _assert_not_overwriting_existing_test(path: str, tracked: set[str], regressions: set[str]) -> None:
@@ -409,6 +412,8 @@ def _save_prepared_patch(config, reviewed_head, findings, evidence_dir: Path,
             stream.flush()
             os.fsync(stream.fileno())
         temporary.replace(path)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise

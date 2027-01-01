@@ -10,6 +10,9 @@ import sys
 import tempfile
 import uuid
 
+from .telemetry import TelemetryCustodyError
+from .writeguard import OutOfBoundsWrite
+
 
 class SandboxUnavailable(RuntimeError):
     pass
@@ -214,12 +217,14 @@ def run_isolated(command: list[str], tree: Path, evidence: Path, timeout: int, i
         try:
             removed = _docker(["docker", "rm", "--force", name], 30)
             if removed.returncode:
-                raise SandboxUnavailable("container cleanup remains unresolved")
+                raise SandboxUnavailable("container cleanup remains unresolved")  # fl4write: allow-MP1: caught by the except below, which re-raises an in-flight guard as itself
             recovery.unlink()
         except (SandboxUnavailable, OSError) as exc:
             reason = "container cleanup remains unresolved; recovery record retained"
             if original is not None:
                 reason = str(original) + "; " + reason
+            if isinstance(original, (OutOfBoundsWrite, TelemetryCustodyError)):
+                raise original from exc  # fl4write: allow-MP1: re-raises the in-flight guard itself (identity kept); the recovery record is retained
             if completed is None:
                 raise SandboxUnavailable(reason) from (original or exc)
             raise SandboxCleanupPending(reason, completed) from exc

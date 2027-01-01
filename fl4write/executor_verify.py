@@ -22,6 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from .writeguard import OutOfBoundsWrite
 from . import writeguard
 from .config import RepoConfig
 from .models import Finding, PullRequest
@@ -160,6 +161,8 @@ class _VerifyRecorder:
                       unverified=True, unverified_kind=kind, reason=str(reason)[:80], **extra)
         except TelemetryCustodyError:
             raise
+        except OutOfBoundsWrite:
+            raise
         except Exception as exc:  # noqa: BLE001 — telemetry never blocks
             log.debug("verify_tests telemetry emit failed: %s", type(exc).__name__)
 
@@ -223,6 +226,8 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
         try:
             rec.unverified(f"infra: {type(exc).__name__}")
         except TelemetryCustodyError:
+            raise
+        except OutOfBoundsWrite:
             raise
         except Exception as exc:  # noqa: BLE001 — telemetry never blocks
             log.debug("verify_tests infra telemetry emit failed: %s", type(exc).__name__)

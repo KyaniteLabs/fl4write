@@ -164,7 +164,7 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             return
         try:
             super().process_request(request, client_address)
-        except BaseException:
+        except BaseException:  # fl4write: allow-MP1: admission release then bare raise; the release is a semaphore and cannot raise
             self.admissions.release()
             raise
 
@@ -305,7 +305,7 @@ class ModelProxy:
         try:
             result = self._forward(value["payload"], route.endpoint, key)
             _encode(result, MAX_RESPONSE)
-        except BaseException:
+        except BaseException:  # fl4write: allow-MP1: failure counter then bare raise; the counter is under a lock and cannot raise
             with self.lock:
                 self.failed += 1
             raise
@@ -335,6 +335,7 @@ class ModelProxy:
                     self.request.settimeout(FRAME_TIMEOUT_S)
                     sent = True
                     _send(self.request, response, MAX_FRAME)
+                # fl4write: allow-MP1: the proxy answers THIS client with an error frame; socket code holds no custody and the guards cannot be raised here
                 except Exception as exc:  # noqa: BLE001 — per-connection proxy error response
                     if not sent:
                         try:
@@ -357,7 +358,7 @@ class ModelProxy:
             Path(self.directory.name).chmod(0o711)
             self.thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
             self.thread.start()
-        except BaseException:
+        except BaseException:  # fl4write: allow-MP1: close the server then re-raise below; server_close errors are swallowed by the inner try
             if server is not None:
                 try:
                     server.server_close()
@@ -417,6 +418,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--provider"]:
     except urllib.error.URLError as exc:
         code = "provider_timeout" if isinstance(exc.reason, TimeoutError) else "transport_error"
         result = _error_response(ProxyError(code=code))
+    # fl4write: allow-MP1: the provider subprocess answers its parent with a JSON error frame; the guards cannot be raised by socket or HTTP code
     except Exception as exc:  # noqa: BLE001 — subprocess boundary returns JSON error response
         result = _error_response(exc)
     sys.stdout.buffer.write(_encode(result, MAX_FRAME))

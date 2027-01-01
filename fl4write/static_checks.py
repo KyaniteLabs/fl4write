@@ -71,11 +71,32 @@ def is_scannable_rel_path(rel_path: str) -> bool:
 
 
 def _is_suppressed(lines: list[str], lineno: int, pattern_id: str) -> bool:
+    """A waiver is a COMMENT: `# fl4write: allow-MPn: reason` on the line or the
+    one above. The regex lane (non-Python files) has no tokens and reads the raw
+    line; the AST lane passes comment-only lines (tokenize), so a string that
+    merely contains the directive text never waives (audit: S3/S4)."""
     for idx in (lineno - 1, lineno - 2):
         if 0 <= idx < len(lines):
             if any(m.group(1).upper() == pattern_id for m in _ALLOW_RE.finditer(lines[idx])):
                 return True
     return False
+
+
+def _comment_lines(text: str) -> list[str]:
+    """Per source line, the COMMENT tokens only (string content excluded)."""
+    import tokenize  # noqa: PLC0415
+    from io import StringIO  # noqa: PLC0415
+
+    out = [""] * (text.count("\n") + 1)
+    try:
+        for tok in tokenize.generate_tokens(StringIO(text).readline):
+            if tok.type == tokenize.COMMENT:
+                for ln in range(tok.start[0], tok.end[0] + 1):
+                    if 1 <= ln <= len(out):
+                        out[ln - 1] += tok.string + " "
+    except (tokenize.TokenError, IndentationError):
+        return text.splitlines()
+    return out
 
 
 def count_suppressions(text: str) -> Counter[str]:
@@ -166,7 +187,7 @@ def _symbol_map(tree: ast.AST) -> dict[int, str]:
 
 
 def scan_text(text: str, rel_path: str, *, code_checks: bool = True,
-              guard_exceptions: tuple[str, ...] = ()) -> list[StaticFinding]:
+              guard_exceptions: tuple[str, ...] = (), guard_bases: tuple[str, ...] = ()) -> list[StaticFinding]:
     """Scan in-memory source text for MP1-MP9 (MP9 runs on all text files)."""
     lines = text.splitlines()
     findings = _check_mp9(lines, rel_path)
@@ -178,13 +199,14 @@ def scan_text(text: str, rel_path: str, *, code_checks: bool = True,
         return findings
     ctx = AstContext(
         tree=tree,
-        lines=lines,
+        lines=_comment_lines(text),
         rel=rel_path,
         sym_map=_symbol_map(tree),
         aliases=build_import_aliases(tree),
         is_suppressed=_is_suppressed,
         finding_cls=StaticFinding,
         guard_exceptions=tuple(guard_exceptions),
+        guard_bases=tuple(guard_bases),
     )
     for checker in (check_mp1, check_mp2, check_mp3, check_mp4, check_mp5, check_mp6):
         findings.extend(checker(ctx))
@@ -194,7 +216,7 @@ def scan_text(text: str, rel_path: str, *, code_checks: bool = True,
 
 
 def scan_file(path: Path, rel_path: str | None = None, *, code_checks: bool = True,
-              guard_exceptions: tuple[str, ...] = ()) -> list[StaticFinding]:
+              guard_exceptions: tuple[str, ...] = (), guard_bases: tuple[str, ...] = ()) -> list[StaticFinding]:
     """Read and scan one file for MP1-MP9 findings."""
     rel = rel_path if rel_path is not None else path.as_posix()
     try:
@@ -204,7 +226,7 @@ def scan_file(path: Path, rel_path: str | None = None, *, code_checks: bool = Tr
     if b"\0" in raw:
         return []
     return scan_text(raw.decode("utf-8", errors="ignore"), rel, code_checks=code_checks,
-                     guard_exceptions=guard_exceptions)
+                     guard_exceptions=guard_exceptions, guard_bases=guard_bases)
 
 
 def iter_repo_files(root: Path) -> list[tuple[Path, str]]:
@@ -229,13 +251,14 @@ def scan_repo(
     include_tests_code: bool = False,
     patterns: set[str] | None = None,
     guard_exceptions: tuple[str, ...] = (),
+    guard_bases: tuple[str, ...] = (),
 ) -> list[StaticFinding]:
     """Recursively scan a directory tree for MP1-MP9 findings."""
     findings: list[StaticFinding] = []
     for path, rel in iter_repo_files(root):
         in_tests = "tests" in Path(rel).parts
         run_code = path.suffix == ".py" and (include_tests_code or not in_tests)
-        for item in scan_file(path, rel, code_checks=run_code, guard_exceptions=guard_exceptions):
+        for item in scan_file(path, rel, code_checks=run_code, guard_exceptions=guard_exceptions, guard_bases=guard_bases):
             if patterns is None or item.pattern_id in patterns:
                 findings.append(item)
     return sorted(findings, key=lambda f: (f.pattern_id, f.path, f.line, f.message))

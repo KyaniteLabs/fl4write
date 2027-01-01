@@ -609,6 +609,9 @@ class RepoConfig(_StrictModel):
     # project law: exceptions a broad handler must re-raise (MP1, Major); empty for a
     # universal reviewer — validated by config_law.GuardLaw (no broad names)
     static_guard_exceptions: GuardLaw = ()
+    # classes that catch a guard by ancestry (both guards derive from RuntimeError
+    # here); a handler naming one is judged like a handler naming the guards
+    static_guard_bases: GuardLaw = ()
     static_only: bool = False  # deterministic-only mode: zero LLM calls
     comorbidity_sweep: bool = False  # opt-in recursive comorbidity twin-hunting sweep
     bot_login: str = Field(default="fl4write[bot]", min_length=1)  # the account comments post AS; the

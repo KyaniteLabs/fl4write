@@ -10,6 +10,8 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
 from .exhaustive_evidence import EvidenceError, verify_bundle
 from .state import _atomic_write
 
@@ -237,6 +239,8 @@ def apply_decision(directory: Path, head: str, common: dict, artifacts: Path, pe
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp_name, target)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
         raise

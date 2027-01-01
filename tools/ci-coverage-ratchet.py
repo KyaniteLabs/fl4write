@@ -13,6 +13,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from fl4write.telemetry import TelemetryCustodyError
+from fl4write.writeguard import OutOfBoundsWrite
+
 PROTECTED_SECURITY_MODULES: tuple[str, ...] = (
     "fl4write/writeguard.py",
     "fl4write/config_trust.py",
@@ -141,6 +144,8 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise

@@ -554,15 +554,35 @@ class TestUniversalNotOverfit:
         # a suppressing context manager is never evidence
         suppressed = "    except (OutOfBoundsWrite, TelemetryCustodyError):\n        with suppress(Exception):\n            raise\n    except Exception as exc:\n        log.debug('%s', exc)\n"
         assert any("OutOfBoundsWrite/TelemetryCustodyError swallows it" in m for _, m in mp1(suppressed))
-        # a re-raise in an infinite loop with no break is reached
+        # not an accepted form: a loop or a branch around the raise is unproved
+        # (visible, waivable with a reason) — the scanner does not prove reachability
         loop = "    except (OutOfBoundsWrite, TelemetryCustodyError):\n        while True:\n            raise\n    except Exception as exc:\n        log.debug('%s', exc)\n"
-        assert mp1(loop) == []
-        # both branches of an if/else re-raising is unconditional
+        assert any("swallows it" in m for _, m in mp1(loop))
         both = "    except (OutOfBoundsWrite, TelemetryCustodyError) as exc:\n        if exc:\n            raise\n        else:\n            raise\n    except Exception as exc:\n        log.debug('%s', exc)\n"
-        assert mp1(both) == []
+        assert any("swallows it" in m for _, m in mp1(both))
+        # a bare raise alone is the accepted form; the broad fallback after it is not flagged
+        bare = "    except (OutOfBoundsWrite, TelemetryCustodyError):\n        raise\n    except Exception as exc:\n        log.debug('%s', exc)\n"
+        assert mp1(bare) == []
         # a handler catching only ValueError cannot propagate an OSError guard
         narrow = "    except ValueError:\n        raise\n    except Exception as exc:\n        log.debug('%s', exc)\n"
         assert mp1(narrow) == [("Major", "broad/bare except omits OutOfBoundsWrite/TelemetryCustodyError re-raise")]
+
+    def test_a_base_class_handler_catches_the_guards_by_ancestry(self):
+        """Final pass: `except RuntimeError: return True` swallowed both guards
+        (they derive from RuntimeError) with MP1 silent — a handler naming a
+        class the guards derive from is a handler naming the guards, once the
+        operator declares the bases."""
+        from fl4write import static_checks
+
+        law = ("OutOfBoundsWrite", "TelemetryCustodyError")
+        src = "def f(w):\n    try:\n        return w()\n    except RuntimeError:\n        return True\n    return None\n"
+        assert [h for h in static_checks.scan_text(src, "m.py", guard_exceptions=law) if h.pattern_id == "MP1"] == []
+        hits = [h for h in static_checks.scan_text(src, "m.py", guard_exceptions=law, guard_bases=("RuntimeError",)) if h.pattern_id == "MP1"]
+        assert [(h.severity, h.message) for h in hits] == [("Major", "handler for OutOfBoundsWrite/TelemetryCustodyError swallows it (no unconditional re-raise)")]
+        from fl4write import config as cfg
+        c = cfg.RepoConfig.model_validate({"repo": "a/b", "forges": {"forgejo": {"role": "primary", "api_base": "http://x", "token_env": "T"}},
+                                           "model": {"endpoint": "http://x", "model": "m", "key_env": ""}, "static_guard_bases": ["RuntimeError"]})
+        assert c.static_guard_bases == ("RuntimeError",)
 
     def test_a_repository_cannot_exempt_itself_with_a_broad_guard(self):
         from fl4write import config as cfg, static_checks

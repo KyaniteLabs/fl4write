@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from .writeguard import OutOfBoundsWrite
 from . import scrub, writeguard
 from .config import assert_credential_endpoints_trusted, load_config
 from .engine import run_cycle
@@ -106,6 +107,8 @@ def make_get_diff(repo: str) -> Callable[[PullRequest], tuple[set[str], str] | N
         forever (LEARNINGS #3, reborn on the error path — audit C1)."""
         try:
             text = _gh("pr", "diff", str(pr.number), "--repo", repo)
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise  # the law: these propagate as themselves, never converted to "diff unavailable"
         except RuntimeError as exc:
             # F14-D015: only the ACTUAL oversized response is labeled
             # oversized — every other gh failure (missing binary, timeout,
@@ -335,6 +338,8 @@ def _load_config_or_report(config_path: str) -> Any | None:
         # error with exit 2 — never an uncaught traceback
         config = load_config(config_path)
         assert_credential_endpoints_trusted(config, source=str(config_path))
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 — fail loudly but readably
         _detail = _config_error_detail(exc)
         # F14-D002: NEVER log the raw exception — pydantic embeds the
@@ -405,6 +410,8 @@ def _bind_github_app_auth(config: Any, primary_binding: Any) -> Any | None:
                 os.environ[binding.token_env] = os.environ.get("CODESITTER_GITHUB_TOKEN", "")
         return config.model_copy(update={"bot_login": "fl4write[bot]"})
     except TelemetryCustodyError:
+        raise
+    except OutOfBoundsWrite:
         raise
     except Exception as exc:  # noqa: BLE001 — App auth failure degrades to guard-checked PAT fallback
         # PAT fallback is a WRITE path: it must never hand a personal
@@ -504,6 +511,8 @@ def main() -> int:
             only_pr=only_pr,
         )
     except (KeyboardInterrupt, SystemExit):
+        raise
+    except (OutOfBoundsWrite, TelemetryCustodyError):
         raise
     except Exception as exc:  # noqa: BLE001 — App auth failure degrades to guard-checked PAT fallback  # noqa: BLE001 — top-level CLI exit-1 boundary
         log.error("cycle crashed for %s: %s: %s", config.repo, type(exc).__name__,

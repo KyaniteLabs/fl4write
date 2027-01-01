@@ -26,6 +26,8 @@ import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
 
 if TYPE_CHECKING:
     from .outcomes import ReviewMark
@@ -119,6 +121,8 @@ def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

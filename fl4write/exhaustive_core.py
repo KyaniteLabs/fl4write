@@ -21,6 +21,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
 from . import scrub
 from .config import ModelRoute
 from .exhaustive_adjudication import AdjudicationError, verified_findings
@@ -87,6 +89,8 @@ def _atomic_json(path: Path, value: dict[str, Any]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(raw, path)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except BaseException:
         Path(raw).unlink(missing_ok=True)
         raise

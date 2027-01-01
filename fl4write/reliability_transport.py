@@ -13,6 +13,8 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
 
 
 class TransportCollector:
@@ -88,6 +90,8 @@ class TransportCollector:
             record["success"] = True
             record["error"] = ""
             return resp
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:
             if isinstance(exc, urllib.error.HTTPError):
                 record["http_status"] = exc.code

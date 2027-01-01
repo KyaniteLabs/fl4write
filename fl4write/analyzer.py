@@ -38,6 +38,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
+from .writeguard import OutOfBoundsWrite
 from . import http_client, scrub, writeguard
 from .capabilities import RISK_SEVERITY_MAP
 from .config import ModelRoute, RepoConfig
@@ -318,6 +319,8 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
             budget = raised
             truncation = exc
             continue
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as retry_exc:  # noqa: BLE001 — see below
             # The route ANSWERED (HTTP 200) on the first attempt and the
             # completion was cut off at the budget. If the raised-budget retry
@@ -345,6 +348,8 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
         try:
             _RESPONSE_RECORDER({"model": route.model, "mode": mode, "system": system,
                                 "prompt": prompt, "envelope": data})
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:  # noqa: BLE001 — a recorder must never break a review
             log.warning("response recorder failed (%s: %s) — review unaffected", type(exc).__name__, exc)
     return content
@@ -674,6 +679,8 @@ def _ground_finding(item: object, g: _Grounding) -> tuple[Finding | None, str | 
     """(grounded, scrubbed finding, None) or (None, drop reason)."""
     try:
         f = _parse_finding(item)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception:  # noqa: BLE001 — malformed findings are dropped, logged
         # MECE round-6 (terra F6-003): redact BEFORE the length slice —
         # slicing first leaked truncated credential prefixes into logs

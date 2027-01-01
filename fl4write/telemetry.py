@@ -148,7 +148,9 @@ def _scrub_value(key: str, value: Any) -> Any:
         if key == "cmd" and _CMD_RE.match(s) and not _scrub._SECRET_PREFIX_RE.search(s):
             return s
         return _scrub.redact_credentials(_scrub.scrub(s))
-    except Exception:  # noqa: BLE001 — a scrub bug must not lose the record
+    except TelemetryCustodyError:
+        raise
+    except Exception:  # noqa: BLE001 — a scrub bug must not lose the record  # fl4write: allow-MP1: telemetry raises no OutOfBoundsWrite (writeguard imports telemetry; nothing here writes)
         return "[unscrubbable]"
 
 
@@ -231,7 +233,9 @@ def _path() -> Path:
         ok_suffix = candidate.suffix in {".jsonl", ".log", ".ndjson"}
         ok_parts = ".git" not in candidate.parts and ".git" not in resolved.parts
         ok_not_symlink = not candidate.is_symlink()
-    except Exception:  # noqa: BLE001 — unparseable path is unsafe
+    except TelemetryCustodyError:
+        raise
+    except Exception:  # noqa: BLE001 — unparseable path is unsafe  # fl4write: allow-MP1: telemetry raises no OutOfBoundsWrite (writeguard imports telemetry; nothing here writes)
         ok_suffix, ok_parts, ok_not_symlink = False, False, False
     if not (ok_suffix and ok_parts and ok_not_symlink):
         candidate = Path.home() / ".fl4write" / "telemetry.jsonl"
@@ -267,7 +271,9 @@ def emit(kind: str, **fields: Any) -> None:
         event = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                  "kind": kind, **fields}
         _write_line(_serialize(scrub_record(event)))
-    except Exception as exc:  # noqa: BLE001 — telemetry never takes the product down
+    except TelemetryCustodyError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — telemetry never takes the product down  # fl4write: allow-MP1: telemetry raises no OutOfBoundsWrite (writeguard imports telemetry; nothing here writes)
         if custody:
             raise TelemetryCustodyError(
                 "custody record %r did not reach the %s sink: %s"
@@ -330,7 +336,9 @@ def record_route(model: str, ok: bool, latency_s: float, parse_ok: bool,
             st["latency_s"] += latency_s
             st["prompt_tokens"] += pt
             st["completion_tokens"] += ct
-    except Exception as exc:  # noqa: BLE001 — telemetry never raises (Sol#5)
+    except TelemetryCustodyError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — telemetry never raises (Sol#5)  # fl4write: allow-MP1: telemetry raises no OutOfBoundsWrite (writeguard imports telemetry; nothing here writes)
         _log.debug("record_route skipped: %s", type(exc).__name__)
 
 
@@ -465,7 +473,9 @@ def sink_probe() -> dict[str, Any]:
         event = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                  "kind": "sink_probe", "nonce": nonce}
         _write_line(_serialize(scrub_record(event)))
-    except Exception as exc:  # noqa: BLE001 — reported, not raised
+    except TelemetryCustodyError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — reported, not raised  # fl4write: allow-MP1: telemetry raises no OutOfBoundsWrite (writeguard imports telemetry; nothing here writes)
         return {"ok": False, "sink": "%s:%s" % (kind, target),
                 "stage": "write", "error": str(exc)}
     seen = any(ev.get("nonce") == nonce for ev in read_events(limit=200))

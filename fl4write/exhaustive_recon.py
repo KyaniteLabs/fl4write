@@ -8,6 +8,8 @@ import threading
 from concurrent.futures import Future
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
 
 if TYPE_CHECKING:
     from .config import ModelRoute
@@ -131,9 +133,9 @@ class ReconProgress:
                 self.save()
             try:
                 return extract_json(call(route, prompt, "file", system), envelope_key=envelope)
+            except (OutOfBoundsWrite, TelemetryCustodyError):
+                raise
             except Exception as exc:
-                from .telemetry import TelemetryCustodyError
-                from .writeguard import OutOfBoundsWrite
                 if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
                     raise
                 if isinstance(exc, _ModelTruncated):
@@ -257,11 +259,11 @@ def _await_leg(future: Future[dict[Any, Any]], *, keep_deferred: bool) -> dict[A
 
     try:
         return future.result()
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:
         if keep_deferred and isinstance(exc, Deferred):
             raise
-        from .telemetry import TelemetryCustodyError
-        from .writeguard import OutOfBoundsWrite
         if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
             raise
         raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
@@ -312,6 +314,8 @@ class _ConcurrentPass:
 
         try:
             return future.result()
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:
             if isinstance(exc, ValueError) and int(getattr(self.route, "malformed_retries", 0)) > 0:
                 retry_call = self._call_for(self.fresh_dispatched)
@@ -322,8 +326,6 @@ class _ConcurrentPass:
                 )
             if keep_deferred and isinstance(exc, Deferred):
                 raise
-            from .telemetry import TelemetryCustodyError
-            from .writeguard import OutOfBoundsWrite
             if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
                 raise
             raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
@@ -489,6 +491,8 @@ def _concurrent_pass(sources, request, route, screen_route, ledger, progress, ca
             else:
                 run.plain_window(window, admissible)
             window_start += admissible
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except BaseException:
         pool.shutdown(wait=True, cancel_futures=True)
         raise

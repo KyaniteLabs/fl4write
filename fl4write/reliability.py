@@ -58,6 +58,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
 from . import reliability_corpus as corpus
 from . import gatekeeper
 from .analyzer import ModelUnavailable, analyze
@@ -431,6 +433,8 @@ def _guarded_run(case: dict, config: RepoConfig) -> dict:
         return rec
     except ModelUnavailable as exc:
         return {**_error_record(case), "error": str(exc)[:200]}
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 — transport-level failures are measured, not fatal
         return {**_error_record(case), "error": f"{type(exc).__name__}: {exc}"[:200]}
 
@@ -545,6 +549,8 @@ def run_measurement(config: RepoConfig, runs: int = 5,
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp_path, target)
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise

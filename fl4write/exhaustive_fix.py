@@ -26,6 +26,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from .writeguard import OutOfBoundsWrite
 from .config import ForgeBinding, RepoConfig
 from . import forge_urls, git_client, http_client, mergepolicy, writeguard
 from .fixlane import FixLaneBlocked, merge_own_pr
@@ -438,6 +439,8 @@ def _receipt(path: Path, result: dict) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp_name, path / _RECEIPT)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
         raise

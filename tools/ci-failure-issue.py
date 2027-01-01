@@ -27,6 +27,9 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
+from fl4write.telemetry import TelemetryCustodyError
+from fl4write.writeguard import OutOfBoundsWrite
+
 Transport = Callable[[str, str, "dict[str, Any] | None"], Any]
 
 MAX_PAGES = 10
@@ -140,6 +143,8 @@ def main(argv: list[str] | None = None, transport: Transport | None = None) -> i
         transport = _http_transport(token)
     try:
         print("ci-failure-issue:", report(transport, a.api, a.repo, a.mode, a.title, a.body))
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise  # the law: these propagate as themselves, never reported as a tool error
     except (urllib.error.URLError, OSError, ValueError, RuntimeError) as exc:
         print(f"ci-failure-issue: FAILED to {a.mode} tracking issue: {exc}", file=sys.stderr)
         return 1

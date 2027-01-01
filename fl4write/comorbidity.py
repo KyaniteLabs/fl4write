@@ -72,9 +72,10 @@ def _diff_fallback_lines(chunk: str) -> tuple[str, set[int], list[tuple[int, lis
     return "\n".join(out_lines), added, hunks
 
 
-def _scan_fallback(chunk: str, path: str, guard_exceptions: tuple[str, ...] = ()) -> tuple[list[StaticFinding], set[int]]:
+def _scan_fallback(chunk: str, path: str, guard_exceptions: tuple[str, ...] = (),
+                  guard_bases: tuple[str, ...] = ()) -> tuple[list[StaticFinding], set[int]]:
     content, added, hunks = _diff_fallback_lines(chunk)
-    hits = static_checks.scan_text(content, path, guard_exceptions=guard_exceptions)
+    hits = static_checks.scan_text(content, path, guard_exceptions=guard_exceptions, guard_bases=guard_bases)
     if not path.endswith(".py"):
         return hits, added
     try:
@@ -85,7 +86,7 @@ def _scan_fallback(chunk: str, path: str, guard_exceptions: tuple[str, ...] = ()
     seen = {(h.pattern_id, h.path, h.line, h.message) for h in hits}
     for start_line, hlines in hunks:
         dedented = textwrap.dedent("\n".join(hlines))
-        for sf in static_checks.scan_text(dedented, path, guard_exceptions=guard_exceptions):
+        for sf in static_checks.scan_text(dedented, path, guard_exceptions=guard_exceptions, guard_bases=guard_bases):
             if sf.pattern_id == "MP9":
                 continue
             shifted = replace(sf, line=start_line + sf.line - 1)
@@ -113,6 +114,7 @@ def scan_diff(
 ) -> list[Finding]:
     """Scan changed files in a unified diff for MP1-MP9 findings."""
     guard_exc = tuple(getattr(config, "static_guard_exceptions", ()) or ())
+    guard_bases = tuple(getattr(config, "static_guard_bases", ()) or ())
 
     from .analyzer import _diff_line_spans  # noqa: PLC0415
     from .diff_texts import _diff_path_texts  # noqa: PLC0415
@@ -127,9 +129,9 @@ def scan_diff(
             continue
         loaded = file_loader(path) if file_loader is not None else None
         if loaded is not None:
-            hits, allowed_lines = static_checks.scan_text(loaded, path, guard_exceptions=guard_exc), None
+            hits, allowed_lines = static_checks.scan_text(loaded, path, guard_exceptions=guard_exc, guard_bases=guard_bases), None
         else:
-            hits, allowed_lines = _scan_fallback(chunk, path, guard_exc)
+            hits, allowed_lines = _scan_fallback(chunk, path, guard_exc, guard_bases)
         for sf in hits:
             if not whole_file:
                 in_span = any(lo <= sf.line <= hi for lo, hi in spans.get(path, []))
@@ -167,6 +169,7 @@ def run_comorbidity_audit(
     include_tests_code: bool = False,
     max_rounds: int = 4,
     guard_exceptions: tuple[str, ...] = (),
+    guard_bases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Run recursive twin-hunting rounds until no new metapatterns or findings emerge."""
     resolved = Path(root).resolve()
@@ -175,7 +178,7 @@ def run_comorbidity_audit(
     rounds_run = 0
     for round_no in range(1, max(1, max_rounds) + 1):
         rounds_run = round_no
-        batch = scan_repo(resolved, include_tests_code=include_tests_code, patterns=active, guard_exceptions=guard_exceptions)
+        batch = scan_repo(resolved, include_tests_code=include_tests_code, patterns=active, guard_exceptions=guard_exceptions, guard_bases=guard_bases)
         added = 0
         triggered: set[str] = set()
         for item in batch:
@@ -264,8 +267,8 @@ def _proposed_law(repo_dir: Path) -> tuple[str, ...]:
     return ()
 
 
-def operator_law(cli_value: str | None) -> tuple[str, ...]:
-    raw = cli_value if cli_value is not None else os.environ.get("FL4WRITE_GUARD_EXCEPTIONS", "")
+def operator_law(cli_value: str | None, env: str = "FL4WRITE_GUARD_EXCEPTIONS") -> tuple[str, ...]:
+    raw = cli_value if cli_value is not None else os.environ.get(env, "")
     law = tuple(x.strip() for x in raw.split(",") if x.strip())
     broad = {"Exception", "BaseException", "BaseExceptionGroup", "ExceptionGroup"}
     return tuple(x for x in law if x.split(".")[-1] not in broad)
@@ -286,6 +289,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--guard-exceptions", default=None,
                         help="the operator's guard law for MP1 (comma-separated); default FL4WRITE_GUARD_EXCEPTIONS. "
                              "The audited tree's own fl4write*.yaml is a proposal and is reported, never applied")
+    parser.add_argument("--guard-bases", default=None,
+                        help="classes that catch a guard by ancestry (comma-separated); default FL4WRITE_GUARD_BASES")
     args = parser.parse_args(argv)
     if not args.repo_dir.exists():
         print(f"comorbidity error: directory not found: {args.repo_dir}", file=sys.stderr)
@@ -295,8 +300,9 @@ def main(argv: list[str] | None = None) -> int:
     if proposal and set(proposal) != set(law):
         print(f"comorbidity: audited tree proposes guard law {list(proposal)}; operator law {list(law)} is applied",
               file=sys.stderr)
+    bases = operator_law(args.guard_bases, env="FL4WRITE_GUARD_BASES")
     scorecard = run_comorbidity_audit(args.repo_dir, include_tests_code=args.include_tests,
-                                      guard_exceptions=law)
+                                      guard_exceptions=law, guard_bases=bases)
     fmt = "json" if args.json else args.format
     if fmt == "sarif":
         print(json.dumps(to_sarif(scorecard), indent=2, sort_keys=True))

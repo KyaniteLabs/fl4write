@@ -71,6 +71,7 @@ jobs:
           # this repository's MP1 law is operator configuration (here), never read
           # from the audited tree (audit E): a PR cannot relax its own gate
           FL4WRITE_GUARD_EXCEPTIONS: OutOfBoundsWrite,TelemetryCustodyError
+          FL4WRITE_GUARD_BASES: RuntimeError
         run: ./tools/ci-fast.sh
       - name: Retain self-dogfood SARIF artifact
         if: ${{ always() }}

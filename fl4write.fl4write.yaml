@@ -68,6 +68,8 @@ shadow: false
 static_checks: true
 # this repository's law: a broad handler must re-raise these (MP1, Major); other repos have none
 static_guard_exceptions: [OutOfBoundsWrite, TelemetryCustodyError]
+# both guards derive from RuntimeError: a handler naming it catches them
+static_guard_bases: [RuntimeError]
 comorbidity_sweep: true
 bot_login: fl4write
 retro_audit:

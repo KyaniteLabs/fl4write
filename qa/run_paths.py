@@ -23,6 +23,9 @@ from pathlib import Path
 
 import yaml
 
+from fl4write.telemetry import TelemetryCustodyError
+from fl4write.writeguard import OutOfBoundsWrite
+
 REQUIRED_KEYS = ("id", "surface", "command", "expected", "sources")
 BASE_TIMEOUT_S = 300
 
@@ -141,6 +144,8 @@ def run_entry(e: dict, env: dict, evidence_dir: Path) -> tuple[str, list[str]]:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp_path, target)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
