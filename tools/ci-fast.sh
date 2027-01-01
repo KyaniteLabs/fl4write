@@ -43,8 +43,10 @@ print(max(1, limit))
 PY
 }
 
-JUNIT_TMP="$(mktemp "${TMPDIR:-/tmp}/fl4write-ci-junit.XXXXXX.xml")"
-COV_TMP="$(mktemp "${TMPDIR:-/tmp}/fl4write-ci-cov.XXXXXX.json")"
+# the X run must END the template: macOS mktemp does not substitute before a
+# suffix, so a literal name collides with a stale file ("File exists")
+JUNIT_TMP="$(mktemp "${TMPDIR:-/tmp}/fl4write-ci-junit.XXXXXX")"
+COV_TMP="$(mktemp "${TMPDIR:-/tmp}/fl4write-ci-cov.XXXXXX")"
 trap 'rm -f "$JUNIT_TMP" "$COV_TMP"' EXIT
 
 python3 -m ruff check .
