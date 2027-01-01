@@ -11,21 +11,34 @@ directory only through relative, ``..``-free paths, opened with O_NOFOLLOW, and
 re-checked after resolution — an absolute key, a planted symlink, or a
 ``deep/../../x`` key is refused, nothing is written outside the scratch.
 
-Evidence (audit chunk 2): the outcome comes from the junit XML pytest writes
-INSIDE the scratch, never from the exit code — ``os._exit(0)`` or a crashing
-conftest cannot forge a pass. A failure whose text is a sandbox limit (file
-size, memory) is an ``error``, not a catch. The process runs in its own session
-and the whole group is killed on timeout, so grandchildren do not outlive it.
-Plugin autoload is off; the operator environment never reaches the test.
-Operating-system isolation (residual risk closed): the test process runs
-under an OS sandbox — the seatbelt (sandbox-exec) on darwin, bubblewrap on
-Linux — that denies network and every write outside the scratch directory. A
-preflight probe under the same sandbox must show both denials before any
-case runs; otherwise the lane reports ``skipped: sandbox ineffective``. On a
-host with neither sandbox the lane is skipped unless the operator sets
-``allow_unsandboxed_tests`` (recorded on every result as ``sandbox: none``).
-Real PRs go through the product's verify gate (engine_steps), a different
-policy with opt-in Docker isolation (FL4WRITE_TEST_IMAGE)."""
+Evidence: the outcome comes from the junit XML pytest writes inside the
+scratch, cross-checked against the exit status — ``os._exit(0)``, a crashing
+conftest, a deleted or symlinked file, and a junit that disagrees with the
+exit status (failures reported on a zero exit) are all ``error``, never a
+pass and never a catch. A failure whose text is a sandbox limit (file size,
+memory) is ``error``. The process runs in its own session and the group is
+killed on timeout. Plugin autoload is off; the operator environment never
+reaches the test.
+
+Operating-system isolation: the test process runs under the seatbelt
+(sandbox-exec) on darwin or bubblewrap on Linux, denying network and every
+write outside the scratch directory; a preflight probe must show both
+denials before any case runs, else ``skipped: sandbox ineffective``. Without
+a sandbox the lane is skipped unless ``allow_unsandboxed_tests`` is set
+(recorded as ``sandbox: none``).
+
+HONEST BOUNDARY (final audit, adopted from the product gate's F1-01): the
+junit file lives in the scratch, which the case's own code can write — a
+determined adversary INSIDE the executed code can still forge a failure by
+aligning the exit status with a rewritten junit (a thread joined at
+shutdown, a ``pytest_unconfigure`` hook, a fake junit plugin). A grandchild
+that calls ``setsid`` escapes the group kill; it stays sandbox-confined and
+CPU-limited, but outlives the timeout. Closing both needs privilege
+separation (the sandbox tranche), not argv secrets. The lane's trust is
+therefore in the case's PROVENANCE — operator-trusted corpora — never in the
+secrecy of the evidence channel. Hostile or unproven content belongs to the
+product's verify gate (engine_steps), a different policy with opt-in Docker
+isolation (FL4WRITE_TEST_IMAGE)."""
 from __future__ import annotations
 
 import os
@@ -171,6 +184,9 @@ def _from_junit(junit: Path, returncode: int, tail: str) -> dict:
         return {"outcome": "no-tests-ran", "summary": tail[-160:]}
     if sandbox_hit:
         return {"outcome": "error", "reason": "a sandbox limit (file size / memory) produced the failure, not the code", "summary": tail[-160:]}
+    if (failures or errors) and returncode == 0:
+        return {"outcome": "error", "reason": "junit reports failures but pytest exited 0: the evidence disagrees",
+                "summary": tail[-160:]}
     if failures or errors:
         return {"outcome": "fail", "summary": tail[-160:], "failed": failures + errors}
     if returncode != 0:
@@ -191,6 +207,8 @@ def run_shipped_tests(files: dict[str, str], timeout: int = TIMEOUT_S, *, truste
         return None
     if trusted_root is None:
         return {"outcome": "skipped", "tests": len(tests), "reason": "no trusted root declared for test execution"}
+    if Path(trusted_root) == Path(Path(trusted_root).anchor):  # "/" (or a drive root): not a trust decision
+        return {"outcome": "skipped", "tests": len(tests), "reason": "the trusted root is the entire filesystem: refused"}
     if provenance is None or not _inside(provenance, Path(trusted_root)):
         return {"outcome": "skipped", "tests": len(tests),
                 "reason": f"case content does not come from under the trusted root ({provenance})"}

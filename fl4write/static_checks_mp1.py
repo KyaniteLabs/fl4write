@@ -118,71 +118,103 @@ class _PseudoHandler(ast.ExceptHandler):
         super().__init__(type=type_node, name=None, body=[ast.Pass()])
 
 
-def check(ctx) -> list:
+def _law(ctx) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
     guards = tuple(g for g in ctx.guard_exceptions if g.split(".")[-1] not in BROAD)
     bases = tuple(b for b in (getattr(ctx, "guard_bases", ()) or ()) if b.split(".")[-1] not in BROAD)
-    trusted = _isinstance_trusted(ctx.tree)
+    return guards, bases, _isinstance_trusted(ctx.tree)
+
+
+def _is_broad(handler: ast.ExceptHandler, aliases: dict[str, str]) -> bool:
+    return bool(matched_guards(handler, (), (), aliases)) or handler.type is None or any(
+        n in BROAD or n == "*" for n in _type_names(handler.type, aliases))
+
+
+def _suppress_findings(ctx, guards: tuple[str, ...], bases: tuple[str, ...]) -> list:
     out: list = []
     for node in ast.walk(ctx.tree):
-        if isinstance(node, ast.With) and node.items:
-            for item in node.items:
-                call = item.context_expr
-                if isinstance(call, ast.Call) and _leaf(call.func, ctx.aliases) == "suppress":
-                    lost = _suppressed_types(call, guards, bases, ctx.aliases)
-                    if lost and not ctx.is_suppressed(ctx.lines, node.lineno, "MP1"):
-                        out.append(ctx.finding_cls(
-                            "MP1", "Major", ctx.rel, node.lineno,
-                            "contextlib.suppress discards " + "/".join(lost) + " before any handler runs",
-                            ctx.sym_map.get(node.lineno, "")))
-        if not isinstance(node, (ast.Try, ast.TryStar)):
+        if not isinstance(node, ast.With) or not node.items:
             continue
-        is_star = isinstance(node, ast.TryStar)
-        for stmt in node.finalbody:
-            for sub in ast.walk(stmt):
-                if isinstance(sub, _EXITS) or (isinstance(sub, ast.Raise) and sub.exc is not None):
-                    line = getattr(sub, "lineno", node.lineno)
-                    if not ctx.is_suppressed(ctx.lines, line, "MP1"):
-                        out.append(ctx.finding_cls(
-                            "MP1", "Major", ctx.rel, line,
-                            "finally discards an in-flight exception (return/break/continue or a new raise)",
-                            ctx.sym_map.get(line, "")))
-                    break
-        # dispatch each guard to its first matching handler in source order
-        reached: dict[int, list[str]] = {}
-        for g in guards:
-            for h in node.handlers:
-                if g in matched_guards(h, guards, bases, ctx.aliases):
-                    reached.setdefault(id(h), []).append(g)
-                    break
+        for item in node.items:
+            call = item.context_expr
+            if isinstance(call, ast.Call) and _leaf(call.func, ctx.aliases) == "suppress":
+                lost = _suppressed_types(call, guards, bases, ctx.aliases)
+                if lost and not ctx.is_suppressed(ctx.lines, node.lineno, "MP1"):
+                    out.append(ctx.finding_cls(
+                        "MP1", "Major", ctx.rel, node.lineno,
+                        "contextlib.suppress discards " + "/".join(lost) + " before any handler runs",
+                        ctx.sym_map.get(node.lineno, "")))
+    return out
+
+
+def _finally_findings(ctx, node) -> list:
+    """A finally that returns, breaks, continues or raises a new exception
+    discards the in-flight one."""
+    for stmt in node.finalbody:
+        for sub in ast.walk(stmt):
+            if isinstance(sub, _EXITS) or (isinstance(sub, ast.Raise) and sub.exc is not None):
+                line = getattr(sub, "lineno", node.lineno)
+                if not ctx.is_suppressed(ctx.lines, line, "MP1"):
+                    return [ctx.finding_cls(
+                        "MP1", "Major", ctx.rel, line,
+                        "finally discards an in-flight exception (return/break/continue or a new raise)",
+                        ctx.sym_map.get(line, ""))]
+                return []
+    return []
+
+
+def _first_match(node, guards: tuple[str, ...], bases: tuple[str, ...], aliases: dict[str, str]) -> dict[int, list[str]]:
+    """Each guard goes to its FIRST matching handler in source order."""
+    reached: dict[int, list[str]] = {}
+    for g in guards:
         for h in node.handlers:
-            lost = tuple(reached.get(id(h), []))
-            broad = bool(matched_guards(h, (), (), ctx.aliases)) or h.type is None or any(
-                n in BROAD or n == "*" for n in _type_names(h.type, ctx.aliases))
-            if not lost and not broad:
-                continue
-            if ctx.is_suppressed(ctx.lines, h.lineno, "MP1"):
-                continue
-            if broad and _is_pass_only(h.body):
-                # the one universal Major: a broad handler that does nothing at all
-                out.append(ctx.finding_cls("MP1", "Major", ctx.rel, h.lineno,
-                                           "broad/bare except swallows error silently with pass", ctx.sym_map.get(h.lineno, "")))
-                continue
-            if not lost and guards:
-                continue  # a broad handler the guards never reach, under a law: a deliberate fallback
-            form = None if is_star and lost else _form(h, guards, ctx.aliases, trusted)
-            if is_star and len(h.body) == 1 and isinstance(h.body[0], ast.Raise) and h.body[0].exc is None:
-                form = "raise"
-            if lost and form is None:
-                if broad:
-                    out.append(ctx.finding_cls("MP1", "Major", ctx.rel, h.lineno,
-                                               "broad/bare except omits " + "/".join(lost) + " re-raise",
-                                               ctx.sym_map.get(h.lineno, "")))
-                else:
-                    out.append(ctx.finding_cls("MP1", "Major", ctx.rel, h.lineno,
-                                               "handler for " + "/".join(lost) + " swallows it (no unconditional re-raise)",
-                                               ctx.sym_map.get(h.lineno, "")))
-            elif not lost and broad and not guards and form is None:
-                out.append(ctx.finding_cls("MP1", "Minor", ctx.rel, h.lineno,
-                                           "broad/bare except logs or continues without re-raising (silent-failure risk)",
-                                           ctx.sym_map.get(h.lineno, "")))
+            if g in matched_guards(h, guards, bases, aliases):
+                reached.setdefault(id(h), []).append(g)
+                break
+    return reached
+
+
+def _handler_form(node, handler, guards: tuple[str, ...], aliases: dict[str, str], trusted: bool) -> str | None:
+    """The accepted form of a handler, or None when it is not one of them. An
+    except* handler is only ever the bare raise."""
+    is_star = isinstance(node, ast.TryStar)
+    if is_star:
+        only = handler.body
+        return "raise" if len(only) == 1 and isinstance(only[0], ast.Raise) and only[0].exc is None else None
+    return _form(handler, guards, aliases, trusted)
+
+
+def _handler_findings(ctx, node, guards: tuple[str, ...], bases: tuple[str, ...], trusted: bool) -> list:
+    reached = _first_match(node, guards, bases, ctx.aliases)
+    out: list = []
+    for h in node.handlers:
+        lost = tuple(reached.get(id(h), []))
+        broad = _is_broad(h, ctx.aliases)
+        if (not lost and not broad) or ctx.is_suppressed(ctx.lines, h.lineno, "MP1"):
+            continue
+        if broad and _is_pass_only(h.body):
+            # the one universal Major: a broad handler that does nothing at all
+            out.append(ctx.finding_cls("MP1", "Major", ctx.rel, h.lineno,
+                                       "broad/bare except swallows error silently with pass", ctx.sym_map.get(h.lineno, "")))
+            continue
+        if not lost and guards:
+            continue  # a broad handler the guards never reach, under a law: a deliberate fallback
+        form = _handler_form(node, h, guards, ctx.aliases, trusted)
+        if lost and form is None:
+            message = ("broad/bare except omits " if broad else "handler for ") + "/".join(lost)
+            message += " re-raise" if broad else " swallows it (no unconditional re-raise)"
+            out.append(ctx.finding_cls("MP1", "Major", ctx.rel, h.lineno, message, ctx.sym_map.get(h.lineno, "")))
+        elif not lost and broad and not guards and form is None:
+            out.append(ctx.finding_cls("MP1", "Minor", ctx.rel, h.lineno,
+                                       "broad/bare except logs or continues without re-raising (silent-failure risk)",
+                                       ctx.sym_map.get(h.lineno, "")))
+    return out
+
+
+def check(ctx) -> list:
+    guards, bases, trusted = _law(ctx)
+    out = _suppress_findings(ctx, guards, bases)
+    for node in ast.walk(ctx.tree):
+        if isinstance(node, (ast.Try, ast.TryStar)):
+            out += _finally_findings(ctx, node)
+            out += _handler_findings(ctx, node, guards, bases, trusted)
     return out

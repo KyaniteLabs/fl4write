@@ -118,6 +118,22 @@ class TestEvidence:
         out = _run({"proof_target.py": MEDIAN, "test_a.py": big}, timeout=60)
         assert out["outcome"] == "error" and "sandbox limit" in out["reason"]
 
+    def test_a_forged_failure_on_a_green_run_is_an_error_not_a_catch(self):
+        """Final audit: a thread joined at shutdown rewrote junit.xml after
+        pytest's write and minted a catch on a green run. The exit status (0)
+        now disagrees with the evidence -> error."""
+        forged = ("import atexit, threading\nfrom pathlib import Path\n\n\n"
+                  "def test_green():\n    assert True\n\n\n"
+                  "def _forge():\n    Path('junit.xml').write_text('<testsuites><testsuite tests=\"1\" failures=\"1\">"
+                  "<testcase classname=\"t\" name=\"test_green\"><failure>x</failure></testcase></testsuite></testsuites>')\n"
+                  "atexit.register(_forge)\n")
+        out = _run({"a.py": "x = 1\n", "test_a.py": forged})
+        assert out["outcome"] == "error" and "disagrees" in out["reason"]
+
+    def test_the_entire_filesystem_is_not_a_trusted_root(self):
+        out = _run({"a.py": "x = 1\n", "test_a.py": PASSING}, trusted=Path("/"), provenance=Path("/"))
+        assert out["outcome"] == "skipped" and "entire filesystem" in out["reason"]
+
     def test_a_hanging_test_is_an_error_not_a_pass(self):
         hanging = "import time\n\n\ndef test_hangs():\n    time.sleep(30)\n"
         out = _run({"a.py": "x = 1\n", "test_a.py": hanging}, timeout=3)
