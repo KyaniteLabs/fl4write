@@ -27,6 +27,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fl4write.fidelity.metrics import wilson  # noqa: E402
 
+import _corpus_probe as _probe  # noqa: E402  (sibling module: tools/)
+
 HERE = Path(__file__).resolve().parent
 PURE_PYTHON = {"sympy/sympy", "psf/requests", "pallets/flask", "pytest-dev/pytest", "pylint-dev/pylint", "mwaskom/seaborn", "django/django"}
 BOUNDARY = ["__none__", "0", "-1", "1", "''", "'a'", "[]", "[0]", "{}", "(0,)", "True", "False", "1.0", "float('nan')", "10**18", "b''", "object()"]
@@ -180,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  fix-consistent crashes (before raises on an input the fix handles): {found}/{n} = {found / n:.1%}  95% Wilson {lo:.1%}–{hi:.1%}")
     print(f"  crashes before the fix on boundary inputs: {sum(r['crashes_before'] for r in ok)} across {n} cases; removed by the fix: {sum(r['fix_consistent_crashes'] for r in ok)}")
     if args.out:
-        args.out.write_text(json.dumps({"n": n, "found": found, "wilson95": wilson(found, n), "rows": ok, "skipped": skipped}, indent=1))
+        _probe.atomic_write(args.out, json.dumps({"n": n, "found": found, "wilson95": wilson(found, n), "rows": ok, "skipped": skipped}, indent=1) + "\n")
     return 0
 
 

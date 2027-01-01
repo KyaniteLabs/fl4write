@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -28,3 +29,12 @@ def load_specs(limit: int) -> tuple[list[dict], object]:
     with ThreadPoolExecutor(max_workers=8) as pool:
         specs = list(pool.map(b.fetch_before, specs))
     return [s for s in specs if s.get("before") is not None], b
+
+
+def atomic_write(path: Path, text: str) -> None:
+    """Receipts and manifests are written through a temporary file and renamed
+    (MP5): a half-written receipt is worse than none."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)

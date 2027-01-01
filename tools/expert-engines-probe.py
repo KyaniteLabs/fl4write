@@ -114,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  (any diagnostic at the fix's lines before: {at_fix}/{n}; diagnostics per file before {sum(r['all_before'] for r in ok) / n:.1f}, after {sum(r['all_after'] for r in ok) / n:.1f})")
     print(f"  fix-consistent by rule: {dict(codes.most_common(15))}")
     if args.out:
-        args.out.write_text(json.dumps({"engine": args.engine, "n": n, "fix_consistent": fc, "wilson95": wilson(fc, n), "codes": dict(codes), "rows": ok}, indent=1))
+        _probe.atomic_write(args.out, json.dumps({"engine": args.engine, "n": n, "fix_consistent": fc, "wilson95": wilson(fc, n), "codes": dict(codes), "rows": ok}, indent=1) + "\n")
     return 0
 
 

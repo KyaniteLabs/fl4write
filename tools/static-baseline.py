@@ -33,6 +33,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fl4write import comorbidity  # noqa: E402
 from fl4write.fidelity.metrics import wilson  # noqa: E402
+
+import _corpus_probe as _probe  # noqa: E402  (sibling module: tools/)
 from fl4write.reliability import finding_at_planted_location, finding_hits_planted  # noqa: E402
 from fl4write.reliability_corpus import build_case_diff  # noqa: E402
 from fl4write.reliability_fp import _is_law_note  # noqa: E402
@@ -196,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"    {rk:28s} {dict(cnt)}")
         out["per_rule"] = {rk: dict(c) for rk, c in per_rule.items()}
     if args.out:
-        args.out.write_text(json.dumps(out, indent=1, sort_keys=True))
+        _probe.atomic_write(args.out, json.dumps(out, indent=1, sort_keys=True) + "\n")
     return 0
 
 

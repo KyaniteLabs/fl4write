@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  by error code: {dict(codes.most_common(10))}")
     print(f"  diagnostics per file before: mean {sum(r['all_before'] for r in ok) / n:.1f}, after: mean {sum(r['all_after'] for r in ok) / n:.1f}")
     if args.out:
-        args.out.write_text(json.dumps({"n": n, "fix_consistent": any_fc, "wilson95": wilson(any_fc, n), "codes": dict(codes), "rows": ok}, indent=1))
+        _probe.atomic_write(args.out, json.dumps({"n": n, "fix_consistent": any_fc, "wilson95": wilson(any_fc, n), "codes": dict(codes), "rows": ok}, indent=1) + "\n")
     return 0
 
 
