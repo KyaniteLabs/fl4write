@@ -25,6 +25,8 @@ PROTECTED_SECURITY_MODULES: tuple[str, ...] = (
     "fl4write/junit_parse.py",
     "fl4write/static_checks.py",
     "fl4write/static_checks_ast.py",
+    "fl4write/static_checks_mp1.py",
+    "fl4write/config_law.py",
     "fl4write/comorbidity.py",
 )
 TOLERANCE = 0.15

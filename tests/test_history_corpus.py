@@ -166,7 +166,7 @@ class TestExternalCorporaWhenBuilt:
     def test_every_present_corpus_matches_its_pin(self):
         for source, pin in self._pins().items():
             before, after = hist.external_cases(source)
-            root = hist.EXTERNAL_ROOT / source
+            root = hist._external_root() / source
             data = json.loads((root / "cases.json").read_text(encoding="utf-8"))
             assert data["digest"] == pin["digest"], f"{source}: corpus rebuilt — update the pin with the reason"
             assert len(before) == len(after) == pin["built_cases"], source

@@ -388,6 +388,24 @@ def _subjects(sentence: str, guard: str | None) -> list[str]:
     return [n for n in dict.fromkeys(names) if n != guard]
 
 
+def _call_claim(sent: str, low: str, mark: re.Match[str], head: str | None) -> _Claim | None:
+    subjects = _subjects(sent, head)
+    if len(subjects) != 1:
+        return None
+    tail = (low[mark.end(1):] if head is not None else low[mark.end():]).lstrip("`")
+    if _COMPOUND_TAIL_RE.match(tail):
+        return None
+    subject = subjects[0]
+    written_empty = any(m.group(1) == subject for m in _EMPTY_CALL_RE.finditer(sent))
+    unbounded = (
+        written_empty
+        and head is None
+        and bool(_UNBOUNDED_RE.search(low))
+        and bool(_BOUND_WORD_RE.search(mark.group(0)))
+    )
+    return _Claim("call", sent, subject, guard=head, unbounded=unbounded)
+
+
 def _claim(message: str) -> _Claim | None:
     """The one checkable claim a message makes, or None: none, several (one
     refuted claim would not answer the others), or a hedged what-if."""
@@ -416,21 +434,7 @@ def _claim(message: str) -> _Claim | None:
     if explained:
         q = explained[0]
         return _Claim("class", sent) if q.ints is None else _Claim("loop", sent, q.name, quoted=q.ints)
-    subjects = _subjects(sent, head)
-    if len(subjects) != 1:
-        return None
-    tail = (low[mark.end(1):] if head is not None else low[mark.end():]).lstrip("`")
-    if _COMPOUND_TAIL_RE.match(tail):
-        return None
-    subject = subjects[0]
-    written_empty = any(m.group(1) == subject for m in _EMPTY_CALL_RE.finditer(sent))
-    unbounded = (
-        written_empty
-        and head is None
-        and bool(_UNBOUNDED_RE.search(low))
-        and bool(_BOUND_WORD_RE.search(mark.group(0)))
-    )
-    return _Claim("call", sent, subject, guard=head, unbounded=unbounded)
+    return _call_claim(sent, low, mark, head)
 
 
 def _dotted(node: ast.AST) -> str | None:
