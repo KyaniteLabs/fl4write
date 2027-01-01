@@ -85,6 +85,7 @@ def _case(root: Path, case_id: str, row: dict, side: str, source: str = "history
         "title": "Historical window",
         "files": files,
         "repo": row.get("repo", "fl4write"),
+        "origin_dir": str(root / case_id),  # where the content came from: the trust decision's input
         "fix_commit": row["fix"],
         "language": row.get("language", "Python"),
         "verified": bool(row.get("verified")),

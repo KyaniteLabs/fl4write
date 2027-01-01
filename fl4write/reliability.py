@@ -204,7 +204,10 @@ def run_case(case: dict, config: RepoConfig) -> dict:
     # sources under the operator's trusted root (config), else skipped = unknown
     trusted_root = getattr(config, "trusted_test_root", None)
     trusted = Path(trusted_root) if trusted_root else None
-    verify = run_shipped_tests(case["files"], trusted_root=trusted)
+    # the trust decision is about where the case's content came from: the
+    # loader records it; the synthetic corpora are this package's own files
+    provenance = Path(case["origin_dir"]) if case.get("origin_dir") else Path(corpus.__file__).parent
+    verify = run_shipped_tests(case["files"], trusted_root=trusted, provenance=provenance)
     label = planted_label(case)
     rows = []
     for f, source in tagged:
@@ -557,7 +560,9 @@ def _verify_and_determinism_lines(report: dict) -> list[str]:
                      f"- defect cases with tests: {vr.get('caught')}/{vr.get('cases_with_tests')} fail as they should  "
                      f"(errors {vr.get('errors')}; {vr.get('skipped_untrusted')} not executed: untrusted source; "
                      f"{vr.get('cases_without_tests')} defect cases ship no test)\n"
-                     f"- clean cases with tests failing: {vc.get('caught')}/{vc.get('cases_with_tests')}")
+                     f"- clean cases with tests failing: {vc.get('caught')}/{vc.get('cases_with_tests')}"
+                     f"  (errors {vc.get('errors')}; {vc.get('skipped_untrusted')} not executed: untrusted source)\n"
+                     f"- error records (no verdict at all): recall lane {vr.get('error_records')}, clean lane {vc.get('error_records')}")
     if d.get("skipped") or d.get("mean_agreement") is None:
         lines.append("\n## Determinism (verdict-signature agreement)\n- SKIPPED (--no-determinism): "
                      "no stability claim is made for this run")
