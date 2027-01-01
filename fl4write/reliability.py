@@ -200,7 +200,11 @@ def run_case(case: dict, config: RepoConfig) -> dict:
             seen.add(key)
             tagged.append((sf, "static"))
     findings = [f for f, _ in tagged]
-    verify = run_shipped_tests(case["files"])  # the deterministic oracle: the tests the change ships
+    # the deterministic oracle: the tests the change ships — executed only for
+    # sources under the operator's trusted root (config), else skipped = unknown
+    trusted_root = getattr(config, "trusted_test_root", None)
+    trusted = Path(trusted_root) if trusted_root else None
+    verify = run_shipped_tests(case["files"], trusted_root=trusted)
     label = planted_label(case)
     rows = []
     for f, source in tagged:
@@ -554,7 +558,8 @@ def format_summary(report: dict) -> str:
         vr, vc = v.get("recall", {}), v.get("clean", {})
         lines.append(f"\n## Shipped tests executed (the deterministic oracle)\n"
                      f"- defect cases with tests: {vr.get('caught')}/{vr.get('cases_with_tests')} fail as they should  "
-                     f"(errors {vr.get('errors')}; {vr.get('cases_without_tests')} defect cases ship no test)\n"
+                     f"(errors {vr.get('errors')}; {vr.get('skipped_untrusted')} not executed: untrusted source; "
+                     f"{vr.get('cases_without_tests')} defect cases ship no test)\n"
                      f"- clean cases with tests failing: {vc.get('caught')}/{vc.get('cases_with_tests')}")
     if d.get("skipped") or d.get("mean_agreement") is None:
         lines.append("\n## Determinism (verdict-signature agreement)\n- SKIPPED (--no-determinism): "
@@ -655,6 +660,9 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="corpus to evaluate (default: v2; history = this repository's own fix commits; "
                          "swebench = real fixes across 12 popular Python repositories, built by "
                          "tools/build-history-corpus.py)")
+    ap.add_argument("--trusted-test-root", default=None,
+                    help="execute shipped tests only for cases whose files all lie under this directory "
+                         "(default: config trusted_test_root; without it the verify lane reports skipped)")
     ap.add_argument("--no-determinism", action="store_true",
                     help="skip the determinism lane: it is a property of the model, not the corpus — "
                          "measure it once; --min-determinism then fails closed")
@@ -752,6 +760,8 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.out) if args.out else Path.home() / ".fl4write" / "reliability"
     cache_dir = None if (args.cache_dir == "none") else (
         Path(args.cache_dir) if args.cache_dir else Path.home() / ".fl4write" / "rel-cache")
+    if args.trusted_test_root is not None:
+        config = config.model_copy(update={"trusted_test_root": args.trusted_test_root})
     report = run_measurement(config, runs=args.runs, cache_dir=cache_dir,
                              out_dir=out_dir, corpus_name=args.corpus,
                              determinism_ids=[] if args.no_determinism else None)

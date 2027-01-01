@@ -584,6 +584,9 @@ class RepoConfig(_StrictModel):
     # calls; 1 = exactly the serial behavior. Capped at the model proxy's
     # MAX_CONNECTIONS admissions semaphore (model_proxy.py) — a higher value
     # would be refused mid-round at the socket, so it fails loud at load.
+    # the measurement harness executes a case's shipped tests only when every
+    # file lies under this root; None = never (the lane reports skipped)
+    trusted_test_root: str | None = None
     verify_tests: bool = True  # run the diff's own tests sandboxed; a failing
     # diff is a deterministic Critical (prompt-only tracing missed planted bugs)
     signature_vote_n: int = Field(default=3, ge=1, le=9)

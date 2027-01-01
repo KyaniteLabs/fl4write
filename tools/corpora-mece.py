@@ -64,8 +64,11 @@ def check(verbose: bool = True) -> dict:
         for cid, row in data["cases"].items():
             total += 1
             lang = row.get("language") or ("Python" if source == "history" else _b.language_of(row["path"]))
-            derived = _b.language_of(row["path"])
-            if lang != derived:
+            derived = _b.language_of(row["path"], (root / cid / "before.py.txt").read_text(encoding="utf-8"))
+            # a header's C/C++ is judged by content at build time on the WHOLE file;
+            # the window may lack the hint, so for .h the recorded C/C++ stands
+            header_ok = row["path"].endswith(".h") and lang in ("C", "C++") and derived in ("C", "C++")
+            if lang != derived and not header_ok:
                 problems.append(f"{source}/{cid}: recorded language {lang!r} != derived {derived!r}")
             if lang == "Other":
                 other[row["path"].rsplit(".", 1)[-1]] += 1
