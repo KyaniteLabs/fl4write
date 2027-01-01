@@ -6,6 +6,10 @@ ruff) catch on real fixes, and how often do they fire on the fixed code?
   python3 tools/static-baseline.py --corpus history            # this repo's fixes
   python3 tools/static-baseline.py --corpus swebench --ruff    # 2k+ real fixes, plus ruff
 
+Two bars per catch: at the fix's lines, and at the fix's lines AND naming the
+mechanism (>= 2 of the issue title's content words) — the second separates a
+catch from a lint hit on the changed line for an unrelated reason.
+
 Bars: a BEFORE case is caught when an actionable finding (Critical/Major, not a
 coverage request) sits within ±2 lines of a line the fix changed. Whole-file
 lint rules (unused import, undefined name) are excluded: on a window they are
@@ -27,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fl4write import comorbidity  # noqa: E402
 from fl4write.fidelity.metrics import wilson  # noqa: E402
-from fl4write.reliability import finding_at_planted_location  # noqa: E402
+from fl4write.reliability import finding_at_planted_location, finding_hits_planted  # noqa: E402
 from fl4write.reliability_corpus import build_case_diff  # noqa: E402
 from fl4write.reliability_fp import _is_law_note  # noqa: E402
 from fl4write.reliability_history import external_cases, history_cases  # noqa: E402
@@ -99,6 +103,12 @@ def main(argv: list[str] | None = None) -> int:
                 tools[name][0].add(case["id"])
                 for r in hit:
                     rule_hits[(name, r["rule_id"])] += 1
+            # the mechanism bar: the same finding must also carry >= 2 of the
+            # issue title's content words — a lint hit on the changed line for an
+            # unrelated reason (raise-without-from, zip-without-strict) is a
+            # coincidence, not a catch
+            if [r for r in hit if finding_hits_planted(r, case)]:
+                tools[name][1].add(case["id"])
         parts = case["origin"].split(" ")
         repo = parts[1].split("/")[0] if len(parts) > 3 else "fl4write"
         caught = bool(case["id"] in tools["union"][0])
@@ -129,6 +139,9 @@ def main(argv: list[str] | None = None) -> int:
         k = len(tools[name][0])
         print(line(f"{name}: caught at the fix's lines", k, n))
         out["rows"][f"{name}_recall"] = {"k": k, "n": n, "wilson95": wilson(k, n)}
+        km = len(tools[name][1])
+        print(line(f"{name}: ...and names the mechanism", km, n))
+        out["rows"][f"{name}_recall_mechanism"] = {"k": km, "n": n, "wilson95": wilson(km, n)}
         print(line(f"{name}: fires on fixed code (noise)", fp_noise[name], m))
         out["rows"][f"{name}_fp_noise"] = {"k": fp_noise[name], "n": m, "wilson95": wilson(fp_noise[name], m)}
         print(line(f"{name}: flags the fix itself (recurrence)", fp_recurrence[name], m))

@@ -102,6 +102,35 @@ every absence the file refutes, is the proof's next precision target. The
 ceiling was designed on the v3 clean cases, so for it too they are spent
 (§4.3); the holdout is where the rate is quoted.
 
+### 2.4 Real-defect corpora (history, SWE-bench) — what the deterministic lane is worth
+
+The synthetic corpora above cannot answer this: on them the static checks read
+9/9 recall at 0 false positives, and every label was written by the same hand
+that wrote the patterns. Two corpora built from real fixes now can
+(`tools/build-history-corpus.py`; a case = a fix commit, BEFORE window carries
+the defect, AFTER window is the same function(s) with the fix; labels are the
+lines the fix changed; `tools/static-baseline.py`, every rate with its
+fraction and 95 % Wilson interval; receipts under
+`~/.local/state/fl4write-offline-20261231/live-qwen4/receipts/`):
+
+| lane | this repo's 89 fixes — caught at the fix's lines | SWE-bench 2,007 fixes (12 repos, 473 Verified) — caught | noise on the fixed windows (repo / SWE-bench) |
+|---|---|---|---|
+| static (MP1–9) | 6/89 = 6.7 % (3.1–13.9) | 25/2007 = **1.2 %** (0.9–1.8) | 40.4 % / 5.8 % |
+| ruff S,B,F6,F7,SIM115 | 3/89 = 3.4 % (1.1–9.4) | 174/2007 = **8.7 %** (7.5–10.0) — 163 of the hits are B904/B905/B007, a lint hit on the changed line for an unrelated reason | 16.9 % / 35.2 % |
+| union | 8/89 = 9.0 % (4.6–16.8) | 193/2007 = **9.6 %** (8.4–11.0) | 50.6 % / 37.0 % |
+| union, and the finding names the mechanism | **0/89 = 0 %** (0–4.1) | pending (same run, mechanism bar) | — |
+
+Read: on real defects the deterministic layer as configured catches about one
+in ten at the fix's lines and almost none by mechanism, while firing on a
+third of the fixed windows. The 9/9 was a property of the corpus. The
+deterministic lane keeps the job it is good at — unsafe primitives, the
+grader, structural signals, and running tests (every SWE-bench case is
+verified by its FAIL_TO_PASS tests, the one oracle that is both deterministic
+and decisive on logic defects) — and the inference lane is not mostly
+redundant on real code; it is the only lane with a shot at the other ~90 %.
+Whole-file lint rules (unused import, undefined name) are excluded on
+windows; they measured the windowing, not the code.
+
 ## 3. PR fidelity (#64)
 
 Fidelity asks whether a pull request delivers what its linked request asked
