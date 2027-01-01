@@ -92,6 +92,10 @@ pytest_add_cli_args_test_selection = [
     "tests/test_adjudication_carveout.py",
     "tests/test_exhaustive_cascade.py",
     "tests/test_glm54_review_fixes.py",
+    "tests/test_analyzer_gates.py",
+    "tests/test_source_contradiction_ceiling.py",
+    "tests/test_source_contradiction_scope.py",
+    "tests/test_source_contradiction_proof.py",
 ]
 also_copy = [
     "tests",

@@ -93,17 +93,15 @@ REFUTED = [
     # 2. a call called unbounded, written without the bound the source passes
     ("drain.py", DRAIN,
      "`conn.recv()` pulls the whole datagram into memory with no size limit."),
-    # 3. parenthetical code the hunk does not have: a snippet, and a literal
+    # 3. parenthetical code the file does not have: a body
     ("decode.py", DECODER,
      "StrictDecoder inherits the permissive decoder but overrides nothing (`pass`), so duplicate keys win."),
-    ("retry.py", RETRY,
-     "run_with_retry gives up after 3 attempts (range(1, 4)) and never raises."),
 ]
 
 
 @pytest.mark.parametrize("path, body, message", REFUTED,
                          ids=["guard-present-backticked", "guard-present-bare", "guard-named-in-backticks",
-                              "bound-dropped", "snippet-absent", "literal-absent"])
+                              "bound-dropped", "snippet-absent"])
 def test_claim_the_hunk_contradicts_is_not_actionable(monkeypatch, path, body, message) -> None:
     assert _severity(monkeypatch, _new_file(path, body), path, message) == "Minor"
 
@@ -168,6 +166,12 @@ KEPT = [
     ("retry.py", RETRY,
      "run_with_retry swallows OSError on every attempt (except OSError: continue), so a dead host looks clean.",
      "snippet-present"),
+    # the quoted loop bound conflicts with nothing: the loop runs over `retries + 1`, a value
+    # computed elsewhere, and the sentence asserts a second claim ("never raises") that
+    # refuting the quote would not answer. (Expected Minor while a text scan read any
+    # differing integer as a refutation.)
+    ("retry.py", RETRY,
+     "run_with_retry gives up after 3 attempts (range(1, 4)) and never raises.", "literal-against-dynamic-bound"),
     # the thing the finding calls absent IS the backticked word: an absence is not a content claim
     ("worker.py", "def run(url):\n    return urllib.request.urlopen(url).read()\n",
      "`urlopen` never sets a `timeout`, so a stalled server blocks the worker.", "absent-guard-named"),
