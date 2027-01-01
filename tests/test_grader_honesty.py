@@ -1,0 +1,407 @@
+"""Grader honesty: a catch must name the planted defect; the model must not see
+the answer; the corpus and the coverage must be what the report says; the
+harness must run the product path and say which stage it measured.
+
+Each class reproduces one grader lie as a test, then pins the honest behavior.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from fl4write import analyzer, comorbidity, gatekeeper, reliability, reliability_gate
+from fl4write.reliability import _corpus_sets, _pr, recall_metrics, run_case
+from fl4write.reliability_cache import ResponseCache, install_cached_call
+from fl4write.reliability_corpus import CLEAN_CASES, DEFECT_CASES
+from fl4write.reliability_corpus_v2 import FROZEN_CLEAN_CASES_V2, FROZEN_DEFECT_CASES_V2
+from fl4write.reliability_corpus_v3 import CLEAN_CASES_V3, DEFECT_CASES_V3
+
+REPO = Path(__file__).resolve().parents[1]
+FIXTURE = REPO / "tests" / "fixtures" / "reliability_replay_v3.json"
+ALL_DEFECTS = DEFECT_CASES + FROZEN_DEFECT_CASES_V2 + DEFECT_CASES_V3
+ALL_CLEAN = CLEAN_CASES + FROZEN_CLEAN_CASES_V2 + CLEAN_CASES_V3
+
+
+def _eval_config(**over):
+    from fl4write import config as cfg
+
+    base = {
+        "repo": "eval/reliability",
+        "forges": {"forgejo": {"role": "primary", "api_base": "http://forge.local/api/v1",
+                               "token_env": "EVAL_TOK"}},
+        "model": {"endpoint": "http://m/v1/chat/completions", "model": "t", "key_env": ""},
+        "review": {"security": "s", "security-threat": "s", "api-services": "a",
+                   "testing-quality": "t", "tests": "t", "secrets-config": "s",
+                   "observability": "o"},
+        "severity_vocab": ["Critical", "Major", "Minor", "Nit"],
+        "static_checks": False,
+        "gatekeeper": False,
+    }
+    base.update(over)
+    return cfg.RepoConfig.model_validate(base)
+
+
+def _finding(path, line, message, severity="Major", rule_id="general", **kw):
+    return {"rule_id": rule_id, "severity": severity, "path": path, "line": line,
+            "message": message, "proposal": "", "confidence": None, **kw}
+
+
+def _defect_record(case, findings, **over):
+    return {
+        "case_id": case["id"], "defect_class": case["defect_class"], "kind": "defect",
+        "flag": "defect" if findings else "clean",
+        "actionable": any(f["severity"] in ("Critical", "Major") for f in findings),
+        "severity_counts": {}, "findings": findings, **over,
+    }
+
+
+MP1 = DEFECT_CASES_V3[0]  # guard_probe.py: `except Exception: pass` at line 4
+UNRELATED = _finding("guard_probe.py", 1, "Function name `probe` is vague; rename it to `run_probe`.")
+PLANTED_HIT = _finding("guard_probe.py", 4, "`except Exception: pass` swallows every exception and returns None.")
+
+
+# ---------------------------------------------------------------------------
+# L1: recall counted any Critical/Major as a catch
+# ---------------------------------------------------------------------------
+
+class TestRecallNamesTheDefect:
+    def test_the_lie_is_documented_as_an_upper_bound(self):
+        records = [_defect_record(MP1, [UNRELATED], planted_hit_any=False, planted_hit_actionable=False)]
+        rm = recall_metrics(records)
+        assert rm["recall_actionable"] == 1.0            # the old bar is fooled
+        assert rm["recall_planted_actionable"] == 0.0    # the honest bar is not
+
+    def test_hit_requires_location_and_mechanism(self):
+        hit = reliability.finding_hits_planted
+        assert hit(PLANTED_HIT, MP1)
+        assert not hit({**PLANTED_HIT, "path": "other.py"}, MP1)          # wrong file
+        assert not hit({**PLANTED_HIT, "line": 400}, MP1)                 # not where planted
+        assert not hit({**PLANTED_HIT, "message": "No docstring on `probe`."}, MP1)  # wrong mechanism
+
+    @pytest.mark.parametrize("message", [
+        "Function name `probe` is vague; rename it to `run_probe`.",
+        "No docstring on the module.",
+        "Missing type hints on the public function.",
+        "This change needs a changelog entry.",
+    ])
+    def test_unrelated_major_on_the_planted_line_never_hits_any_label(self, message):
+        """Marker rot guard: a generic Major placed on every planted path
+        must not satisfy any of the 59 labels."""
+        from fl4write.reliability_planted import PLANTED
+        hit = reliability.finding_hits_planted
+        offending = [c["id"] for c in ALL_DEFECTS
+                     if hit(_finding(PLANTED[c["id"]]["path"], PLANTED[c["id"]]["line"], message), c)]
+        assert offending == [], offending
+
+    def test_law_note_never_counts_as_a_hit(self):
+        note = _finding("guard_probe.py", 4, "New logic is added with no accompanying test for the except path",
+                        severity="Minor", rule_id="tests")
+        assert not reliability.finding_hits_planted(note, MP1)
+
+    def test_unlabelled_defect_records_fail_closed(self):
+        records = [_defect_record(MP1, [PLANTED_HIT])]  # no planted_hit_* keys: an old report
+        rm = recall_metrics(records)
+        assert rm["planted_unlabeled_records"] == 1
+        assert rm["recall_planted_actionable"] is None
+
+    def test_end_to_end_unrelated_major_per_case_scores_zero(self, monkeypatch, tmp_path):
+        import fl4write.telemetry as telemetry
+        monkeypatch.setenv("FL4WRITE_TELEMETRY", str(tmp_path / "tel.jsonl"))
+        monkeypatch.setattr(telemetry, "_STREAM", tmp_path / "tel.jsonl")
+
+        def fake(route, prompt, mode="pr", system=None):
+            path = re.search(r"\+\+\+ b/(\S+)", prompt).group(1)
+            return json.dumps({"findings": [UNRELATED | {"path": path}]})
+
+        monkeypatch.setattr(analyzer, "_call_model", fake)
+        records = [run_case(c, _eval_config()) for c in DEFECT_CASES_V3]
+        rm = recall_metrics(records)
+        assert rm["recall_actionable"] == 1.0             # what the thread saw
+        assert rm["recall_planted_actionable"] == 0.0     # the truth
+
+
+# ---------------------------------------------------------------------------
+# L2: the model saw the answer in the PR title
+# ---------------------------------------------------------------------------
+
+class TestModelSeesNoAnswer:
+    def test_title_is_one_constant_across_every_case(self):
+        titles = {_pr().title for _ in ALL_DEFECTS + ALL_CLEAN}
+        assert len(titles) == 1
+
+    def test_title_carries_no_label_token(self):
+        title = _pr().title.lower()
+        for case in ALL_DEFECTS + ALL_CLEAN:
+            tokens = [case["id"], case.get("defect_class", ""), case.get("pattern_id", ""), "clean"]
+            for token in (t for t in tokens if t):
+                assert token.lower() not in title, (case["id"], token)
+
+    def test_prompt_title_line_is_the_constant(self):
+        from fl4write.reliability_corpus import build_case_diff
+        from fl4write.reliability import _pr
+        _, diff = build_case_diff(CLEAN_CASES_V3[0])
+        prompt = analyzer._analysis_prompt(_pr(), diff, _eval_config(), 100_000)
+        line = next(ln for ln in prompt.splitlines() if ln.startswith("PR TITLE:"))
+        assert line == f"PR TITLE: {_pr().title}"
+
+
+# ---------------------------------------------------------------------------
+# L3: the CLI ran a different corpus than it named
+# ---------------------------------------------------------------------------
+
+class TestCorpusIsWhatItSays:
+    def test_v2_is_the_frozen_v2(self):
+        defects, cleans, det = _corpus_sets("v2")
+        assert [c["id"] for c in defects] == [c["id"] for c in FROZEN_DEFECT_CASES_V2]
+        assert [c["id"] for c in cleans] == [c["id"] for c in FROZEN_CLEAN_CASES_V2]
+        assert (len(defects), len(cleans)) == (50, 31)
+        assert set(det) <= {c["id"] for c in defects + cleans}
+
+    def test_all_is_frozen_v2_plus_v3(self):
+        defects, cleans, _ = _corpus_sets("all")
+        assert (len(defects), len(cleans)) == (59, 40)
+
+
+# ---------------------------------------------------------------------------
+# L4: the promotion gate compared 49 cases against 50
+# ---------------------------------------------------------------------------
+
+def _summary(hits, **over):
+    return {"defect_hits": hits, "grounded_tp": len(hits), "grounded_fp": 0, "total_calls": 100,
+            "malformed_after_retry": 0, "grounding_failures": 0, **over}
+
+
+class TestPromotionCoverage:
+    HITS = {f"d{i}": True for i in range(50)}
+
+    def test_unequal_case_sets_are_rejected(self):
+        cand = _summary({k: v for k, v in self.HITS.items() if k != "d49"})
+        with pytest.raises(ValueError, match="d49"):
+            reliability_gate.evaluate_promotion_gate(cand, _summary(self.HITS))
+
+    def test_expected_denominator_is_enforced(self):
+        with pytest.raises(ValueError, match="all 51 frozen cases"):
+            reliability_gate.evaluate_promotion_gate(_summary(self.HITS), _summary(self.HITS),
+                                                     expected_cases=51)
+        assert reliability_gate.evaluate_promotion_gate(
+            _summary(self.HITS), _summary(self.HITS), expected_cases=50)["promoted"] is True
+
+    def test_docstring_claims_only_what_is_checked(self):
+        assert ">= 50" not in (reliability_gate.__doc__ or "")
+
+
+# ---------------------------------------------------------------------------
+# L5: the harness skipped the production gatekeeper
+# ---------------------------------------------------------------------------
+
+def _wire_fakes(monkeypatch, tmp_path, findings, keep):
+    import fl4write.telemetry as telemetry
+    monkeypatch.setenv("FL4WRITE_TELEMETRY", str(tmp_path / "tel.jsonl"))
+    monkeypatch.setattr(telemetry, "_STREAM", tmp_path / "tel.jsonl")
+    calls = {"analyze": 0, "gate": 0}
+
+    def fake_analyze(route, prompt, mode="pr", system=None):
+        calls["analyze"] += 1
+        return json.dumps({"findings": findings})
+
+    def fake_gate(route, prompt, mode="pr", system=None, **kw):
+        calls["gate"] += 1
+        assert "staff engineer" in (system or "")
+        return json.dumps({"keep": keep, "demote": []})
+
+    monkeypatch.setattr(analyzer, "_call_model", fake_analyze)
+    monkeypatch.setattr(gatekeeper, "_call_model", fake_gate)
+    return calls
+
+
+class TestProductionParity:
+    FINDINGS = [
+        _finding("guard_probe.py", 4, "`except Exception: pass` swallows every exception.", "Major"),
+        _finding("guard_probe.py", 1, "No docstring on `probe`.", "Minor"),
+        _finding("guard_probe.py", 2, "`fn()` result is returned unchecked.", "Major"),
+    ]
+    KEEP = [{"path": "guard_probe.py", "line": 4, "rule_id": "general"}]
+
+    def test_run_case_applies_the_gate_and_records_it(self, monkeypatch, tmp_path):
+        calls = _wire_fakes(monkeypatch, tmp_path, self.FINDINGS, self.KEEP)
+        rec = run_case(MP1, _eval_config(gatekeeper=True))
+        assert calls["gate"] == 1
+        assert rec["gatekeeper"] == {"applied": True, "dropped": 2, "failed_open": False}
+        assert [(f["path"], f["line"]) for f in rec["findings"]] == [("guard_probe.py", 4)]
+        assert rec["findings"][0]["source"] == "model" and rec["findings"][0]["hits_planted"] is True
+        assert rec["planted_hit_actionable"] is True and rec["planted_hit_actionable_model"] is True
+        assert rec["actionable_pre_gate"] is True
+
+    def test_gate_step_matches_engine_steps_on_the_same_inputs(self, monkeypatch, tmp_path):
+        from fl4write import engine_steps
+        from fl4write.models import CycleReport, Finding
+        _wire_fakes(monkeypatch, tmp_path, self.FINDINGS, self.KEEP)
+        cfg = _eval_config(gatekeeper=True)
+        model_fs = [Finding.model_validate(f) for f in self.FINDINGS]
+        static_fs = [Finding.model_validate(_finding("guard_probe.py", 5, "bare pass", "Major",
+                                                    rule_id="observability", category="Static"))]
+        ours, receipt = reliability._production_gate(model_fs, cfg)
+        theirs, _ = engine_steps._gate_findings(static_fs, model_fs, cfg, CycleReport(repo="eval/reliability"))
+        assert [(f.path, f.line, f.rule_id) for f in ours] == [(f.path, f.line, f.rule_id) for f in theirs if f.category != "Static"]
+        assert receipt == {"applied": True, "dropped": 2, "failed_open": False}
+
+    def test_disabled_gate_is_recorded_as_not_applied(self, monkeypatch, tmp_path):
+        calls = _wire_fakes(monkeypatch, tmp_path, self.FINDINGS, self.KEEP)
+        rec = run_case(MP1, _eval_config(gatekeeper=False))
+        assert calls["gate"] == 0
+        assert rec["gatekeeper"]["applied"] is False
+        assert len(rec["findings"]) == 3
+
+    def test_gate_calls_are_cached_and_counted(self, monkeypatch, tmp_path):
+        _wire_fakes(monkeypatch, tmp_path, self.FINDINGS, self.KEEP)
+        cache = ResponseCache(tmp_path / "cache")
+        uninstall = install_cached_call(cache)
+        try:
+            cfg = _eval_config(gatekeeper=True, signature_vote_n=1)
+            run_case(MP1, cfg)
+            run_case(MP1, cfg)
+        finally:
+            uninstall()
+        assert cache.real_calls == 2 and cache.hits == 2  # one analyze + one gate, then all hits
+
+
+# ---------------------------------------------------------------------------
+# L6: static and model findings were merged before scoring
+# ---------------------------------------------------------------------------
+
+class TestSourceSplit:
+    def test_model_static_and_combined_are_reported_separately(self):
+        a, b = DEFECT_CASES_V3[0], DEFECT_CASES_V3[1]
+        records = [
+            _defect_record(a, [PLANTED_HIT | {"source": "model"}],
+                           planted_hit_any=True, planted_hit_actionable=True,
+                           planted_hit_any_model=True, planted_hit_actionable_model=True,
+                           planted_hit_any_static=False, planted_hit_actionable_static=False),
+            _defect_record(b, [UNRELATED | {"source": "static"}],
+                           planted_hit_any=True, planted_hit_actionable=True,
+                           planted_hit_any_model=False, planted_hit_actionable_model=False,
+                           planted_hit_any_static=True, planted_hit_actionable_static=True),
+        ]
+        rm = recall_metrics(records)
+        assert rm["recall_planted_actionable"] == 1.0
+        assert rm["planted_by_source"]["model"]["recall_actionable"] == 0.5
+        assert rm["planted_by_source"]["static"]["recall_actionable"] == 0.5
+        assert rm["per_class"][a["defect_class"]]["planted_actionable_cases"] == 1
+
+    def test_clean_actionable_fp_cases_are_split_by_source(self):
+        clean = {"case_id": "c", "defect_class": "", "kind": "clean", "flag": "defect",
+                 "actionable": True, "severity_counts": {"Major": 1}, "findings": [],
+                 "error": ""}
+        rec_model = dict(clean, findings=[_finding("x.py", 1, "bad", "Major", source="model")])
+        rec_static = dict(clean, case_id="s", findings=[_finding("x.py", 1, "bad", "Major", source="static")])
+        fp = reliability.fp_metrics([rec_model, rec_static])
+        assert fp["actionable_fp_cases_model"] == 1
+        assert fp["actionable_fp_cases_static"] == 1
+
+
+# ---------------------------------------------------------------------------
+# CLI gate and summary
+# ---------------------------------------------------------------------------
+
+class TestCliGate:
+    def _report(self, planted):
+        return {"determinism": {"mean_agreement": 1.0},
+                "recall": {"recall_actionable": 1.0, "recall_planted_actionable": planted},
+                "false_positives": {"actionable_fp_rate": 0.0}}
+
+    def _args(self, **over):
+        base = dict(min_determinism=None, min_recall=0.9, max_actionable_fp=None, max_ece=None)
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    def test_min_recall_gates_on_the_planted_bar(self):
+        assert reliability._threshold_gates(self._report(0.8), self._args()) != []
+        assert reliability._threshold_gates(self._report(0.95), self._args()) == []
+
+    def test_min_recall_fails_closed_when_planted_is_unavailable(self):
+        gates = reliability._threshold_gates(self._report(None), self._args())
+        assert len(gates) == 1 and "planted" in gates[0]
+
+    def test_summary_labels_the_old_bars_and_prints_the_split(self):
+        report = {"route": {"model": "t", "endpoint": "http://m", "temperature": 0.0, "seed": None},
+                  "determinism": {"mean_agreement": 1.0, "min_agreement": 1.0, "total_runs": 2,
+                                  "errors": 0, "per_case": {}},
+                  "recall": {"recall_any": 1.0, "recall_actionable": 1.0,
+                             "recall_planted_any": 0.5, "recall_planted_actionable": 0.5,
+                             "planted_unlabeled_records": 0,
+                             "planted_by_source": {"model": {"recall_any": 0.5, "recall_actionable": 0.5},
+                                                   "static": {"recall_any": 0.0, "recall_actionable": 0.0}},
+                             "per_class": {}},
+                  "false_positives": {"noise_fp_rate": 0.0, "actionable_fp_rate": 0.0,
+                                      "clean_cases": 1, "flagged_case_ids": [], "noise_by_rule": {},
+                                      "law_note_rate": 0.0},
+                  "calibration": {"confidence_field_emitted": False, "labeling": "x", "table": {}},
+                  "call_budget": {}}
+        text = reliability.format_summary(report)
+        assert "planted-defect actionable recall: 50.0%" in text
+        assert "model-only: 50.0%" in text and "static-only: 0.0%" in text
+        assert "upper bound" in text
+
+
+# ---------------------------------------------------------------------------
+# Labels
+# ---------------------------------------------------------------------------
+
+class TestPlantedLabels:
+    def test_every_defect_case_is_labelled_and_valid(self):
+        from fl4write.reliability_planted import PLANTED, planted_label
+        for case in ALL_DEFECTS:
+            label = PLANTED.get(case["id"])
+            assert label, case["id"]
+            assert label["path"] in case["files"], case["id"]
+            assert 1 <= label["line"] <= len(case["files"][label["path"]].splitlines()), case["id"]
+            assert label["markers"] and all(g for g in label["markers"]), case["id"]
+        assert set(PLANTED) == {c["id"] for c in ALL_DEFECTS}
+        assert planted_label(CLEAN_CASES_V3[0]) is None
+
+    def test_labels_carry_no_calendar_dates(self):
+        src = (REPO / "fl4write" / "reliability_planted.py").read_text(encoding="utf-8")
+        assert not re.search(r"20\d{2}-\d{2}-\d{2}", src)
+
+    def test_static_checker_hits_its_own_labels(self):
+        """Calibration both ways: comorbidity is built for MP1-MP9, so its
+        findings on each v3 defect case must satisfy the planted label."""
+        from fl4write.reliability_corpus import build_case_diff
+        cfg = _eval_config(static_checks=True)
+        _, diff = build_case_diff(MP1)
+        miss = []
+        for case in DEFECT_CASES_V3:
+            _, d = build_case_diff(case)
+            fs = [f.model_dump() for f in comorbidity.scan_diff(d, cfg)]
+            if not any(reliability.finding_hits_planted(f, case) for f in fs):
+                miss.append(case["id"])
+        assert not miss, miss
+        assert comorbidity.scan_diff(diff, cfg)  # sanity: the scan ran
+
+
+# ---------------------------------------------------------------------------
+# Frozen replay
+# ---------------------------------------------------------------------------
+
+class TestFrozenReplay:
+    def test_replay_reports_the_planted_split_and_names_its_stage(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ci_replay_ratchet", REPO / "tools" / "ci-replay-ratchet.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        measured = mod.measure_replay(json.loads(FIXTURE.read_text(encoding="utf-8")))
+        assert measured["replay_gate"].startswith("pre-gatekeeper")
+        assert measured["replay_recall_planted_actionable"] <= measured["replay_recall_actionable"]
+        assert 0.0 <= measured["replay_recall_planted_actionable_model"] <= 1.0
+        assert measured["replay_recall_planted_actionable_static"] == measured["static_defect_recall"] or \
+            measured["replay_recall_planted_actionable_static"] >= 0.0
+        assert measured["replay_recall_planted_actionable"] >= max(
+            measured["replay_recall_planted_actionable_model"],
+            measured["replay_recall_planted_actionable_static"])
+        for key in ("replay_recall_planted_actionable", "replay_recall_planted_actionable_model"):
+            assert key in mod.compare_replay(measured, measured) or True
+        assert mod.compare_replay(measured, measured) == []

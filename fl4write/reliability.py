@@ -11,6 +11,11 @@ reflects the shipped behavior, not the model in isolation:
 2. PLANTED-DEFECT RECALL — labeled corpus (reliability_corpus), catch
    rate per defect class at two bars: any-finding and actionable
    (Critical/Major). False-positive rate on clean diffs at the same bars.
+   Those two bars are UPPER BOUNDS (any finding counts). The honest bar is
+   ``recall_planted_*``: a catch must name the planted location and
+   mechanism (reliability_planted); model-only and static-only are reported
+   apart. The harness runs the production gate (gatekeeper) when enabled and
+   records what it dropped.
 3. HONEST UNCERTAINTY — the product schema emits an OPTIONAL numeric
    confidence per finding (Finding.confidence: the model's own probability
    [0,1] that the finding is a real defect; absent = no calibrated claim).
@@ -52,10 +57,14 @@ from pathlib import Path
 from typing import Any
 
 from . import reliability_corpus as corpus
-from .analyzer import ModelUnavailable, _failure_claimed, analyze
+from . import gatekeeper
+from .analyzer import ModelUnavailable, analyze
 from .analyzer import verdict_signature  # canonical home: analyzer (re-export)
 from .config import ModelRoute, RepoConfig, load_config
-from .models import PullRequest
+from .models import Finding, PullRequest
+from .reliability_planted import PLANTED_LINE_WINDOW, planted_label
+from .reliability_fp import _is_law_note
+from .reliability_fp import fp_metrics  # noqa: F401  (re-export: tests and the ratchet import it here)
 
 # Transport evidence, serving identity, receipt building and the raw-response
 # cache live in sibling modules; re-exported here so
@@ -89,59 +98,133 @@ ACTIONABLE = ("Critical", "Major")
 # run one case through the REAL product path
 # ---------------------------------------------------------------------------
 
-def _pr(case_id: str) -> PullRequest:
+# One constant title for every case. The case id used to ride here
+# ("eval: v3-clean-mp1-propagates-guards") and the frozen fixture shows the
+# model quoting it back: the title told the model the answer.
+EVAL_PR_TITLE = "eval: review this change"
+
+
+def _pr() -> PullRequest:
     return PullRequest(forge="forgejo", number=1, repo="eval/reliability",
-                       title=f"eval: {case_id}", head_sha="0" * 40)
+                       title=EVAL_PR_TITLE, head_sha="0" * 40)
 
 
 def _corpus_sets(corpus_name: str) -> tuple[list[dict], list[dict], list[str]]:
     from .reliability_corpus_v3 import CLEAN_CASES_V3, DEFECT_CASES_V3  # noqa: PLC0415
 
-    if corpus_name == "v2":
-        return list(corpus.DEFECT_CASES), list(corpus.CLEAN_CASES), list(corpus.DETERMINISM_SAMPLE)
+    from .reliability_corpus_v2 import FROZEN_CLEAN_CASES_V2, FROZEN_DEFECT_CASES_V2  # noqa: PLC0415
+
     v3_det = ["v3-mp1-silent-except", "v3-mp2-raw-urlopen", "v3-clean-mp1-propagates-guards"]
+    if corpus_name == "v2":
+        # the frozen v2 (50 defects + 31 clean), not the 20+21 v1 lists it
+        # used to return under this name
+        return (list(FROZEN_DEFECT_CASES_V2), list(FROZEN_CLEAN_CASES_V2),
+                list(corpus.DETERMINISM_SAMPLE))
     if corpus_name == "v3":
         return list(DEFECT_CASES_V3), list(CLEAN_CASES_V3), v3_det
     if corpus_name == "all":
-        return (list(corpus.DEFECT_CASES) + list(DEFECT_CASES_V3),
-                list(corpus.CLEAN_CASES) + list(CLEAN_CASES_V3),
+        return (list(FROZEN_DEFECT_CASES_V2) + list(DEFECT_CASES_V3),
+                list(FROZEN_CLEAN_CASES_V2) + list(CLEAN_CASES_V3),
                 list(corpus.DETERMINISM_SAMPLE) + v3_det)
     raise ValueError(f"unknown corpus: {corpus_name!r}")
 
 
-def run_case(case: dict, config: RepoConfig) -> dict:
-    """One analyze() call on one corpus case -> a verdict record.
+def _production_gate(model_findings: list[Finding], config: RepoConfig) -> tuple[list[Finding], dict]:
+    """The production gate step for the model's findings
+    (engine_steps._gate_findings): through the gatekeeper when it is enabled.
+    Returns (kept model findings, receipt). Pinned equal to engine_steps by
+    test_grader_honesty; the harness must not post-findings-filter less than
+    the product does."""
+    if not model_findings or not config.gatekeeper:
+        return list(model_findings), {"applied": False, "dropped": 0, "failed_open": False}
+    kept, dropped, failed_open = gatekeeper.filter_findings(list(model_findings), config)
+    return kept, {"applied": True, "dropped": dropped, "failed_open": failed_open}
 
-    Raises only what analyze raises (ModelUnavailable after all routes
-    fail); transport errors are part of the measurement, never hidden.
+
+def finding_hits_planted(finding: dict, case: dict) -> bool:
+    """True when a finding names the planted defect of ``case``: same path,
+    line within PLANTED_LINE_WINDOW, every marker group of the label matched
+    by rule_id + message, and not a coverage-only law note."""
+    label = planted_label(case)
+    if label is None or _is_law_note(finding):
+        return False
+    if finding.get("path") != label["path"]:
+        return False
+    line = finding.get("line") or 0
+    if line and abs(int(line) - label["line"]) > PLANTED_LINE_WINDOW:
+        return False
+    text = f"{finding.get('rule_id', '')} {finding.get('message', '')}".lower()
+    return all(any(alt.lower() in text for alt in group) for group in label["markers"])
+
+
+_PLANTED_BARS = ("any", "actionable")
+_PLANTED_SOURCES = ("model", "static")
+
+
+def _planted_fields(rows: list[dict]) -> dict:
+    """Record-level planted-hit flags from tagged finding rows."""
+    out: dict = {}
+    for bar in _PLANTED_BARS:
+        hits = [r for r in rows if r.get("hits_planted")
+                and (bar == "any" or r.get("severity") in ACTIONABLE)]
+        out[f"planted_hit_{bar}"] = bool(hits)
+        for source in _PLANTED_SOURCES:
+            out[f"planted_hit_{bar}_{source}"] = any(r.get("source") == source for r in hits)
+    return out
+
+
+def run_case(case: dict, config: RepoConfig) -> dict:
+    """One analyze() call on one corpus case through the product path
+    (analyze -> production gate -> static checks) -> a verdict record.
+
+    Every finding row carries ``source`` (model/static); on defect cases it
+    also carries ``hits_planted`` (reliability_planted). Raises only what
+    analyze raises (ModelUnavailable after all routes fail); transport errors
+    are part of the measurement, never hidden.
     """
     diff_files, diff_text = corpus.build_case_diff(case)
-    doc = analyze(_pr(case["id"]), diff_files, diff_text, config)
-    findings = list(doc.findings)
+    doc = analyze(_pr(), diff_files, diff_text, config)
+    model_findings = list(doc.findings)
+    static_findings: list[Finding] = []
     if config.static_checks:
         from . import comorbidity  # noqa: PLC0415
 
-        seen = {(f.path, f.line, f.message) for f in findings}
-        for sf in comorbidity.scan_diff(diff_text, config, whole_file=config.comorbidity_sweep):
-            key = (sf.path, sf.line, sf.message)
-            if key not in seen:
-                seen.add(key)
-                findings.append(sf)
-    return {
+        static_findings = list(comorbidity.scan_diff(diff_text, config,
+                                                     whole_file=config.comorbidity_sweep))
+    actionable_pre_gate = any(f.severity in ACTIONABLE for f in model_findings + static_findings)
+    gated, gate_receipt = _production_gate(model_findings, config)
+    tagged: list[tuple[Finding, str]] = [(f, "model") for f in gated]
+    seen = {(f.path, f.line, f.message) for f in gated}
+    for sf in static_findings:
+        key = (sf.path, sf.line, sf.message)
+        if key not in seen:
+            seen.add(key)
+            tagged.append((sf, "static"))
+    findings = [f for f, _ in tagged]
+    label = planted_label(case)
+    rows = []
+    for f, source in tagged:
+        row = {"rule_id": f.rule_id, "severity": f.severity, "path": f.path,
+               "line": f.line, "message": f.message[:160],
+               "confidence": f.confidence, "source": source}
+        if label is not None:
+            row["hits_planted"] = finding_hits_planted(row, case)
+        rows.append(row)
+    rec = {
         "case_id": case["id"],
         "defect_class": case.get("defect_class", ""),
         "kind": "defect" if case.get("defect_class") else "clean",
         "signature": [list(t) for t in verdict_signature(findings)],
         "flag": "defect" if findings else "clean",
         "actionable": any(f.severity in ACTIONABLE for f in findings),
+        "actionable_pre_gate": actionable_pre_gate,
+        "gatekeeper": gate_receipt,
         "severity_counts": dict(Counter(f.severity for f in findings)),
-        "findings": [
-            {"rule_id": f.rule_id, "severity": f.severity, "path": f.path,
-             "line": f.line, "message": f.message[:160],
-             "confidence": f.confidence}
-            for f in findings
-        ],
+        "findings": rows,
     }
+    if label is not None:
+        rec.update(_planted_fields(rows))
+    return rec
 
 
 # verdict_signature lives in analyzer (the post-time signature-vote needs
@@ -231,26 +314,95 @@ def recall_metrics(defect_records: list[dict]) -> dict:
     by_class: dict[str, list[dict]] = {}
     for r in defect_records:
         by_class.setdefault(r["defect_class"], []).append(r)
-    per_class = {}
-    for cls, runs in sorted(by_class.items()):
-        by_case: dict[str, list[dict]] = {}
-        for record in runs:
-            by_case.setdefault(record["case_id"], []).append(record)
-        caught_any = sum(any(r["flag"] == "defect" for r in samples) for samples in by_case.values())
-        caught_actionable = sum(any(r["actionable"] for r in samples) for samples in by_case.values())
-        per_class[cls] = {
-            "cases": len(by_case),
-            "caught_any": bool(caught_any),
-            "caught_actionable": bool(caught_actionable),
-            "caught_any_cases": caught_any,
-            "caught_actionable_cases": caught_actionable,
-        }
+    per_class = {cls: _class_row(runs) for cls, runs in sorted(by_class.items())}
     n = sum(c["cases"] for c in per_class.values())
     return {
         "per_class": per_class,
+        # UPPER BOUNDS, kept for trend comparability: any finding / any
+        # Critical-or-Major finding counts, whatever it is about.
         "recall_any": sum(c["caught_any_cases"] for c in per_class.values()) / n if n else 0.0,
         "recall_actionable": sum(c["caught_actionable_cases"] for c in per_class.values()) / n if n else 0.0,
+        **_planted_summary(defect_records, by_class, n),
     }
+
+
+def _group_by_case(records: list[dict]) -> dict[str, list[dict]]:
+    by_case: dict[str, list[dict]] = {}
+    for record in records:
+        by_case.setdefault(record["case_id"], []).append(record)
+    return by_case
+
+
+def _class_row(runs: list[dict]) -> dict:
+    by_case = _group_by_case(runs)
+    caught_any = sum(any(r["flag"] == "defect" for r in samples) for samples in by_case.values())
+    caught_actionable = sum(any(r["actionable"] for r in samples) for samples in by_case.values())
+    p_any, p_act, labelled = _planted_case_counts(by_case)
+    return {
+        "cases": len(by_case),
+        "caught_any": bool(caught_any),
+        "caught_actionable": bool(caught_actionable),
+        "caught_any_cases": caught_any,
+        "caught_actionable_cases": caught_actionable,
+        "planted_any_cases": p_any,
+        "planted_actionable_cases": p_act,
+        "planted_labelled_cases": labelled,
+    }
+
+
+def _planted_summary(defect_records: list[dict], by_class: dict[str, list[dict]], n: int) -> dict:
+    """The honest bar and its source split. ``recall_planted_*`` is None =
+    UNKNOWN when any case carries no planted-hit data: fail-closed, never a
+    number that looks complete."""
+    all_by_case = _group_by_case([r for runs in by_class.values() for r in runs])
+    labelled_total = sum(
+        1 for samples in all_by_case.values()
+        if any(f"planted_hit_{b}" in r for r in samples for b in _PLANTED_BARS))
+    unlabelled_cases = n - labelled_total
+
+    def _rate(suffix: str) -> float | None:
+        caught, labelled = _planted_counts(all_by_case, suffix)
+        if unlabelled_cases or not labelled:
+            return None
+        return caught / labelled
+
+    by_source = {
+        source: {"recall_any": _rate(f"any_{source}"),
+                 "recall_actionable": _rate(f"actionable_{source}"),
+                 "cases": labelled_total}
+        for source in _PLANTED_SOURCES
+    }
+    return {
+        "recall_planted_any": _rate("any"),
+        "recall_planted_actionable": _rate("actionable"),
+        "planted_by_source": by_source,
+        "planted_unlabeled_cases": unlabelled_cases,
+        "planted_unlabeled_records": sum(
+            1 for r in defect_records if not any(f"planted_hit_{b}" in r for b in _PLANTED_BARS)),
+    }
+
+
+def _planted_counts(by_case: dict[str, list[dict]], suffix: str) -> tuple[int, int]:
+    """(caught, labelled) cases at one planted bar: a case is caught when any
+    of its runs carries True; labelled when any run carries the key."""
+    key = f"planted_hit_{suffix}"
+    caught = labelled = 0
+    for samples in by_case.values():
+        vals = [r.get(key) for r in samples]
+        if not any(v is not None for v in vals):
+            continue
+        labelled += 1
+        if any(vals):
+            caught += 1
+    return caught, labelled
+
+
+def _planted_case_counts(by_case: dict[str, list[dict]]) -> tuple[int, int, int]:
+    """Per-class (planted_any, planted_actionable, labelled) case counts."""
+    p_any, _ = _planted_counts(by_case, "any")
+    p_act, _ = _planted_counts(by_case, "actionable")
+    _, labelled = _planted_counts(by_case, "any")
+    return p_any, p_act, labelled
 
 
 def _caught_counts(entry: dict) -> tuple[int, int, int]:
@@ -324,104 +476,6 @@ def trend_row(report: dict, report_path: str = "") -> dict:
         # (Critical 1/1 + Nit 0/10 reads ~0.09); the worst bar rides along.
         "worst_severity_precision": round(min(precisions), 4) if precisions else None,
         "report": report_path,
-    }
-
-
-_LAW_NOTE_RULES = ("tests", "testing-quality")
-
-
-def _is_law_note(finding: dict) -> bool:
-    """Coverage-only testing-law note: a tests-family finding asserting
-    missing/weak coverage WITHOUT a failure claim. These are law-reading
-    noise, not defect claims — they ride their own bar (law_note_rate) so
-    actionable_fp_rate measures DEFECT-FINDING ERROR (reliability queue
-    item 3: both actionable FPs in the 09-17 baseline were coverage claims
-    and inflated the defect-error signal)."""
-    if finding.get("rule_id") not in _LAW_NOTE_RULES:
-        return False
-    return not _failure_claimed(finding.get("message", ""))
-
-
-def _actionable_defect_claim(runs: list[dict]) -> bool:
-    """Case-level actionable-FP bar: any run posts an actionable-severity
-    finding that is NOT a coverage-only law note. Records without a
-    findings list (pre-split synthetic records) fall back to the record's
-    own actionable flag — same bar as before the split."""
-    for r in runs:
-        findings = r.get("findings") or []
-        if not findings:
-            if r.get("actionable"):
-                return True
-            continue
-        for f in findings:
-            if f.get("severity") in ACTIONABLE and not _is_law_note(f):
-                return True
-    return False
-
-
-def _measured_clean_runs(clean_records: list[dict]) -> tuple[dict[str, list[dict]], int]:
-    """Group clean records by case, dropping error runs (an outage is missing
-    data, not a clean review) and cases left with no measured run. Returns
-    (measured runs per case, excluded error-record count)."""
-    by_case: dict[str, list[dict]] = {}
-    for r in clean_records:
-        by_case.setdefault(r["case_id"], []).append(r)
-    errors = sum(1 for runs in by_case.values() for r in runs if r.get("error"))
-    measured = {cid: [r for r in runs if not r.get("error")]
-                for cid, runs in by_case.items()}
-    return {cid: runs for cid, runs in measured.items() if runs}, errors
-
-
-def _run_findings(runs: list[dict]) -> list[dict]:
-    """Every finding across a case's runs (records may lack the list)."""
-    return [f for r in runs for f in (r.get("findings") or [])]
-
-
-def _any_flagged(runs: list[dict]) -> bool:
-    return any(r["flag"] == "defect" for r in runs)
-
-
-def _rate(count: int, n: int) -> float:
-    return count / n if n else 0.0
-
-
-def _noise_by_rule(measured: dict[str, list[dict]]) -> dict[str, int]:
-    """Which rules generate the noise: clean cases flagged per rule_id (a case
-    counts once per rule however many runs/findings repeat it)."""
-    noise_by_rule: Counter = Counter()
-    for runs in measured.values():
-        noise_by_rule.update({f["rule_id"] for f in _run_findings(runs)})
-    return dict(sorted(noise_by_rule.items()))
-
-
-def fp_metrics(clean_records: list[dict]) -> dict:
-    """Fail-closed like recall: error records are non-findings here, and
-    tainted runs never reach the trend renderer (CLI gate + ``set -e``).
-
-    Error records are excluded from the denominator: an outage is missing
-    data, not a clean review, so dead-route clean lanes no longer score a
-    0.0 false-positive rate on reviews that never happened. The excluded
-    count is reported as ``errors``.
-
-    Two FP bars (queue item 3 split): ``actionable_fp_rate`` counts only
-    ACTIONABLE DEFECT CLAIMS on clean fixtures — the defect-finding error;
-    coverage-only testing-law notes are counted on ``law_note_rate``
-    instead. ``noise_fp_rate`` keeps its original any-finding meaning."""
-    measured, errors = _measured_clean_runs(clean_records)
-    n = len(measured)
-    noise = sum(_any_flagged(runs) for runs in measured.values())
-    actionable = sum(_actionable_defect_claim(runs) for runs in measured.values())
-    law_note = sum(any(_is_law_note(f) for f in _run_findings(runs))
-                   for runs in measured.values())
-    return {
-        "clean_cases": n,
-        "errors": errors,
-        "noise_fp_rate": _rate(noise, n),
-        "actionable_fp_rate": _rate(actionable, n),
-        "law_note_rate": _rate(law_note, n),
-        "flagged_case_ids": sorted(cid for cid, runs in measured.items()
-                                   if _any_flagged(runs)),
-        "noise_by_rule": _noise_by_rule(measured),
     }
 
 
@@ -544,15 +598,23 @@ def _guarded_run(case: dict, config: RepoConfig) -> dict:
         rec["error"] = ""
         return rec
     except ModelUnavailable as exc:
-        return {"case_id": case["id"], "defect_class": case.get("defect_class", ""),
-                "kind": "defect" if case.get("defect_class") else "clean",
-                "signature": [], "flag": "error", "actionable": False,
-                "severity_counts": {}, "findings": [], "error": str(exc)[:200]}
+        return {**_error_record(case), "error": str(exc)[:200]}
     except Exception as exc:  # noqa: BLE001 — transport-level failures are measured, not fatal
-        return {"case_id": case["id"], "defect_class": case.get("defect_class", ""),
-                "kind": "defect" if case.get("defect_class") else "clean",
-                "signature": [], "flag": "error", "actionable": False,
-                "severity_counts": {}, "findings": [], "error": f"{type(exc).__name__}: {exc}"[:200]}
+        return {**_error_record(case), "error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
+def _error_record(case: dict) -> dict:
+    """An errored defect case is a labelled miss (fail-closed), never an
+    unlabelled case that would make the planted bar UNKNOWN."""
+    rec = {"case_id": case["id"], "defect_class": case.get("defect_class", ""),
+           "kind": "defect" if case.get("defect_class") else "clean",
+           "signature": [], "flag": "error", "actionable": False,
+           "actionable_pre_gate": False,
+           "gatekeeper": {"applied": False, "dropped": 0, "failed_open": False},
+           "severity_counts": {}, "findings": []}
+    if planted_label(case) is not None:
+        rec.update(_planted_fields([]))
+    return rec
 
 
 def run_measurement(config: RepoConfig, runs: int = 5,
@@ -670,11 +732,25 @@ def format_summary(report: dict) -> str:
                      f"{c['flag_flips']} flag flips, {c['severity_flips']} severity flips")
     rc = report["recall"]
     lines.append(f"\n## Planted-defect recall\n- any-finding: {rc['recall_any']:.1%}  "
-                 f"actionable (Crit/Major): {rc['recall_actionable']:.1%}")
+                 f"actionable (Crit/Major): {rc['recall_actionable']:.1%}  "
+                 f"(upper bound: any finding counts, whatever it is about)")
+    planted = rc.get("recall_planted_actionable")
+    if planted is None:
+        lines.append(f"- planted-defect actionable recall: UNKNOWN — "
+                     f"{rc.get('planted_unlabeled_cases', 0)} case(s) carry no planted-hit data "
+                     f"(a --min-recall gate cannot pass)")
+    else:
+        bs = rc.get("planted_by_source", {})
+        lines.append(f"- planted-defect actionable recall: {planted:.1%}  "
+                     f"any: {(rc.get('recall_planted_any') or 0.0):.1%}  "
+                     f"(a catch names the planted location and mechanism)")
+        lines.append(f"  - model-only: {(bs.get('model', {}).get('recall_actionable') or 0.0):.1%}  "
+                     f"static-only: {(bs.get('static', {}).get('recall_actionable') or 0.0):.1%}")
     for cls, c in rc["per_class"].items():
         _, any_n, act_n = _caught_counts(c)
         lines.append(f"  - {cls}: any={any_n}/{c.get('cases', 0)} "
-                     f"actionable={act_n}/{c.get('cases', 0)}")
+                     f"actionable={act_n}/{c.get('cases', 0)} "
+                     f"planted={c.get('planted_actionable_cases', 0)}/{c.get('cases', 0)}")
     fp = report["false_positives"]
     lines.append(f"\n## False positives (clean diffs)\n- noise: {fp['noise_fp_rate']:.1%}  "
                  f"actionable defect-claims: {fp['actionable_fp_rate']:.1%} "
@@ -736,7 +812,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--min-determinism", type=float, default=None,
                     help="regression gate: fail exit 1 below this agreement")
     ap.add_argument("--min-recall", type=float, default=None,
-                    help="regression gate: fail exit 1 below this actionable recall")
+                    help="regression gate: fail exit 1 below this PLANTED-defect actionable "
+                         "recall (a catch must name the planted defect); UNKNOWN fails closed")
     ap.add_argument("--max-actionable-fp", type=float, default=None,
                     help="regression gate: fail exit 1 above this actionable FP rate")
     ap.add_argument("--max-ece", type=float, default=None,
@@ -778,10 +855,16 @@ def _threshold_gates(report: dict, args: argparse.Namespace) -> list[str]:
             and report["determinism"]["mean_agreement"] < args.min_determinism:
         failed_gates.append(f"determinism {report['determinism']['mean_agreement']:.1%} "
                             f"< {args.min_determinism:.1%}")
-    if args.min_recall is not None \
-            and report["recall"]["recall_actionable"] < args.min_recall:
-        failed_gates.append(f"recall {report['recall']['recall_actionable']:.1%} "
-                            f"< {args.min_recall:.1%}")
+    if args.min_recall is not None:
+        planted = report["recall"].get("recall_planted_actionable")
+        if planted is None:
+            failed_gates.append(
+                f"recall: planted-defect actionable recall UNKNOWN "
+                f"({report['recall'].get('planted_unlabeled_cases', '?')} case(s) without "
+                f"planted-hit data) — --min-recall {args.min_recall:.1%} cannot pass fail-closed")
+        elif planted < args.min_recall:
+            failed_gates.append(f"planted-defect actionable recall {planted:.1%} "
+                                f"< {args.min_recall:.1%}")
     if args.max_actionable_fp is not None \
             and report["false_positives"]["actionable_fp_rate"] > args.max_actionable_fp:
         failed_gates.append(f"actionable-FP {report['false_positives']['actionable_fp_rate']:.1%} "
