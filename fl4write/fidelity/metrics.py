@@ -105,6 +105,28 @@ def _pair(row: dict[str, Any], result: dict[str, Any] | BaseException) -> dict[s
     return pair
 
 
+def _requirement_level(pairs: list[dict[str, Any]]) -> dict[str, int]:
+    """Requirement-level counts, printed beside the case-level rates."""
+    return {
+        "labelled_dropped": sum(len(p["label_dropped"]) for p in pairs),
+        "reported_dropped": sum(len(p["reported_dropped"]) for p in pairs),
+        "missed_requirements": sum(len(p["label_dropped"] - p["reported_dropped"]) for p in pairs),
+        "false_dropped_requirements": sum(len(p["reported_dropped"] - p["label_dropped"]) for p in pairs),
+        "false_creep_items": sum(len(p["reported_creep"] - p["creep_label"]) for p in pairs),
+    }
+
+
+def _reported(pairs: list[dict[str, Any]], scored: list[dict[str, Any]]) -> dict[str, Any]:
+    """Reported, never gated (QUALITY-LOOP §4.1)."""
+    return {
+        "mean_coverage": _mean([p["coverage"] for p in scored]),
+        "inferred_share": _share(sum(1 for p in pairs if p["request_source"] == INFERRED), len(pairs)),
+        "abstention_share": _share(sum(1 for p in pairs if p["abstained"]), len(pairs)),
+        "score_mae": _mean([abs(p["score"] - p["label_score"]) for p in scored if p["label_score"] is not None]),
+        "checklist_share": _share(sum(1 for p in pairs if p["checklist"]), len(pairs)),
+    }
+
+
 def _rates(pairs: list[dict[str, Any]]) -> dict[str, Any]:
     with_dropped = [p for p in pairs if p["label_dropped"]]
     misses = sum(1 for p in with_dropped if p["label_dropped"] - p["reported_dropped"])
@@ -118,20 +140,8 @@ def _rates(pairs: list[dict[str, Any]]) -> dict[str, Any]:
         "error_records": sum(1 for p in pairs if p["error"]),
         "fidelity_miss_rate": rate(misses, len(with_dropped)),
         "fidelity_false_call_rate": rate(false_calls, len(scored)),
-        "requirement_level": {
-            "labelled_dropped": sum(len(p["label_dropped"]) for p in pairs),
-            "reported_dropped": sum(len(p["reported_dropped"]) for p in pairs),
-            "missed_requirements": sum(len(p["label_dropped"] - p["reported_dropped"]) for p in pairs),
-            "false_dropped_requirements": sum(len(p["reported_dropped"] - p["label_dropped"]) for p in pairs),
-            "false_creep_items": sum(len(p["reported_creep"] - p["creep_label"]) for p in pairs),
-        },
-        "reported": {
-            "mean_coverage": _mean([p["coverage"] for p in scored]),
-            "inferred_share": _share(sum(1 for p in pairs if p["request_source"] == INFERRED), len(pairs)),
-            "abstention_share": _share(sum(1 for p in pairs if p["abstained"]), len(pairs)),
-            "score_mae": _mean([abs(p["score"] - p["label_score"]) for p in scored if p["label_score"] is not None]),
-            "checklist_share": _share(sum(1 for p in pairs if p["checklist"]), len(pairs)),
-        },
+        "requirement_level": _requirement_level(pairs),
+        "reported": _reported(pairs, scored),
     }
 
 

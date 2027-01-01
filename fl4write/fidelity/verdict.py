@@ -119,13 +119,17 @@ def _signature(result: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def score_pr(request: Request, seen: SeenDiff, pr_body: str = "", *, group: str | None = None,
-             slice_mode: str = CLAIMED, emit: Emit | None = telemetry.emit) -> dict[str, Any]:
-    """Score one (request, PR) pair on the slice the PR claims."""
-    requirements = mark_claimed(request.requirements, pr_body)
+def _slice(requirements: tuple[Requirement, ...], slice_mode: str) -> tuple[list[Requirement], bool]:
+    """The requirements this PR is scored on, and whether that is the slice its body claims."""
     claimed = {req.id for req in requirements if req.claimed}
     on_claimed_slice = slice_mode == CLAIMED and bool(claimed)
     in_slice = [req for req in requirements if not on_claimed_slice or req.id in claimed]
+    return in_slice, on_claimed_slice
+
+
+def _judge_all(in_slice: list[Requirement], seen: SeenDiff) -> tuple[list[tuple[Requirement, dict]], list[dict],
+                                                                     float, float, list[str]]:
+    """Judge every requirement on the slice: (judged, rows, numerator, denominator, missed)."""
     judged: list[tuple[Requirement, dict]] = []
     rows: list[dict] = []
     numerator = denominator = 0.0
@@ -141,27 +145,46 @@ def score_pr(request: Request, seen: SeenDiff, pr_body: str = "", *, group: str 
             denominator += WEIGHT[req.weight]
             if verdict == DROPPED:
                 missed.append(req.id)
-    reason = request.unscored_reason or (
-        None if denominator else ("diff_unavailable" if not seen.files else "no_scored_requirement"))
+    return judged, rows, numerator, denominator, missed
+
+
+def _coverage(judged: list[tuple[Requirement, dict]]) -> float | None:
+    """Scored requirements ÷ requirements on the slice."""
+    if not judged:
+        return None
+    return round(sum(1 for _, row in judged if row["verdict"] in VALUE) / len(judged), 2)
+
+
+def _confidence(request: Request, coverage: float | None, truncated: bool) -> float:
+    """The prior for this footing, lowered by coverage and by a truncated diff."""
+    base = CONFIDENCE_BASE.get((request.source or INFERRED, request.checklist), CONFIDENCE_BASE[(INFERRED, False)])
+    return round(base * (0.5 + 0.5 * (coverage or 0.0)) * (0.9 if truncated else 1.0), 2)
+
+
+def score_pr(request: Request, seen: SeenDiff, pr_body: str = "", *, group: str | None = None,
+             slice_mode: str = CLAIMED, emit: Emit | None = telemetry.emit) -> dict[str, Any]:
+    """Score one (request, PR) pair on the slice the PR claims."""
+    requirements = mark_claimed(request.requirements, pr_body)
+    in_slice, on_claimed_slice = _slice(requirements, slice_mode)
+    judged, rows, numerator, denominator, missed = _judge_all(in_slice, seen)
     scored = denominator > 0
-    coverage = round(sum(1 for _, row in judged if row["verdict"] in VALUE) / len(judged), 2) if judged else None
-    confidence = None
-    if scored:
-        base = CONFIDENCE_BASE.get((request.source or INFERRED, request.checklist), CONFIDENCE_BASE[(INFERRED, False)])
-        confidence = round(base * (0.5 + 0.5 * (coverage or 0.0)) * (0.9 if seen.truncated else 1.0), 2)
+    reason = request.unscored_reason or (
+        None if scored else ("diff_unavailable" if not seen.files else "no_scored_requirement"))
+    coverage = _coverage(judged)
+    on_slice = {r.id for r in in_slice}
     result: dict[str, Any] = {
         "schema": SCHEMA,
         "status": SCORED if scored else UNSCORED,
         "reason": reason,
         "source": request.source,
-        "confidence": confidence,
+        "confidence": _confidence(request, coverage, seen.truncated) if scored else None,
         "score": round(100 * numerator / denominator) if scored else None,
         "coverage": coverage,
         "checklist": request.checklist,
         "extraction": request.extraction,
         "requirements": rows,
         "missed": missed,
-        "not_claimed_here": [req.id for req in requirements if req.id not in {r.id for r in in_slice}],
+        "not_claimed_here": [req.id for req in requirements if req.id not in on_slice],
         "scope_creep": _scope_creep(seen, judged),
         "diff": {"truncated": seen.truncated, "paths_seen": len(seen.files), "chars_seen": seen.chars_seen,
                  "chars_total": seen.chars_total},
