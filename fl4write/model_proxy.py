@@ -347,7 +347,7 @@ class ModelProxy:
                     with owner.lock:
                         owner.streams.discard(self.request)
                         owner.handlers.discard(threading.current_thread())
-        self.directory = tempfile.TemporaryDirectory(prefix="fl4write-model-proxy-", dir="/tmp")
+        self.directory = tempfile.TemporaryDirectory(prefix="fl4write-model-proxy-", dir="/tmp", ignore_cleanup_errors=True)
         self.socket_path = Path(self.directory.name) / "model.sock"
         server: _Server | None = None
         try:
@@ -396,7 +396,7 @@ class ModelProxy:
                     self.server.server_close()
                 finally:
                     self.thread.join(timeout=1)
-                    self.directory.cleanup()
+                    self.directory.cleanup()  # fl4write: allow-MP1: TemporaryDirectory(ignore_cleanup_errors=True): rmtree errors are ignored, so this cleanup cannot raise or replace an in-flight guard
         for handler in handlers:
             handler.join(timeout=1)
         if any(handler.is_alive() for handler in handlers):

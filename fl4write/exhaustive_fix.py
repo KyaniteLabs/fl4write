@@ -865,7 +865,7 @@ def attempt_fix_with_regression_pin(
             return recovered
         files, regressions = _prepared_patch(config, reviewed_head, findings, repo, evidence_dir,
                                              test_command, persist=False)
-        workspace = tempfile.TemporaryDirectory(prefix="fl4write-exhaustive-fix-")
+        workspace = tempfile.TemporaryDirectory(prefix="fl4write-exhaustive-fix-", ignore_cleanup_errors=True)
         fixed, test_ids, junit_hash, _ = _prove_patch(
             repo, reviewed_head, files, regressions, test_command,
             evidence_dir, verify_suite, test_timeout, work_root=Path(workspace.name))
@@ -890,7 +890,7 @@ def attempt_fix_with_regression_pin(
         return result
     finally:
         if workspace is not None:
-            workspace.cleanup()
+            workspace.cleanup()  # fl4write: allow-MP1: TemporaryDirectory(ignore_cleanup_errors=True): rmtree errors are ignored, so this cleanup cannot raise or replace an in-flight guard
 
 
 __all__ = ["attempt_fix_with_regression_pin"]

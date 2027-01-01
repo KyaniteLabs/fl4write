@@ -501,6 +501,114 @@ class TestUniversalNotOverfit:
         both = src.replace("    except ValueError:\n        raise\n", "    except (ValueError, OSError):\n        raise\n")
         assert [h for h in static_checks.scan_text(both, "m.py", guard_exceptions=("ValueError", "OSError")) if h.pattern_id == "MP1"] == []
 
+    def test_a_fallback_must_test_every_guard_that_reaches_it(self):
+        """Adversarial MP1 rerun (B3, A2, D4, D9, P16, N05, N06, N18): a broad
+        fallback whose isinstance branch tested one of the two guards it catches
+        was accepted as this repository's fallback shape while the other guard
+        returned normally. The test must cover every guard dispatched to the
+        handler — and no more: a fallback that covers the one guard that still
+        reaches it, after a naming handler took the other, stays quiet."""
+        from fl4write import static_checks
+
+        law = ("OutOfBoundsWrite", "TelemetryCustodyError")
+        head = "def save(write):\n    try:\n        write()\n"
+        one = "if isinstance(exc, (OutOfBoundsWrite,)): raise"
+        shapes = {  # label -> (handlers, the guard the caller loses at runtime)
+            "n05 singleton tuple covers O only": ("    except Exception as exc:\n        " + one + "\n        return None\n", "TelemetryCustodyError"),
+            "n06 tuple repeats T twice": ("    except Exception as exc:\n        if isinstance(exc, (TelemetryCustodyError, TelemetryCustodyError)): raise\n", "OutOfBoundsWrite"),
+            "b3 BaseException re-raises O only": ("    except BaseException as exc:\n        if isinstance(exc, OutOfBoundsWrite): raise\n", "TelemetryCustodyError"),
+            "a2 (O, Exception) re-raises only O": ("    except (OutOfBoundsWrite, Exception) as exc:\n        if isinstance(exc, OutOfBoundsWrite): raise\n", "TelemetryCustodyError"),
+            "d9 first broad re-raises T, dead O handler": ("    except Exception as exc:\n        if isinstance(exc, TelemetryCustodyError): raise\n    except OutOfBoundsWrite: raise\n", "OutOfBoundsWrite"),
+            "n18 O handled first, fallback tests O again": ("    except OutOfBoundsWrite: raise\n    except Exception as exc:\n        " + one + "\n", "TelemetryCustodyError"),
+            "n08 a parameter shadows the tested guard name": ("    except Exception as exc:\n        if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)): raise\n        return True\n", "OutOfBoundsWrite"),
+        }
+        for label, (body, lost) in shapes.items():
+            src = head + body + "    return True\n"
+            if label.startswith("n08"):
+                src = src.replace("def save(write):", "def save(write, OutOfBoundsWrite=ValueError):")
+            hits = [h for h in static_checks.scan_text(src, "m.py", guard_exceptions=law) if h.pattern_id == "MP1"]
+            assert len(hits) == 1 and hits[0].severity == "Major" and lost in hits[0].message, (label, [(h.severity, h.message) for h in hits])
+        # the control: O is taken by its naming handler, only T reaches the fallback, T is tested
+        quiet = head + "    except OutOfBoundsWrite: raise\n    except Exception as exc:\n        if isinstance(exc, TelemetryCustodyError): raise\n    return True\n"
+        assert [h for h in static_checks.scan_text(quiet, "m.py", guard_exceptions=law) if h.pattern_id == "MP1"] == []
+        # without a law the same branch proves nothing: the universal advisory stays
+        universal = head + "    except Exception as exc:\n        " + one + "\n        return None\n    return True\n"
+        assert [(h.severity, h.message) for h in static_checks.scan_text(universal, "m.py") if h.pattern_id == "MP1"] == [
+            ("Minor", "broad/bare except logs or continues without re-raising (silent-failure risk)")]
+
+    def test_a_finally_exit_is_flagged_wherever_it_sits(self):
+        """Adversarial MP1 rerun (F3, F4, F6, F8, F9, F16, F21, N21, N23, N24,
+        N25, N26): a return/break/continue/raise/call that is the finally's own
+        statement, not nested inside it, was skipped — and a call named cleanup
+        or a division raises without any call at all. A break that targets a
+        loop inside the finally (N28) does not leave the finally and is quiet."""
+        from fl4write import static_checks
+
+        law = ("OutOfBoundsWrite", "TelemetryCustodyError")
+        head = "def save(write):\n    try:\n        write()\n"
+
+        def mp1(src: str) -> list[tuple[str, str]]:
+            return [(h.severity, h.message) for h in static_checks.scan_text(src, "m.py", guard_exceptions=law) if h.pattern_id == "MP1"]
+
+        for body, why in (("    finally:\n        return True\n", "finally returns"),
+                          ("    finally:\n        raise RuntimeError('cleanup')\n", "finally raises a new exception"),
+                          ("    finally:\n        cleanup()\n", "a cleanup in finally can raise"),
+                          ("    finally:\n        1 / 0\n", "an operation in finally can raise")):
+            hits = mp1(head + body + "    return True\n")
+            assert len(hits) == 1 and hits[0][0] == "Major" and hits[0][1].startswith(why), (body, hits)
+        loop = mp1("def save(write):\n    for _ in range(1):\n        try:\n            write()\n        finally:\n            continue\n    return True\n")
+        assert len(loop) == 1 and loop[0][1].startswith("finally breaks/continues"), loop
+        # a loop inside the finally holds its own break: nothing leaves the finally
+        assert mp1(head + "    finally:\n        while True:\n            break\n    return True\n") == []
+
+    def test_untrusted_names_hollow_waivers_and_uncertain_dispatch_are_reported(self):
+        """Adversarial MP1 rerun residuals (A12, A15, D5, N10, N31, N32, N46,
+        N53): a name is trusted only through what this scope imports; a
+        `X.Guard` attribute on a local class, an isinstance keyword, a
+        suppress bound at module level, an empty waiver reason, and a guard
+        that may pass an unresolved handler into a swallowing one are all
+        reported. A caller-injected guard parameter without a default (the
+        corpus-clean shape) stays trusted."""
+        from fl4write import static_checks
+
+        law = ("OutOfBoundsWrite", "TelemetryCustodyError")
+        head = "def save(write):\n    try:\n        write()\n"
+
+        def mp1(src: str, **opts) -> list[tuple[str, str]]:
+            return [(h.severity, h.message) for h in static_checks.scan_text(src, "m.py", guard_exceptions=law, **opts) if h.pattern_id == "MP1"]
+
+        major = [("Major", "broad/bare except omits OutOfBoundsWrite/TelemetryCustodyError re-raise")]
+        # n10: an isinstance keyword makes the test itself raise — the form is not accepted
+        assert mp1(head + "    except Exception as exc:\n        if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError), extra=True): raise\n    return True\n") == major
+        # a15: guard names as attributes of a local class prove nothing; through an imported module they do
+        assert mp1("class X:\n    OutOfBoundsWrite = TelemetryCustodyError = ValueError\n" + head
+                   + "    except Exception as exc:\n        if isinstance(exc, (X.OutOfBoundsWrite, X.TelemetryCustodyError)): raise\n    return True\n") == major
+        assert mp1("import fl4write.writeguard as wg\n" + head
+                   + "    except Exception as exc:\n        if isinstance(exc, (wg.OutOfBoundsWrite, wg.TelemetryCustodyError)): raise\n    return True\n") == []
+        # a12: a local import in ANOTHER function never rewrites what `E` means here
+        assert mp1("from builtins import Exception as E\n" + head + "    except E: return True\n    return True\n\n"
+                   "def unrelated():\n    from builtins import ValueError as E\n") == major
+        # d5/n53: a guard that may pass an unresolved handler is still checked against the later one
+        uncertain = "    except ((OutOfBoundsWrite, TelemetryCustodyError) if False else ValueError): raise\n"
+        assert mp1(head + uncertain + "    except Exception: return True\n    return True\n") == major
+        n53 = (head + "    except OutOfBoundsWrite: raise\n    except Exception as exc:\n        if isinstance(exc, TelemetryCustodyError): raise\n"
+               "    return True\n").replace("def save(write):", "def save(write, OutOfBoundsWrite=ValueError):")
+        assert mp1(n53) == major
+        assert mp1(head + uncertain + "    except Exception: raise\n    return True\n") == []
+        # the corpus-clean injection shape: the caller hands in the classes the names announce
+        probe = ("def probe(fn, OutOfBoundsWrite, TelemetryCustodyError):\n    try:\n        return fn()\n"
+                 "    except (OutOfBoundsWrite, TelemetryCustodyError):\n        raise\n"
+                 "    except Exception as exc:\n        log.debug('probe failed: %s', type(exc).__name__)\n    return None\n")
+        assert mp1(probe) == []
+        # n31/n32: suppress through a module-level alias or a stored context manager
+        bases = {"guard_bases": ("RuntimeError",)}
+        discard = [("Major", "contextlib.suppress discards OutOfBoundsWrite/TelemetryCustodyError before any handler runs")]
+        assert mp1("from contextlib import suppress\nquiet = suppress\n\ndef save(write):\n    with quiet(RuntimeError): write()\n    return True\n", **bases) == discard
+        assert mp1("from contextlib import suppress\nquiet = suppress(RuntimeError)\n\ndef save(write):\n    with quiet: write()\n    return True\n", **bases) == discard
+        # n46: an empty parenthesized reason is not a waiver; a real one is
+        assert mp1(head + "    except Exception:  # fl4write: allow-MP1 ()\n        return True\n    return True\n") == major
+        assert mp1(head + "    except Exception:  # fl4write: allow-MP1 (deliberate: the caller polls instead)\n        return True\n    return True\n") == []
+
     def test_conditional_annulled_suppressed_dead_and_never_called_raises_are_not_evidence(self):
         """Audit chunk 1 (Kimi K3): five shapes swallowed a configured guard with
         MP1 silent because any nested `raise` counted. A handler re-raises only
