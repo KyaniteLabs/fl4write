@@ -491,12 +491,6 @@
   "before": "fail",
   "before_failed": 1
  },
- "hist-fef78d9245": {
-  "after": "pass",
-  "after_failed": 0,
-  "before": "fail",
-  "before_failed": 1
- },
  "hist-ff2e580211": {
   "after": "pass",
   "after_failed": 0,

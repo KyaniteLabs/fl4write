@@ -78,8 +78,10 @@ def looks_like_test_file(path: str, text: str | None) -> bool:
 
 
 
-_CPP_HEADER_HINTS = re.compile(r"\bnamespace\b|\btemplate\s*<|\w+::\w+|#include\s*<(string|vector|map|memory|utility|algorithm|"
-                               r"type_traits|functional|iostream|unordered_map|set|array|optional|variant|cstdint|cstddef)>"
+# C++ evidence a C header does not carry; `cstdint`/`cstddef` includes and a bare
+# `a::b` in a comment were false positives on C libraries (audit chunk 3, zstd)
+_CPP_HEADER_HINTS = re.compile(r"\bnamespace\b|\btemplate\s*<|\b(?:std|boost|absl|llvm|clang|folly|fmt|nlohmann|tensorflow|torch)::\w+"
+                               r"|#include\s*<(string|vector|map|memory|utility|algorithm|type_traits|functional|iostream|unordered_map|set|array|optional|variant)>"
                                r"|\bclass\s+\w+\s*(?::[^{]*)?\{[^}]*\b(public|private|protected)\s*:|\busing\s+namespace\b")
 
 
@@ -126,6 +128,18 @@ SOURCES: dict[str, dict] = {
 }
 # personal identifiers only; private hosts and IPs are the in-tree MP9 check's job (static_checks)
 HOST_RE = re.compile(r"@gmail|@kyanite|simongonzalez" + r"decruz|\.ts\.net", re.I)
+# credential shapes in any language (the in-tree MP9 scan is Python-oriented)
+CREDENTIAL_RE = re.compile(
+    r"\bAKIA[0-9A-Z]{16}\b"                      # AWS access key id
+    r"|\bgh[pousr]_[A-Za-z0-9]{36,}\b"           # GitHub tokens
+    r"|\bgithub_pat_[A-Za-z0-9_]{22,}\b"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b"         # Slack tokens
+    r"|\bsk_live_[0-9A-Za-z]{16,}\b"             # Stripe live keys
+    r"|\bAIza[0-9A-Za-z_-]{35}\b"                # Google API keys
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"  # RFC1918
+    r"|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b",    # CGNAT (Tailscale)
+    re.X)
 STOP = set("fix fixe fixed fixes crash crashes wrong properly instead without after before which their these those about against between through during above below other every either neither always never into onto over under from with that this when where while have has been having were will would should could also more most less least very much many such than then them they there here just only still already once both each any all some none nothing when does doesn don didn issue python errorbug failing fails fail raised raises raise expected actual using used use would could should".split())
 SWEBENCH_ROWS = ("https://datasets-server.huggingface.co/rows?dataset=princeton-nlp/{name}"
                  "&config=default&split=test&offset={offset}&length=100")
@@ -217,8 +231,21 @@ def words(title: str) -> list[str]:
 
 
 def leaky(text: str, path: str) -> bool:
+    """Credential shapes, private addresses, PEM blocks and personal identifiers
+    in any language (CREDENTIAL_RE, HOST_RE) plus the in-tree MP9 scan. A hit
+    excludes the window; nothing is edited."""
     return bool(any(sf.pattern_id == "MP9" for sf in static_checks.scan_text(text, path))
-                or HOST_RE.search(text) or "[redacted]" in text)
+                or CREDENTIAL_RE.search(text) or HOST_RE.search(text) or "[redacted]" in text)
+
+
+def _issue_key(repo: str, issues: object, title: object) -> str:
+    """One reported issue = one defect: the issue number when the dataset
+    carries it, else a hash of the normalised title."""
+    numbers = re.findall(r"\d{3,}", str(issues or ""))
+    if numbers:
+        return f"{repo}#{numbers[0]}"
+    norm = re.sub(r"\s+", " ", str(title or "")).strip().lower()
+    return f"{repo}@{hashlib.sha1(norm.encode()).hexdigest()[:12]}"
 
 
 def split_patch(patch: str) -> dict[str, str]:
@@ -311,6 +338,7 @@ def build_case(spec: dict) -> tuple[dict | None, str | None]:
             return None, "changed lines outside window"
         return {"id": spec["id"], "fix": spec.get("fix", ""), "repo": spec.get("repo", ""), "path": spec["path"],
                 "language": language,
+                "issue_key": spec.get("issue_key"),
                 "before_lines": bl, "after_lines": al, "mechanism_words": words(spec.get("title", "")),
                 "before_window": [b0, b1], "after_window": [a0, a1], "verified": bool(spec.get("verified")),
                 "before_text": bw, "after_text": aw}, None
@@ -420,9 +448,10 @@ def specs_from_rows(rows: list[dict], source: str) -> tuple[list[dict], list[tup
         if case_id.endswith("-") or case_id in ("", "None"):
             excluded.append((case_id, "no instance id"))
             continue
+        title = (str(_dig(r, spec["title"]) or "").strip().splitlines() or [""])[0]
         specs.append({"id": case_id, "repo": repo, "fix": commit, "path": path, "sub_patch": files[path],
-                      "url": f"https://raw.githubusercontent.com/{repo}/{commit}/{path}",
-                      "title": (str(_dig(r, spec["title"]) or "").strip().splitlines() or [""])[0],
+                      "url": f"https://raw.githubusercontent.com/{repo}/{commit}/{path}", "title": title,
+                      "issue_key": _issue_key(repo, r.get("issue_numbers") or r.get("resolved_issues"), title),
                       "verified": False, "declared_language": r.get("language") or r.get("_language_dir")})
     return specs, excluded
 
@@ -446,9 +475,10 @@ def specs_from_swebench(rows: list[dict]) -> tuple[list[dict], list[tuple[str, s
         if churn > 160:
             excluded.append((r["instance_id"], "too large (>160 changed lines)"))
             continue
+        title = r["problem_statement"].strip().splitlines()[0] if r["problem_statement"].strip() else ""
         specs.append({"id": r["instance_id"], "repo": r["repo"], "fix": r["base_commit"], "path": path,
                       "sub_patch": files[path], "url": f"https://raw.githubusercontent.com/{r['repo']}/{r['base_commit']}/{path}",
-                      "title": r["problem_statement"].strip().splitlines()[0] if r["problem_statement"].strip() else "",
+                      "title": title, "issue_key": _issue_key(r["repo"], None, r["problem_statement"]),
                       "verified": r["verified"]})
     return specs, excluded
 
@@ -607,6 +637,20 @@ def _collapse_same_code(out: Path, cases: dict, excluded: list[tuple[str, str]])
         shutil.rmtree(out / drop)
 
 def _collapse_across_sources(args: argparse.Namespace, out: Path, cases: dict, excluded: list[tuple[str, str]]) -> None:
+    # MECE at the defect level: two PRs for the same reported issue are one
+    # defect (audit chunk 3: 24 pairs, 48 cases). Keep the larger fix.
+    by_issue: dict[str, str] = {}
+    for cid in sorted(cases, key=lambda c: -len(cases[c]["before_lines"])):
+        key = cases[cid].get("issue_key")
+        if not key:
+            continue
+        if key in by_issue:
+            cases[by_issue[key]].setdefault("aliases", []).append(cid)
+            excluded.append((cid, f"same issue as {by_issue[key]} (collapsed)"))
+            cases.pop(cid)
+            shutil.rmtree(out / cid)
+        else:
+            by_issue[key] = cid
     # MECE across sources built into the same root: a case already carried by an
     # earlier source (same repository, commit and path, or the same BEFORE body)
     # is not built twice.
@@ -615,6 +659,7 @@ def _collapse_across_sources(args: argparse.Namespace, out: Path, cases: dict, e
             continue
         prior = json.loads(other.read_text())["cases"]
         prior_keys = {(c.get("repo", ""), c["fix"], c["path"]) for c in prior.values()}
+        prior_issues = {c.get("issue_key") for c in prior.values() if c.get("issue_key")}
         prior_bodies = {hashlib.sha256((other.parent / cid / "before.py.txt").read_bytes()).hexdigest()
                         for cid in prior if (other.parent / cid / "before.py.txt").exists()}
         prior_after = {hashlib.sha256((other.parent / cid / "after.py.txt").read_bytes()).hexdigest()
@@ -623,7 +668,8 @@ def _collapse_across_sources(args: argparse.Namespace, out: Path, cases: dict, e
             c = cases[cid]
             body = hashlib.sha256((out / cid / "before.py.txt").read_bytes()).hexdigest()
             after_body = hashlib.sha256((out / cid / "after.py.txt").read_bytes()).hexdigest()
-            if (c.get("repo", ""), c["fix"], c["path"]) in prior_keys or body in prior_bodies or body in prior_after:
+            if ((c.get("repo", ""), c["fix"], c["path"]) in prior_keys or body in prior_bodies or body in prior_after
+                    or (c.get("issue_key") and c["issue_key"] in prior_issues)):
                 excluded.append((cid, f"already carried by {other.parent.name}"))
                 cases.pop(cid)
                 shutil.rmtree(out / cid)

@@ -51,38 +51,75 @@ def is_test_path(path: str) -> bool:
     return bool(re.search(r"(^|/)(Tests?|testdata)/|Tests?\.swift$|Test\.swift$|(^|/)Test[A-Z][^/]*\.swift$|Spec\.swift$", path))
 
 
-def swift_window(src: str, changed: list[int]) -> tuple[int, int]:
-    """From the nearest enclosing declaration line (at or above each changed
-    line's indentation) to the next declaration at the same or lower
-    indentation, capped; whole declarations where the cap allows."""
+_CODE_ONLY = re.compile(r'"(?:\\.|[^"\\])*"' + r"|'(?:\\.|[^'\\])*'|//.*$")
+
+
+def _brace_delta(line: str) -> int:
+    text = _CODE_ONLY.sub("", line)
+    return text.count("{") - text.count("}")
+
+
+def _declaration_end(lines: list[str], start: int) -> int | None:
+    """The last line of the declaration starting at `start` (1-based): the line
+    where brace depth returns to zero after the first `{`. A declaration with no
+    brace within five lines ends at its next blank line."""
+    n = len(lines)
+    depth = 0
+    opened = False
+    for i in range(start, min(n, start + 5) + 1):
+        d = _brace_delta(lines[i - 1])
+        if d > 0:
+            opened = True
+            depth += d
+            if depth == 0:
+                return i
+            break
+        if d < 0:
+            return i
+    if not opened:
+        for j in range(start + 1, min(n, start + 12) + 1):
+            if not lines[j - 1].strip():
+                return j - 1
+        return min(n, start)
+    for i in range(start + 1, n + 1):
+        depth += _brace_delta(lines[i - 1])
+        if depth <= 0:
+            return i
+    return n
+
+
+def swift_window(src: str, changed: list[int]) -> tuple[int, int] | None:
+    """Whole declarations (brace-matched) around the changed lines; None when
+    a declaration exceeds MAX_WINDOW — the case is then excluded rather than
+    cut mid-statement (audit chunk 3: 57.7 % of the first build's windows were
+    not whole declarations). Changed lines outside any declaration (imports,
+    module-level constants) take a small neighbourhood."""
     lines = src.splitlines()
     n = len(lines)
-    spans = []
+    spans: list[tuple[int, int]] = []
     for ln in changed:
         if ln < 1 or ln > n:
             continue
         base_indent = len(lines[ln - 1]) - len(lines[ln - 1].lstrip())
-        start = ln
+        start = None
         for i in range(ln, 0, -1):
             m = DECL.match(lines[i - 1])
-            if m and len(m.group(1)) <= base_indent:
+            if m and len(m.group(1)) < base_indent or (m and len(m.group(1)) == base_indent and i == ln):
                 start = i
                 break
-        indent = len(lines[start - 1]) - len(lines[start - 1].lstrip()) if start > 0 else 0
-        end = min(n, start + 60)
-        for j in range(start + 1, min(n, start + MAX_WINDOW) + 1):
-            text = lines[j - 1]
-            if text.strip() and (len(text) - len(text.lstrip())) <= indent and not text.lstrip().startswith(("{", "}", "case ", "default:", "@", "//", "#")):
-                end = j - 1
+            if i < ln - 400:  # no enclosing declaration nearby: module-level change
                 break
+        if start is None:
+            spans.append((max(1, ln - 3), min(n, ln + 3)))
+            continue
+        end = _declaration_end(lines, start)
+        if end is None or end - start > MAX_WINDOW:
+            return None
         spans.append((start, end))
     if not spans:
-        return 1, min(n, MAX_WINDOW)
+        return None
     start, end = min(s for s, _ in spans), max(e for _, e in spans)
-    if end - start > MAX_WINDOW:
-        c = min(max(min(changed), MAX_WINDOW // 2 + 1), max(n - MAX_WINDOW // 2, 1))
-        start, end = c - MAX_WINDOW // 2, c + MAX_WINDOW // 2
-    return max(1, start), min(n, end)
+    return start, min(end, n)
 
 
 def clone(repo: str, clone_dir: Path) -> Path:
@@ -145,8 +182,11 @@ def build(spec: dict) -> tuple[dict | None, str | None]:
     try:
         before, after, sub = spec["before"], spec["after"], spec["sub_patch"]
         b_lines, a_lines = B.ranges(sub, "old"), B.ranges(sub, "new")
-        b0, b1 = swift_window(before, b_lines)
-        a0, a1 = swift_window(after, a_lines)
+        b_win, a_win = swift_window(before, b_lines), swift_window(after, a_lines)
+        if b_win is None or a_win is None:
+            return None, "declaration larger than the window cap"
+        b0, b1 = b_win
+        a0, a1 = a_win
         bw = "\n".join(before.splitlines()[b0 - 1:b1]) + "\n"
         aw = "\n".join(after.splitlines()[a0 - 1:a1]) + "\n"
         if bw == aw:

@@ -60,7 +60,7 @@ def source_pin(source: str) -> dict:
 def defect_lane_proven(source: str) -> bool:
     """A mined source (no curated validation behind it) joins the defect lane
     only once its labels are proven by the fix's own tests. The pin says so;
-    an unproven source's recall numbers would be fiction (Swift: 9 of the
+    an unproven source's recall numbers would be fiction (Swift: 10 of the
     first 10 sampled fixes had tests that pass on the parent too)."""
     pin = source_pin(source)
     return pin.get("defect_lane", "proven") == "proven"
@@ -110,9 +110,24 @@ def _pairs(root: Path, cases: dict, source: str = "history") -> tuple[list[dict]
     return before, after
 
 
+@lru_cache(maxsize=1)
+def _proof() -> dict:
+    path = ROOT / "proof.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
 def history_cases() -> tuple[list[dict], list[dict]]:
-    """The in-tree corpus: (defect cases = BEFORE windows, clean cases = AFTER windows)."""
-    return _pairs(ROOT, _load()["cases"])
+    """The in-tree corpus: (defect cases = BEFORE windows, clean cases = AFTER
+    windows). Every case carries ``proven``: the fix's own regression test
+    fails on the parent and passes on the fix (tools/prove-history-labels.py).
+    Unproven cases stay inspectable here and leave the polyglot defect lane."""
+    proof = _proof()
+    before, after = _pairs(ROOT, _load()["cases"])
+    for c in before + after:
+        bare = c["id"].split(":", 1)[1].rsplit("-", 1)[0]  # source:case-id-side -> case-id
+        verdict = proof.get(bare, {})
+        c["proven"] = verdict.get("before") == "fail" and verdict.get("after") == "pass"
+    return before, after
 
 
 EXTERNAL_SOURCES = ("swebench", "swebench_multilingual", "swebench_polybench", "multi_swe_bench", "swift_history")
@@ -125,21 +140,28 @@ def polyglot_cases() -> tuple[list[dict], list[dict]]:
     before: list[dict] = []
     after: list[dict] = []
     seen: set[tuple] = set()
+    import hashlib  # noqa: PLC0415
+
+    def _key(c: dict) -> tuple:
+        body = hashlib.sha256(next(iter(c["files"].values())).encode()).hexdigest()
+        return (c["repo"], c["fix_commit"], c["planted"]["path"], body)
+
+    def _half(case_id: str) -> str:
+        return case_id.rsplit("-", 1)[0]
+
+    sources: list[tuple[list[dict], list[dict]]] = []
+    if ROOT.joinpath("cases.json").exists():
+        hb, ha = history_cases()
+        sources.append(([c for c in hb if c.get("proven", False)], [c for c in ha if c.get("proven", False)]))
     for source in EXTERNAL_SOURCES:
-        if not external_available(source) or not defect_lane_proven(source):
-            continue
-        b, a = external_cases(source)
-        import hashlib  # noqa: PLC0415
-
-        def _key(c: dict) -> tuple:
-            body = hashlib.sha256(next(iter(c["files"].values())).encode()).hexdigest()
-            return (c["repo"], c["fix_commit"], c["planted"]["path"], body)
-
-        kept = {c["id"] for c in b if _key(c) not in seen}
+        if external_available(source) and defect_lane_proven(source):
+            sources.append(external_cases(source))
+    for b, a in sources:
+        kept = {_half(c["id"]) for c in b if _key(c) not in seen}
         for c in b:
             seen.add(_key(c))
-        before += [c for c in b if c["id"] in kept]
-        after += [c for c in a if c["id"] in kept]
+        before += [c for c in b if _half(c["id"]) in kept]
+        after += [c for c in a if _half(c["id"]) in kept]
     return before, after
 
 

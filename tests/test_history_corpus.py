@@ -146,6 +146,23 @@ class TestExternalCorporaWhenBuilt:
             pytest.skip("no external corpus built on this machine (tools/build-history-corpus.py)")
         return pins
 
+    def test_polyglot_carries_both_halves_and_only_proven_defects(self):
+        """Audit chunk 3: the union lane delivered 3,640 defect windows and ZERO
+        clean windows (ids were matched with their -before/-after suffixes), and
+        the repository's own unproven fixes sat in the defect lane. No stubs:
+        whatever is installed on this machine must pair up."""
+        before, after = hist.polyglot_cases()
+        if not before:
+            pytest.skip("no corpus installed")
+        halves = {c["id"].rsplit("-", 1)[0] for c in before}
+        assert {c["id"].rsplit("-", 1)[0] for c in after} == halves
+        assert len(before) == len(after)
+        hb, _ = hist.history_cases()
+        proven = {c["id"].rsplit("-", 1)[0] for c in hb if c["proven"]}
+        in_lane = {c["id"].rsplit("-", 1)[0] for c in before if c["source"] == "history"}
+        assert in_lane == proven, "an unproven in-tree case is in the polyglot defect lane"
+        assert all(c["source"] != "swift_history" for c in before), "an unproven source is in the defect lane"
+
     def test_every_present_corpus_matches_its_pin(self):
         for source, pin in self._pins().items():
             before, after = hist.external_cases(source)
