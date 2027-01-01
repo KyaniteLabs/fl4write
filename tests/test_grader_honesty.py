@@ -609,6 +609,31 @@ class TestUniversalNotOverfit:
         assert mp1(head + "    except Exception:  # fl4write: allow-MP1 ()\n        return True\n    return True\n") == major
         assert mp1(head + "    except Exception:  # fl4write: allow-MP1 (deliberate: the caller polls instead)\n        return True\n    return True\n") == []
 
+    def test_an_explicit_cause_is_accepted_only_when_it_cannot_raise(self):
+        """Adversarial MP1 rerun (N11, N12, N13): `raise exc from X` keeps the
+        guard's identity only when evaluating X cannot raise or reject. A
+        builtin exception class, or a call of one with constant arguments, is
+        accepted (N13 is a safe control); an int (N11), an arbitrary call (N12)
+        or a rebound name is unproved and reported."""
+        from fl4write import static_checks
+
+        law = ("OutOfBoundsWrite", "TelemetryCustodyError")
+        head = "def save(write):\n    try:\n        write()\n    except Exception as exc:\n        raise exc from "
+        tail = "\n    return True\n"
+
+        def mp1(src: str) -> list[tuple[str, str]]:
+            return [(h.severity, h.message) for h in static_checks.scan_text(src, "m.py", guard_exceptions=law) if h.pattern_id == "MP1"]
+
+        major = [("Major", "broad/bare except omits OutOfBoundsWrite/TelemetryCustodyError re-raise")]
+        assert mp1(head + 'LookupError("cause")' + tail) == []
+        assert mp1(head + "ValueError" + tail) == []
+        assert mp1(head + "None" + tail) == []
+        assert mp1(head + "42" + tail) == major
+        assert mp1("def cause():\n    raise LookupError('cause')\n\n\n" + head + "cause()" + tail) == major
+        rebound = head + "LookupError" + tail
+        rebound = rebound.replace("    try:\n", "    LookupError = 42\n    try:\n", 1)
+        assert mp1(rebound) == major
+
     def test_conditional_annulled_suppressed_dead_and_never_called_raises_are_not_evidence(self):
         """Audit chunk 1 (Kimi K3): five shapes swallowed a configured guard with
         MP1 silent because any nested `raise` counted. A handler re-raises only

@@ -334,7 +334,27 @@ class _Resolver:
         return None
 
 
-def _raise_form(handler: ast.ExceptHandler) -> str | None:
+def _cause_ok(cause: ast.AST | None, scope: ast.AST | None) -> bool:
+    """An explicit cause is accepted only when evaluating it cannot raise or
+    replace the guard: None, a builtin exception class, or a call of one with
+    constant arguments (N13). Anything else — an int, a rebound name, an
+    arbitrary call — is unproved (N11, N12)."""
+    if cause is None or (isinstance(cause, ast.Constant) and cause.value is None):
+        return True
+    cls = cause.func if isinstance(cause, ast.Call) else cause
+    if not (isinstance(cls, ast.Name) and cls.id in _BUILTINS):
+        return False
+    if scope is not None and cls.id in _local_bindings(scope, include_imports=False, plain_params=False):
+        return False  # the builtin's name is rebound in this scope: not that class
+    target = getattr(builtins, cls.id, None)
+    if not (isinstance(target, type) and issubclass(target, BaseException)):
+        return False
+    if isinstance(cause, ast.Call):
+        return all(isinstance(a, ast.Constant) for a in cause.args) and all(isinstance(k.value, ast.Constant) for k in cause.keywords)
+    return True
+
+
+def _raise_form(handler: ast.ExceptHandler, scope: ast.AST | None) -> str | None:
     """The body's only statement is a raise of the caught exception as itself."""
     body, name = handler.body, handler.name
     if not (len(body) == 1 and isinstance(body[0], ast.Raise)):
@@ -342,8 +362,7 @@ def _raise_form(handler: ast.ExceptHandler) -> str | None:
     r = body[0]
     if r.exc is None and r.cause is None:
         return "raise"
-    cause_ok = r.cause is None or (isinstance(r.cause, ast.Constant) and r.cause.value is None)
-    if name and isinstance(r.exc, ast.Name) and r.exc.id == name and cause_ok:
+    if name and isinstance(r.exc, ast.Name) and r.exc.id == name and _cause_ok(r.cause, scope):
         return "raise <caught>"
     return None  # a new exception object, a computed cause, a call: not identity
 
@@ -378,7 +397,7 @@ def _form(handler: ast.ExceptHandler, resolver: _Resolver, scope: ast.AST | None
     """The accepted form of a handler, or None when it is not one of them."""
     if is_star:
         return None  # a raise inside except* wraps the guard in an ExceptionGroup
-    return _raise_form(handler) or _isinstance_form(handler, resolver, scope, reached)
+    return _raise_form(handler, scope) or _isinstance_form(handler, resolver, scope, reached)
 
 
 def _is_pass_only(body: list[ast.stmt]) -> bool:
