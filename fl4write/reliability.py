@@ -41,7 +41,8 @@ baseline.
 
 Call-budget law: determinism = len(DETERMINISM_SAMPLE) * runs * vote_n
 fresh calls; recall/clean = vote_n calls per case (cache-served per slot
-after first run).
+after first run) plus one gatekeeper call per case that still has model
+findings after grounding when config.gatekeeper is on (cached the same way).
 """
 
 from __future__ import annotations
