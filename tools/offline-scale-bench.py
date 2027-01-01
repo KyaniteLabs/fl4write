@@ -105,8 +105,8 @@ def no_network():
             raise NetworkAttempted(f"offline benchmark refused {what}")
         return _fn
 
-    saved = (socket.socket.connect, socket.socket.connect_ex,
-             socket.create_connection, socket.getaddrinfo)
+    connect, connect_ex, create_connection, getaddrinfo = (
+        socket.socket.connect, socket.socket.connect_ex, socket.create_connection, socket.getaddrinfo)
     socket.socket.connect = _blocked("socket.connect")  # type: ignore[method-assign]
     socket.socket.connect_ex = _blocked("socket.connect_ex")  # type: ignore[method-assign]
     socket.create_connection = _blocked("create_connection")  # type: ignore[assignment]
@@ -114,8 +114,8 @@ def no_network():
     try:
         yield attempts
     finally:
-        socket.socket.connect, socket.socket.connect_ex = saved[0], saved[1]  # type: ignore[method-assign]
-        socket.create_connection, socket.getaddrinfo = saved[2], saved[3]  # type: ignore[assignment]
+        socket.socket.connect, socket.socket.connect_ex = connect, connect_ex  # type: ignore[method-assign]
+        socket.create_connection, socket.getaddrinfo = create_connection, getaddrinfo  # type: ignore[assignment]
 
 
 class _CountWarnings(logging.Handler):
