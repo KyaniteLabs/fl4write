@@ -1,13 +1,13 @@
 {
-  "overall_pct": 87.17,
+  "overall_pct": 87.28,
   "security_min_pct": 76.34,
   "security_modules": {
-    "fl4write/analyzer_gates.py": 97.04,
+    "fl4write/analyzer_gates.py": 96.38,
     "fl4write/comorbidity.py": 90.4,
     "fl4write/config_trust.py": 76.34,
     "fl4write/gatekeeper.py": 100.0,
-    "fl4write/http_client.py": 92.56,
-    "fl4write/junit_parse.py": 93.94,
+    "fl4write/http_client.py": 95.87,
+    "fl4write/junit_parse.py": 96.36,
     "fl4write/mergepolicy.py": 94.91,
     "fl4write/scrub.py": 91.0,
     "fl4write/static_checks.py": 93.18,
