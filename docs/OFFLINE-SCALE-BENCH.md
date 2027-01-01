@@ -1,9 +1,10 @@
 # Offline scale benchmark (issue #6, S1–S4)
 
 `tools/offline-scale-bench.py` measures the scale questions in
-`docs/QUALITY-LOOP.md` §5 that can be answered without a model, a forge or a
-credential. It runs the repository's own code on the checked-in configs and on
-seeded fixtures, refuses every socket, and prints one JSON report.
+[`QUALITY-LOOP.md`](QUALITY-LOOP.md) §5 that can be answered without a model, a
+forge or a credential. It runs the repository's own code on the checked-in
+configs and on seeded fixtures, refuses every socket, and prints one JSON
+report.
 
 It is an instrument, not a sign-off. Every timing it prints is bound to the
 host and fixtures that produced it. Nothing it prints is a statement about
@@ -30,8 +31,11 @@ counted (`credential_env_warnings`) and never printed.
 
 ## What it reports
 
-Every number carries one of three labels, the same vocabulary as
-QUALITY-LOOP.md:
+Every number carries a label. `MEASURED` and `UNKNOWN` are two of the five
+labels in [`QUALITY-LOOP.md`](QUALITY-LOOP.md) ("How to read a number");
+`ESTIMATE` and `FIXTURE-LIMIT` are this bench's own, for numbers that
+vocabulary has no label for. Nothing here is `VERIFIED`, and no bar binds on
+any of these labels:
 
 - **MEASURED** — computed by production code on this host just now:
   fleet counts (parsed, unparseable, parked by the write guard), tier counts,
@@ -97,9 +101,8 @@ on exit. `--strict` gates on the on-the-hour S1 bound, both S4 probes and
 zero network attempts; the jittered replay is reported, never gated, until
 someone decides whether it is a defect.
 
-A default run takes about a minute on a 10-core laptop-class host and stays
-inside the runner's pool bound of 4; it does not use a GPU and is not a
-sustained load.
+A default run took 39 s on a 10-core laptop-class host and stays inside the
+runner's pool bound of 4; it does not use a GPU and is not a sustained load.
 
 ## Read a number from it
 

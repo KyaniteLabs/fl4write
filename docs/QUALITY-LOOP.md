@@ -34,7 +34,7 @@ Every number carries one label.
 | Does it raise false alarms on clean code? | `fp_metrics`: `actionable_fp_rate`, `noise_fp_rate`, `law_note_rate` — case level, error records excluded and reported | `--max-actionable-fp 0.4` | replay: actionable 2/9 = 0.222, noise 9/9 (MEASURED 2026-12-31); 2/5 (RECORDED 2026-09-17) | met on the replay, which is a spot check at n = 9 (§4.2) |
 | Does it say how sure it is? | severity precision; confidence ECE, fail-closed | none set | confidence not emitted in the 2026-09-17 run | no data |
 | Offline regression in CI | `tools/ci-replay-ratchet.py` | bidirectional against `tools/ci-replay-baseline.json` | equals baseline (MEASURED) | a pin, not a target (§2) |
-| Does the PR do what was asked? (#64) | none | none | no code, no labels | open |
+| Does the PR do what was asked? (#64) | `fl4write.fidelity`, an offline core ([FIDELITY-WAYFINDER.md](FIDELITY-WAYFINDER.md)); not wired into the review lane | none | 13 synthetic pairs, a regression instrument: miss 1/6, false call 0/10 (MEASURED on the synthetic set); accuracy on real pull requests UNKNOWN | open: no real labelled set |
 
 The thresholds live only as shell constants in `tools/reliability-cadence.sh`,
 which needs a local model. CI's only quality gate is the offline replay. The
@@ -223,8 +223,10 @@ counts are printed beside it.
 ### 4.2 Baselines and staged acceptance
 
 A gate may be set only from a recorded baseline. Without data it fails closed,
-as the confidence gate does. Fidelity's every bar is UNKNOWN: no labelled set
-exists and nothing has been built.
+as the confidence gate does. Fidelity's every bar is UNKNOWN. The offline core
+(`fl4write.fidelity`) is built and runs on a 13-pair synthetic set, which is a
+regression instrument; the real labelled set of §4.4 does not exist, so every
+proposed bar below reads `applicable: false` and nothing is gated.
 
 | Stage | Enters when | Bar (PROPOSED) |
 |---|---|---|
@@ -301,6 +303,11 @@ bar below 0.10.
   a new file version, never an edit.
 - Held-out discipline: opened once per candidate. A change after opening marks
   that candidate's number "tuned on held-out".
+- State (2026-12-31): the file in the tree is a 13-pair SYNTHETIC set, labelled
+  by the author of the rules and not adjudicated. It exercises the rows of §3.5
+  and the abstention rule, and nothing else; its rows carry the diff text
+  rather than the summary fields above. The set this section specifies does not
+  exist.
 
 ## 5. Scale (#6)
 
@@ -316,10 +323,10 @@ budget. Per-repo cycle time: UNKNOWN; no telemetry event carries it.
 
 | ID | Acceptance condition | Kind | Now |
 |---|---|---|---|
-| S1 | For synthetic fleets up to 400 configs, every repo is due within cadence + 1 cycle of its last review; corrupt or missing state classifies WARM with an alert; duplicate configs alert | offline, CI | 12 tests in `tests/test_tiers.py`; the no-starvation bound still to add as a property test |
+| S1 | For synthetic fleets up to 400 configs, every repo is due within cadence + 1 cycle of its last review; corrupt or missing state classifies WARM with an alert; duplicate configs alert | offline, CI | 12 tests in `tests/test_tiers.py`; the no-starvation bound still to add as a property test. `tools/offline-scale-bench.py` replays it offline: 0 violations for 224 scheduled repos at 4× on the hour, 14 warm violations when cycles start up to 300 s late, because `tiers.due` opens each stagger window for one cycle (MEASURED on fixtures; whether cron starts late is UNKNOWN) |
 | S2 | The plan envelope carries `est_cycle_s` (Σ due × p80 cycle seconds ÷ pool; 900 while unknown) and alerts above 3,600 | offline, CI | missing |
-| S3 | One `cycle_repo` telemetry event per repo per cycle with `duration_s`, `findings`, `ok` | offline test | missing; it is the baseline S2 needs |
-| S4 | Eight concurrent emitters leave a telemetry file with exactly eight parseable lines | offline, CI | untested; the pool has four writers plus the runner |
+| S3 | One `cycle_repo` telemetry event per repo per cycle with `duration_s`, `findings`, `ok` | offline test | missing in the runner; it is the baseline S2 needs. The bench emits the event's shape per repo per cycle from a fixture, which is not that baseline |
+| S4 | Eight concurrent emitters leave a telemetry file with exactly eight parseable lines | offline, CI | offline only: `tests/test_offline_scale_bench.py` asserts that eight thread emitters and eight process emitters each leave exactly eight parseable lines, and the bench passes 20 of 20 thread and 5 of 5 process trials on one APFS host (MEASURED, fixture); the runner's own writers are untested, and the pool has four writers plus the runner |
 | S5 | Pool size derives from `concurrency` (config, 1–8) under a per-host ceiling | decision | the cap is a shell constant |
 | L1 | At 2× and 4× the fleet, over 7 days each: p95 from head pushed to review posted ≤ 1 h for hot and ≤ cadence + 1 h otherwise; p95 cycle wall time ≤ 55 min; model error share ≤ 5 % | live | UNKNOWN; needs the model lane |
 
@@ -365,7 +372,7 @@ The quorum review before any fleet enablement is separate and remains required.
 | G4 | Thresholds are shell constants outside CI | open: a `tools/reliability-thresholds.json` and a schema test |
 | G5 | Two instruments are too small to quote: determinism sample 3, planted corpus 3 | open (§4.3 steps 7–8) |
 | G6 | Deterministic static checks are opt-in; most tracked configs do not enable them | decision, then per-config flips |
-| G7 | No multi-writer telemetry test | open (S4) |
+| G7 | No multi-writer telemetry test | open for the runner's own writers (S4); offline, `tests/test_offline_scale_bench.py` covers eight thread and eight process emitters |
 | G8 | Stale status text in the spec header and README | closed |
 | G9 | The standing questions were not written in the tree | closed: this document |
 
@@ -403,3 +410,5 @@ latency, no clean round, no activation and no sign-off is claimed here.
 | JUnit skip rule | `fl4write.junit_parse.parse_junit` on a report with one skipped case |
 | Fleet opt-in counts | `python3 tools/fleet-config-audit.py . --fail-on-leak` |
 | Live recall, false positives, determinism | `tools/reliability-cadence.sh` once the model lane resumes |
+| Fidelity rates on the synthetic set (a regression instrument, not accuracy) | `python3 -m fl4write.fidelity metrics --labels tests/fixtures/fidelity_labels_v1.jsonl --split held_out` |
+| Scale S1–S4 offline (fixture-bound timings) | `python3 tools/offline-scale-bench.py --repo . --strict` |
