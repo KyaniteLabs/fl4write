@@ -107,9 +107,15 @@ def polyglot_cases() -> tuple[list[dict], list[dict]]:
         if not external_available(source):
             continue
         b, a = external_cases(source)
-        kept = {c["id"].rsplit("-", 1)[0] for c in b if (c["repo"], c["fix_commit"], c["planted"]["path"]) not in seen}
+        import hashlib  # noqa: PLC0415
+
+        def _key(c: dict) -> tuple:
+            body = hashlib.sha256(next(iter(c["files"].values())).encode()).hexdigest()
+            return (c["repo"], c["fix_commit"], c["planted"]["path"], body)
+
+        kept = {c["id"].rsplit("-", 1)[0] for c in b if _key(c) not in seen}
         for c in b:
-            seen.add((c["repo"], c["fix_commit"], c["planted"]["path"]))
+            seen.add(_key(c))
         before += [c for c in b if c["id"].rsplit("-", 1)[0] in kept]
         after += [c for c in a if c["id"].rsplit("-", 1)[0] in kept]
     return before, after

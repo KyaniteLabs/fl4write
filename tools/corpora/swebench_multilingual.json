@@ -69,6 +69,7 @@
   "dataset": "SWE-bench/SWE-bench_Multilingual",
   "id": "instance_id",
   "patch": "patch",
+  "rows_sha256": "ef2031306e1d3fa7c0b7b8d94e5cb8af807697a1a7f5a0c9e00ba9eed2f39888",
   "split": "test",
   "title": "problem_statement"
  }

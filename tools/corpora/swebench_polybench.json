@@ -50,6 +50,7 @@
   "id": "instance_id",
   "language": "language",
   "patch": "patch",
+  "rows_sha256": "ac65c57ce6d8c0fe27a4bb2234f74c6528054d36428a9bd189e1cbc130550d7c",
   "split": "test",
   "title": "problem_statement"
  }

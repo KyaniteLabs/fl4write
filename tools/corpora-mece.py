@@ -4,8 +4,8 @@ by language?
 
 Exclusive: every case has exactly one language, taken from the extension of the
 file the fix changed, and it equals the language recorded at build time; no
-case (repository, commit, path) appears twice across sources; no window body is
-shared by two cases; the same code is never both a BEFORE and an AFTER window,
+case (repository, commit, path, BEFORE window) appears twice across sources; no
+window body is shared by two cases; the same code is never both a BEFORE and an AFTER window,
 across sources included.
 
 Collective: every language the builder knows is either covered (cases, sources)
@@ -65,11 +65,13 @@ def check(verbose: bool = True) -> dict:
             if lang == "Other":
                 other[row["path"].rsplit(".", 1)[-1]] += 1
             by_language[lang][source] += 1
-            key = (row.get("repo", ""), row["fix"], row["path"])
-            if key in seen_keys and seen_keys[key] != f"{source}/{cid}":
-                problems.append(f"duplicate case {key}: {seen_keys[key]} and {source}/{cid}")
-            seen_keys[key] = f"{source}/{cid}"
             bw = hashlib.sha256((root / cid / "before.py.txt").read_bytes()).hexdigest()
+            # a case is a WINDOW of a file at a commit: two PRs fixing two things in
+            # one file at one base commit are two cases (different code), not one
+            key = (row.get("repo", ""), row["fix"], row["path"], bw)
+            if key in seen_keys and seen_keys[key] != f"{source}/{cid}":
+                problems.append(f"duplicate case {key[:3]}: {seen_keys[key]} and {source}/{cid}")
+            seen_keys[key] = f"{source}/{cid}"
             aw = hashlib.sha256((root / cid / "after.py.txt").read_bytes()).hexdigest()
             if bw in before_bodies:
                 problems.append(f"shared BEFORE body: {source}/{cid} and {before_bodies[bw]}")

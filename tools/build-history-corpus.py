@@ -554,7 +554,10 @@ def main(argv: list[str] | None = None) -> int:
         corpora = Path(__file__).resolve().parent / "corpora"
         corpora.mkdir(exist_ok=True)
         by_lang = Counter(c.get("language", "Python") for c in body.values())
-        pin = {"source": {k: v for k, v in SOURCES[args.source].items() if k not in ("only", "hf_files", "max_file_mb")},
+        rows_cache = next(iter(args.out.glob(f"{args.source}-rows*.jsonl")), None)
+        rows_sha = hashlib.sha256(rows_cache.read_bytes()).hexdigest() if rows_cache else None
+        pin = {"source": {**{k: v for k, v in SOURCES[args.source].items() if k not in ("only", "hf_files", "max_file_mb")},
+                          **({"rows_sha256": rows_sha} if rows_sha else {})},
                "builder": f"tools/build-history-corpus.py --source {args.source}", "built_cases": len(cases), "digest": digest,
                "by_language": dict(sorted(by_lang.items())), "by_repo": dict(sorted(Counter(c.get("repo", "") for c in body.values()).items())),
                "excluded": dict(Counter(r.split(":")[0].split(" in ")[0] for _, r in excluded))}
