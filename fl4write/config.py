@@ -22,6 +22,8 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .config_law import GuardLaw
+
 # Credential-endpoint trust (Review P1) lives in config_trust.py; re-exported
 # so `from fl4write.config import credential_endpoint_trusted` keeps working.
 from .config_trust import (  # noqa: F401
@@ -604,26 +606,9 @@ class RepoConfig(_StrictModel):
     gatekeeper: bool = True  # nit-filter second pass (fail-open)
     issues_enabled: bool = False  # issues-lane triage (comment-only)
     static_checks: bool = False  # opt-in deterministic MP1-MP9 static checks
-    # project law: exceptions a broad handler must re-raise (named in the MP1 finding, Major).
-    # Empty for a universal reviewer: MP1 is then an advisory Minor.
-    static_guard_exceptions: tuple[str, ...] = ()
-
-    @field_validator("static_guard_exceptions", mode="before")
-    @classmethod
-    def _law_as_tuple(cls, value: object) -> object:
-        return tuple(value) if isinstance(value, (list, tuple)) else value
-
-    @field_validator("static_guard_exceptions")
-    @classmethod
-    def _law_names_real_guards(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        """A guard law names specific exception classes. ``Exception`` or
-        ``BaseException`` would exempt every broad handler from MP1 — a
-        repository's config cannot switch the rule off (audit E)."""
-        broad = {"Exception", "BaseException", "BaseExceptionGroup", "ExceptionGroup"}
-        for name in value:
-            if name.split(".")[-1] in broad or not name.isidentifier() or len(value) > 8:
-                raise ValueError(f"static_guard_exceptions must name specific exception classes (<= 8), got {value!r}")
-        return tuple(value)
+    # project law: exceptions a broad handler must re-raise (MP1, Major); empty for a
+    # universal reviewer — validated by config_law.GuardLaw (no broad names)
+    static_guard_exceptions: GuardLaw = ()
     static_only: bool = False  # deterministic-only mode: zero LLM calls
     comorbidity_sweep: bool = False  # opt-in recursive comorbidity twin-hunting sweep
     bot_login: str = Field(default="fl4write[bot]", min_length=1)  # the account comments post AS; the

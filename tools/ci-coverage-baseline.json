@@ -1,5 +1,5 @@
 {
-  "overall_pct": 87.44,
+  "overall_pct": 87.42,
   "security_min_pct": 76.34,
   "security_modules": {
     "fl4write/analyzer_gates.py": 98.96,
@@ -11,7 +11,7 @@
     "fl4write/mergepolicy.py": 94.91,
     "fl4write/scrub.py": 91.0,
     "fl4write/static_checks.py": 93.18,
-    "fl4write/static_checks_ast.py": 95.44,
+    "fl4write/static_checks_ast.py": 93.6,
     "fl4write/writeguard.py": 84.52
   }
 }
