@@ -191,7 +191,7 @@ def load_fleet(repo_root: Path) -> list[dict[str, Any]]:
             entries.append({"path": path, "file": path.name, "repo": cfg.repo, "github": github,
                             "write_allowed": writeguard.write_allowed(primary.api_base, cfg.repo),
                             "ok": True})
-        except Exception as exc:  # noqa: BLE001 — a bad config is a datum, not a crash
+        except Exception as exc:  # noqa: BLE001 — a bad config is a datum, not a crash  # fl4write: allow-MP1: a benchmark records bad configs
             entries.append({"path": path, "file": path.name, "repo": f"__unparsed__{path.name}",
                             "github": True, "write_allowed": True, "ok": False,
                             "error": type(exc).__name__})
@@ -389,7 +389,7 @@ def make_work(paths: dict[str, Path], scan_texts: list[tuple[str, str]], stats: 
         ok, findings = True, 0
         try:
             load_config(paths[entry["file"].split("#", 1)[0]])
-        except Exception:  # noqa: BLE001 — recorded as a failed cycle below
+        except Exception:  # noqa: BLE001 — recorded as a failed cycle below  # fl4write: allow-MP1: a benchmark records failed cycles
             ok = False
         findings = sum(len(static_checks.scan_text(text, rel)) for text, rel in scan_texts)
         elapsed = time.perf_counter() - t0
@@ -701,7 +701,9 @@ def main(argv: list[str] | None = None) -> int:
         _apply_quick(args)
     report = run(args)
     if args.out:
-        Path(args.out).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp = Path(args.out).with_name(Path(args.out).name + ".tmp")
+        tmp.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, args.out)  # atomic: a half-written report is worse than none
         print(_summary(report))
     else:
         print(json.dumps(report, indent=2, sort_keys=True))

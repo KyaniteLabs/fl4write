@@ -201,7 +201,7 @@ class TestExternalCorporaWhenBuilt:
 
 class TestUnprovenSourcesStayOutOfTheDefectLane:
     def test_an_unproven_source_is_excluded_from_polyglot_and_says_why(self, monkeypatch, tmp_path):
-        """Swift: the fix's own test passes on the parent too (9 of the first 10
+        """Swift: the fix's own test passes on the parent too (10 of the first 10
         sampled), so its cases are fix commits, not proven defects. A source
         whose pin says `defect_lane: unproven` must not inflate the polyglot
         defect lane."""
