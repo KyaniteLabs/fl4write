@@ -1,0 +1,76 @@
+{
+  "adjudicated": false,
+  "counts": {
+    "calibration": 7,
+    "held_out": 6,
+    "inferred": 4,
+    "linked": 9,
+    "multi_pr_groups": 1,
+    "multi_pr_pairs": 2,
+    "rows": 13,
+    "with_dropped_label": 6
+  },
+  "eligibility": "Pairs authored for this file; no repository was sampled. A relabel is a new file version.",
+  "label_vocabulary": "met | partial | dropped | unverifiable | not_claimed (in the group, outside this PR's claimed slice)",
+  "labeled_at": "2026-12-31",
+  "labelers": [
+    "wayfinder-worker"
+  ],
+  "note": "Synthetic, hand-labelled by the rule author. A regression instrument, not evidence of accuracy. The real labelled set of QUALITY-LOOP \u00a74.4 (60 pairs, two labelers, adjudication) is not built.",
+  "rows": [
+    {
+      "id": "lc-01",
+      "sha256": "1028a4fe8f39116fd3eb2f1137658ee575a10514bc2b699c51c1896d5dd3e02c"
+    },
+    {
+      "id": "lc-02",
+      "sha256": "4420a1fe0c934556aff719b09b54cfb860844e39d27cbf7f1e43d9fe22295c48"
+    },
+    {
+      "id": "lp-01",
+      "sha256": "85c59d6022b2a0bbea7f9ad6d35f7c0c6e8ec4d9a19594104004ab6c6a21028e"
+    },
+    {
+      "id": "lp-02",
+      "sha256": "71ef098a169b91d85ead55ffedfd779e2dc4869ab926753d2a9d5f53d94dec07"
+    },
+    {
+      "id": "inf-01",
+      "sha256": "26ff88229a1e4fd2632752712e6414afbf9051b52fc018bdbe09168ad6700a8e"
+    },
+    {
+      "id": "inf-02",
+      "sha256": "f89c893315bf38d3db95200df72e2a14a83b5629f6d9e43b38acd80184a463df"
+    },
+    {
+      "id": "inf-03",
+      "sha256": "fb4929ad4aa4619613fc3dc5a02fb862f709f38f5635f4c056bb41c81405c01d"
+    },
+    {
+      "id": "miss-abst-01",
+      "sha256": "a346bcc8ee0c754dc7f75ec04ddfd4890df039a3adf449fe5eef1fdc6216998a"
+    },
+    {
+      "id": "tr-01",
+      "sha256": "4d43170bf34d33b99c7dcda74e426d3d2b0ce55532569f5cd8048ff561b4dcb7"
+    },
+    {
+      "id": "mp-01",
+      "sha256": "f0a98a9c9a6cbb3215fa1f503539142e452b8f6317c6613fb2e9c7640ea36623"
+    },
+    {
+      "id": "mp-02",
+      "sha256": "5be490e996fa834db2dc79f2dc428dd007a0f751eb5f69d4dbe75a3012668313"
+    },
+    {
+      "id": "lp-03",
+      "sha256": "0a5b38594caa61d42be6a8217261a4fba8d375b4d25ecf7ffce918eddcbb66b8"
+    },
+    {
+      "id": "inf-04",
+      "sha256": "f09765d09bd671bed3ed6d6eeee993f2452b4e6bbf30be486ab4a6b6d12ab52a"
+    }
+  ],
+  "schema": "fl4write.fidelity-labels/v1",
+  "synthetic": true
+}
