@@ -74,6 +74,7 @@ from .reliability_planted import (  # noqa: F401  (planted scoring lives with th
 )
 from .reliability_planted import _group_by_case, _planted_case_counts
 from .reliability_verify import run_shipped_tests, verify_metrics
+from .reliability_history import EXTERNAL_SOURCES  # noqa: F401  (the --corpus choices)
 from .reliability_calibration import (  # noqa: F401  (re-exported: cadence, tests, format_summary)
     SEVERITY_ORDER,
     _caught_counts,
@@ -147,11 +148,15 @@ def _corpus_sets(corpus_name: str) -> tuple[list[dict], list[dict], list[str]]:
 
         defects, cleans = history_cases()
         return defects, cleans, []  # no determinism sample: the lane is opt-in
-    if corpus_name == "swebench":
+    if corpus_name in EXTERNAL_SOURCES:
         from .reliability_history import external_cases  # noqa: PLC0415
 
-        defects, cleans = external_cases("swebench")
+        defects, cleans = external_cases(corpus_name)
         return defects, cleans, []
+    if corpus_name == "polyglot":
+        from .reliability_history import polyglot_cases  # noqa: PLC0415
+
+        return (*polyglot_cases(), [])
     raise ValueError(f"unknown corpus: {corpus_name!r}")
 
 
@@ -646,7 +651,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vote-n", type=int, default=None,
                     help="override config.signature_vote_n (posted-findings "
                     "best-of-N modal; 1 = single-shot)")
-    ap.add_argument("--corpus", choices=("v2", "v3", "all", "history", "swebench"), default="v2",
+    ap.add_argument("--corpus", choices=("v2", "v3", "all", "history", "swebench", "swebench_multilingual", "swebench_polybench", "multi_swe_bench", "polyglot"), default="v2",
                     help="corpus to evaluate (default: v2; history = this repository's own fix commits; "
                          "swebench = real fixes across 12 popular Python repositories, built by "
                          "tools/build-history-corpus.py)")

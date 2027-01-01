@@ -133,24 +133,50 @@ class TestDeterminismLaneIsOptIn:
         assert report["determinism"]["total_runs"] > 0
 
 
-class TestSweBenchWhenBuilt:
-    def test_identity_matches_the_pin(self):
-        pin_path = REPO / "tools" / "corpora" / "swebench.json"
-        if not hist.external_available("swebench"):
-            pytest.skip("SWE-bench corpus not built on this machine (tools/build-history-corpus.py --source swebench)")
-        pin = json.loads(pin_path.read_text(encoding="utf-8"))
+class TestExternalCorporaWhenBuilt:
+    """Every pinned external corpus present on this machine matches its pin and,
+    together with the others, is MECE by language (tools/corpora-mece.py)."""
+
+    def _pins(self) -> dict[str, dict]:
+        pins = {}
+        for pin_path in sorted((REPO / "tools" / "corpora").glob("*.json")):
+            if hist.external_available(pin_path.stem):
+                pins[pin_path.stem] = json.loads(pin_path.read_text(encoding="utf-8"))
+        if not pins:
+            pytest.skip("no external corpus built on this machine (tools/build-history-corpus.py)")
+        return pins
+
+    def test_every_present_corpus_matches_its_pin(self):
+        for source, pin in self._pins().items():
+            before, after = hist.external_cases(source)
+            root = hist.EXTERNAL_ROOT / source
+            data = json.loads((root / "cases.json").read_text(encoding="utf-8"))
+            assert data["digest"] == pin["digest"], f"{source}: corpus rebuilt — update the pin with the reason"
+            assert len(before) == len(after) == pin["built_cases"], source
+            langs = {c["language"] for c in before}
+            assert langs <= set(pin["by_language"]), source
+            assert all(c["language"] != "Other" for c in before), f"{source}: a case with no language"
+
+    def test_swebench_is_the_professional_python_source(self):
+        pins = self._pins()
+        if "swebench" not in pins:
+            pytest.skip("SWE-bench not built")
         before, after = hist.external_cases("swebench")
-        root = hist.EXTERNAL_ROOT / "swebench"
-        data = json.loads((root / "cases.json").read_text(encoding="utf-8"))
+        pin = pins["swebench"]
         expected = {"dataset": "princeton-nlp/SWE-bench", "config": "default", "split": "test", "rows": 2294}
         assert {k: pin["source"].get(k) for k in expected} == expected
-        assert re.fullmatch(r"[0-9a-f]{64}", pin["source"]["rows_sha256"])  # the rows are pinned too
-        assert data["digest"] == pin["digest"], "corpus rebuilt: update the pin with the reason"
-        assert len(before) == len(after) == pin["built_cases"]
-        assert pin["built_cases"] >= 1500, "SWE-bench build lost most of its cases"
+        assert re.fullmatch(r"[0-9a-f]{64}", pin["source"]["rows_sha256"])
+        assert pin["built_cases"] >= 1500
         repos = {c["origin"].split(" ")[1].split("/")[0] for c in before}
-        assert len(repos) >= 10, "expected the 12 SWE-bench repositories"
-        # the same code is never both clean and defective (a later fix touching the
-        # same function would otherwise make an AFTER window a BEFORE window)
-        after_bodies = {hashlib.sha256(next(iter(c["files"].values())).encode()).hexdigest() for c in after}
-        assert not any(hashlib.sha256(next(iter(c["files"].values())).encode()).hexdigest() in after_bodies for c in before)
+        assert len(repos) >= 10
+
+    def test_corpora_are_mece_by_language(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("mece", REPO / "tools" / "corpora-mece.py")
+        mece = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mece)
+        out = mece.check(verbose=False)
+        assert out["problems"] == [], out["problems"][:5]
+        assert out["total"] >= 80  # the in-tree history corpus alone
+        python = out["by_language"].get("Python", {})
+        assert python.get("swebench", 0) >= 1500 or "swebench" not in python

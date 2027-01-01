@@ -597,6 +597,14 @@ class RepoConfig(_StrictModel):
     gatekeeper: bool = True  # nit-filter second pass (fail-open)
     issues_enabled: bool = False  # issues-lane triage (comment-only)
     static_checks: bool = False  # opt-in deterministic MP1-MP9 static checks
+    # project law: exceptions a broad handler must re-raise (named in the MP1 finding, Major).
+    # Empty for a universal reviewer: MP1 is then an advisory Minor.
+    static_guard_exceptions: tuple[str, ...] = ()
+
+    @field_validator("static_guard_exceptions", mode="before")
+    @classmethod
+    def _law_as_tuple(cls, value: object) -> object:
+        return tuple(value) if isinstance(value, (list, tuple)) else value
     static_only: bool = False  # deterministic-only mode: zero LLM calls
     comorbidity_sweep: bool = False  # opt-in recursive comorbidity twin-hunting sweep
     bot_login: str = Field(default="fl4write[bot]", min_length=1)  # the account comments post AS; the

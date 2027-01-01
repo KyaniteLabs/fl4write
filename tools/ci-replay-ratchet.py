@@ -38,6 +38,9 @@ def _eval_config() -> config.RepoConfig:
         },
         "severity_vocab": ["Critical", "Major", "Minor", "Nit"],
         "static_checks": True,
+        # this repository's law, mirrored from fl4write.fl4write.yaml: the v3 clean
+        # counterpart of mp1 is ABOUT these guard exceptions
+        "static_guard_exceptions": ["OutOfBoundsWrite", "TelemetryCustodyError"],
     })
 
 

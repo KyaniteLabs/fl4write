@@ -1,0 +1,56 @@
+{
+ "builder": "tools/build-history-corpus.py --source swebench_polybench",
+ "built_cases": 1435,
+ "by_language": {
+  "Java": 82,
+  "JavaScript": 678,
+  "Python": 134,
+  "TypeScript": 541
+ },
+ "by_repo": {
+  "Significant-Gravitas/AutoGPT": 1,
+  "angular/angular": 2,
+  "apache/dubbo": 22,
+  "apache/rocketmq": 22,
+  "apolloconfig/apollo": 2,
+  "coder/code-server": 4,
+  "google/gson": 15,
+  "google/guava": 1,
+  "huggingface/transformers": 85,
+  "keras-team/keras": 24,
+  "langchain-ai/langchain": 18,
+  "microsoft/vscode": 152,
+  "mrdoob/three.js": 8,
+  "mui/material-ui": 334,
+  "prettier/prettier": 148,
+  "serverless/serverless": 169,
+  "sveltejs/svelte": 397,
+  "tailwindlabs/tailwindcss": 5,
+  "tensorflow/models": 1,
+  "trinodb/trino": 20,
+  "yt-dlp/yt-dlp": 5
+ },
+ "digest": "70a70f98401b531f0ceefb3fee8be7bbeaa8f090c1cd9cf70225bf0ba1a0eb85",
+ "excluded": {
+  "IndentationError": 3,
+  "ValueError": 3,
+  "after body is a before body (same code labelled clean and defective)": 16,
+  "already carried by swebench_multilingual": 3,
+  "fetch HTTPError": 1,
+  "no non-test source file": 2,
+  "same code as microsoft__vscode-109750 (collapsed)": 1,
+  "same code as microsoft__vscode-173456 (collapsed)": 1,
+  "same code as serverless__serverless-7002 (collapsed)": 1,
+  "too large (>160 changed lines)": 106
+ },
+ "source": {
+  "commit": "base_commit",
+  "config": "default",
+  "dataset": "AmazonScience/SWE-PolyBench",
+  "id": "instance_id",
+  "language": "language",
+  "patch": "patch",
+  "split": "test",
+  "title": "problem_statement"
+ }
+}

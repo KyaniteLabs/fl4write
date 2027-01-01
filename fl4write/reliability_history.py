@@ -64,6 +64,9 @@ def _case(root: Path, case_id: str, row: dict, side: str) -> dict:
         "origin": f"history {row.get('repo', '')} {row['fix'][:10]} ({side} window)".replace("  ", " ").replace("history  ", "history "),
         "title": "Historical window",
         "files": files,
+        "repo": row.get("repo", "fl4write"),
+        "fix_commit": row["fix"],
+        "language": row.get("language", "Python"),
     }
     if side == "before":
         case["defect_class"] = "history"
@@ -88,6 +91,28 @@ def _pairs(root: Path, cases: dict) -> tuple[list[dict], list[dict]]:
 def history_cases() -> tuple[list[dict], list[dict]]:
     """The in-tree corpus: (defect cases = BEFORE windows, clean cases = AFTER windows)."""
     return _pairs(ROOT, _load()["cases"])
+
+
+EXTERNAL_SOURCES = ("swebench", "swebench_multilingual", "swebench_polybench", "multi_swe_bench")
+
+
+def polyglot_cases() -> tuple[list[dict], list[dict]]:
+    """Every built external source in priority order, one case per code: a later
+    source's case that repeats an earlier (repository, commit, path) is dropped,
+    so the union is MECE by construction (tools/corpora-mece.py verifies)."""
+    before: list[dict] = []
+    after: list[dict] = []
+    seen: set[tuple] = set()
+    for source in EXTERNAL_SOURCES:
+        if not external_available(source):
+            continue
+        b, a = external_cases(source)
+        kept = {c["id"].rsplit("-", 1)[0] for c in b if (c["repo"], c["fix_commit"], c["planted"]["path"]) not in seen}
+        for c in b:
+            seen.add((c["repo"], c["fix_commit"], c["planted"]["path"]))
+        before += [c for c in b if c["id"].rsplit("-", 1)[0] in kept]
+        after += [c for c in a if c["id"].rsplit("-", 1)[0] in kept]
+    return before, after
 
 
 @lru_cache(maxsize=4)

@@ -1,9 +1,12 @@
 {
  "builder": "tools/build-history-corpus.py --source swebench",
- "built_cases": 1944,
+ "built_cases": 1939,
+ "by_language": {
+  "Python": 1939
+ },
  "by_repo": {
   "astropy/astropy": 76,
-  "django/django": 772,
+  "django/django": 771,
   "matplotlib/matplotlib": 138,
   "mwaskom/seaborn": 16,
   "pallets/flask": 9,
@@ -11,26 +14,32 @@
   "pydata/xarray": 87,
   "pylint-dev/pylint": 51,
   "pytest-dev/pytest": 105,
-  "scikit-learn/scikit-learn": 177,
-  "sphinx-doc/sphinx": 158,
-  "sympy/sympy": 313
+  "scikit-learn/scikit-learn": 176,
+  "sphinx-doc/sphinx": 157,
+  "sympy/sympy": 311
  },
- "digest": "d5340259580c5fd42b06ad6d468207c7f425ab18719e99688076f6d8d331e2c9",
+ "digest": "147dfb1cdd52cd13f6f223eee1410495f787ff05fcd4629a464c435488e9ab9a",
  "excluded": {
   "FileNotFoundError": 1,
   "IndentationError": 89,
   "after body is a before body (same code labelled clean and defective)": 63,
   "fetch HTTPError": 12,
+  "same code as django__django-14140 (collapsed)": 1,
+  "same code as scikit-learn__scikit-learn-13910 (collapsed)": 1,
+  "same code as sphinx-doc__sphinx-8620 (collapsed)": 1,
+  "same code as sympy__sympy-12144 (collapsed)": 1,
+  "same code as sympy__sympy-13185 (collapsed)": 1,
   "too large (>160 changed lines)": 184,
   "window unchanged": 1
  },
  "source": {
+  "commit": "base_commit",
   "config": "default",
   "dataset": "princeton-nlp/SWE-bench",
+  "id": "instance_id",
+  "patch": "patch",
   "rows": 2294,
-  "rows_sha256": "923499babfe44d59ae072f3fae35fb37d8f471550a115ba619f1a294b50870b2",
-  "rows_via": "datasets-server.huggingface.co/rows (length=100 pages)",
-  "split": "test"
- },
- "verified_in_built": 456
+  "split": "test",
+  "title": "problem_statement"
+ }
 }

@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Is the real-defect corpus MECE — mutually exclusive, collectively exhaustive —
+by language?
+
+Exclusive: every case has exactly one language, taken from the extension of the
+file the fix changed, and it equals the language recorded at build time; no
+case (repository, commit, path) appears twice across sources; no window body is
+shared by two cases; the same code is never both a BEFORE and an AFTER window,
+across sources included.
+
+Collective: every language the builder knows is either covered (cases, sources)
+or listed as a gap with the reason; "Other" (an extension outside the table)
+is reported, never hidden.
+
+  python3 tools/corpora-mece.py            # checks every corpus present on this machine
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import importlib.util
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+from fl4write.reliability_history import EXTERNAL_ROOT, ROOT as IN_TREE, _read  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("b", REPO / "tools" / "build-history-corpus.py")
+_b = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_b)
+LANGUAGE_BY_EXT = _b.LANGUAGE_BY_EXT
+KNOWN_LANGUAGES = sorted(set(LANGUAGE_BY_EXT.values()))
+
+
+def corpora() -> dict[str, tuple[Path, dict]]:
+    """source -> (root, cases.json) for every corpus present."""
+    found: dict[str, tuple[Path, dict]] = {}
+    if (IN_TREE / "cases.json").exists():
+        found["history"] = (IN_TREE, _read(IN_TREE))
+    for pin_path in sorted((REPO / "tools" / "corpora").glob("*.json")):
+        source = pin_path.stem
+        root = EXTERNAL_ROOT / source
+        if (root / "cases.json").exists():
+            found[source] = (root, _read(root))
+    return found
+
+
+def check(verbose: bool = True) -> dict:
+    problems: list[str] = []
+    seen_keys: dict[tuple, str] = {}
+    before_bodies: dict[str, str] = {}
+    after_bodies: dict[str, str] = {}
+    by_language: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    other: collections.Counter = collections.Counter()
+    total = 0
+    for source, (root, data) in corpora().items():
+        for cid, row in data["cases"].items():
+            total += 1
+            lang = row.get("language") or ("Python" if source == "history" else _b.language_of(row["path"]))
+            derived = _b.language_of(row["path"])
+            if lang != derived:
+                problems.append(f"{source}/{cid}: recorded language {lang!r} != derived {derived!r}")
+            if lang == "Other":
+                other[row["path"].rsplit(".", 1)[-1]] += 1
+            by_language[lang][source] += 1
+            key = (row.get("repo", ""), row["fix"], row["path"])
+            if key in seen_keys and seen_keys[key] != f"{source}/{cid}":
+                problems.append(f"duplicate case {key}: {seen_keys[key]} and {source}/{cid}")
+            seen_keys[key] = f"{source}/{cid}"
+            bw = hashlib.sha256((root / cid / "before.py.txt").read_bytes()).hexdigest()
+            aw = hashlib.sha256((root / cid / "after.py.txt").read_bytes()).hexdigest()
+            if bw in before_bodies:
+                problems.append(f"shared BEFORE body: {source}/{cid} and {before_bodies[bw]}")
+            if aw in after_bodies:
+                problems.append(f"shared AFTER body: {source}/{cid} and {after_bodies[aw]}")
+            before_bodies[bw] = f"{source}/{cid}"
+            after_bodies[aw] = f"{source}/{cid}"
+        # the same code is never both clean and defective
+        for cid in data["cases"]:
+            aw = hashlib.sha256((root / cid / "after.py.txt").read_bytes()).hexdigest()
+            if aw in before_bodies and not before_bodies[aw].startswith(f"{source}/{cid}"):
+                problems.append(f"{source}/{cid}: AFTER body is a BEFORE body ({before_bodies[aw]})")
+    gaps = [lang for lang in KNOWN_LANGUAGES if lang not in by_language]
+    table = {lang: dict(sources) for lang, sources in sorted(by_language.items(), key=lambda kv: -sum(kv[1].values()))}
+    if verbose:
+        print(f"MECE check over {total} cases in {len(corpora())} corpora")
+        print(f"  {'language':12s} {'cases':>6s}  sources")
+        for lang, sources in table.items():
+            print(f"  {lang:12s} {sum(sources.values()):6d}  {sources}")
+        if other:
+            print(f"  {'Other':12s} {sum(other.values()):6d}  by extension {dict(other)}")
+        print(f"  gaps (known languages with no case): {gaps or 'none'}")
+        print(f"  problems: {len(problems)}")
+        for p in problems[:20]:
+            print("   ", p)
+    return {"total": total, "by_language": table, "other": dict(other), "gaps": gaps, "problems": problems}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--allow-gaps", action="store_true", help="exit 0 even when known languages have no case")
+    args = ap.parse_args(argv)
+    out = check()
+    if out["problems"]:
+        return 1
+    return 0 if (args.allow_gaps or not out["gaps"]) else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

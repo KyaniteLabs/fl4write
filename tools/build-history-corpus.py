@@ -25,11 +25,16 @@ import argparse
 import ast
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -39,6 +44,57 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fl4write import static_checks  # noqa: E402
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
+# A corpus is MECE by language: every case has exactly one, from the extension
+# of the file the fix changed; every source language is listed; "Other" is
+# reported, never hidden.
+LANGUAGE_BY_EXT = {".py": "Python", ".java": "Java", ".go": "Go", ".rs": "Rust", ".kt": "Kotlin", ".kts": "Kotlin",
+                   ".swift": "Swift", ".c": "C", ".h": "C", ".cc": "C++", ".cpp": "C++", ".cxx": "C++", ".hpp": "C++",
+                   ".hh": "C++", ".ts": "TypeScript", ".tsx": "TypeScript", ".js": "JavaScript", ".jsx": "JavaScript",
+                   ".mjs": "JavaScript", ".cjs": "JavaScript", ".php": "PHP", ".rb": "Ruby", ".cs": "C#", ".scala": "Scala"}
+# test paths per language family (a fix's test files are never the reviewed file)
+_TEST_PATH_RE = re.compile(r"(^|/)(tests?|testing|spec|specs|__tests__|testdata|test_fixtures)/"
+                           r"|(^|/)test_[^/]*\.py$|_test\.py$|conftest\.py$"
+                           r"|_test\.go$|_test\.rs$|_test\.c(pp|c)?$|_test\.cc$|Test\.c(pp|c)?$"
+                           r"|(^|/)[A-Z][A-Za-z0-9]*(Test|Tests|IT|TestCase)\.java$|Tests?\.kt$"
+                           r"|\.(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$|Test\.php$|_test\.php$"
+                           r"|_spec\.rb$|_test\.rb$|Tests?\.swift$|Test\.cs$", re.I)
+
+
+def language_of(path: str) -> str:
+    name = path.rsplit("/", 1)[-1]
+    if "." not in name:
+        return "Other"
+    return LANGUAGE_BY_EXT.get("." + name.rsplit(".", 1)[-1].lower(), "Other")
+
+
+def is_source_path(path: str) -> bool:
+    """A known source language and not a test file (the per-language rules above)."""
+    return language_of(path) != "Other" and not _TEST_PATH_RE.search(path)
+
+
+def line_window(src_text: str, changed: list[int]) -> tuple[int, int]:
+    """Non-Python windows are line neighbourhoods: the changed lines with 40
+    lines of context on each side, capped at MAX_WINDOW. (Only Python gets
+    syntactic windows; a parser per language is the follow-up.)"""
+    n = len(src_text.splitlines())
+    lo, hi = max(1, min(changed) - 40), min(n, max(changed) + 40)
+    if hi - lo > MAX_WINDOW:
+        c = min(max(min(changed), MAX_WINDOW // 2 + 1), max(n - MAX_WINDOW // 2, 1))
+        lo, hi = c - MAX_WINDOW // 2, c + MAX_WINDOW // 2
+    return lo, min(hi, n)
+
+
+SOURCES: dict[str, dict] = {
+    "swebench": {"dataset": "princeton-nlp/SWE-bench", "config": "default", "split": "test", "rows": 2294,
+                 "id": "instance_id", "patch": "patch", "commit": "base_commit", "title": "problem_statement"},
+    "swebench_multilingual": {"dataset": "SWE-bench/SWE-bench_Multilingual", "config": "default", "split": "test",
+                              "id": "instance_id", "patch": "patch", "commit": "base_commit", "title": "problem_statement"},
+    "swebench_polybench": {"dataset": "AmazonScience/SWE-PolyBench", "config": "default", "split": "test",
+                           "id": "instance_id", "patch": "patch", "commit": "base_commit", "title": "problem_statement",
+                           "language": "language", "only": ("task_category", "Bug Fix")},
+    "multi_swe_bench": {"hf_files": "ByteDance-Seed/Multi-SWE-bench", "id": "instance_id", "patch": "fix_patch",
+                        "commit": ("base", "sha"), "title": "title", "max_file_mb": 50},
+}
 # personal identifiers only; private hosts and IPs are the in-tree MP9 check's job (static_checks)
 HOST_RE = re.compile(r"@gmail|@kyanite|simongonzalez" + r"decruz|\.ts\.net", re.I)
 STOP = set("fix fixe fixed fixes crash crashes wrong properly instead without after before which their these those about against between through during above below other every either neither always never into onto over under from with that this when where while have has been having were will would should could also more most less least very much many such than then them they there here just only still already once both each any all some none nothing when does doesn don didn issue python errorbug failing fails fail raised raises raise expected actual using used use would could should".split())
@@ -123,16 +179,37 @@ def split_patch(patch: str) -> dict[str, str]:
     return out
 
 
-def is_source_path(path: str) -> bool:
-    return path.endswith(".py") and not re.search(r"(^|/)(tests?|testing|benchmarks?)/|(^|/)test_[^/]*\.py$|_test\.py$|conftest\.py$", path)
+def atomic_write(path: Path, text: str) -> None:
+    """MP5: manifests are written through a temporary file and renamed."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
 
 
-def fetch(url: str) -> str:
-    from fl4write import http_client  # noqa: PLC0415  (no-redirect, no-proxy opener: MP2)
+def fetch(url: str, retries: int = 4) -> str:
+    """GET with retry/backoff (datasets-server rate-limits at 429) and, for the
+    Hugging Face file CDN, redirects followed ONLY to https hosts under
+    huggingface.co / hf.co — explicit hops, never the product's model route."""
+    from fl4write import http_client  # noqa: PLC0415  (no-proxy opener)
 
-    req = urllib.request.Request(url, headers={"User-Agent": "fl4write-corpus-builder"})
-    with http_client.urlopen(req, timeout=60) as r:
-        return r.read().decode("utf-8", errors="replace")
+    req_headers = {"User-Agent": "fl4write-corpus-builder"}
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers=req_headers)
+        try:
+            with http_client.urlopen(req, timeout=120) as r:
+                return r.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 502, 503) and attempt < retries - 1:
+                time.sleep(15 * (attempt + 1))
+                continue
+            if exc.code in (301, 302, 303, 307, 308) and "huggingface.co" in url:
+                hop = urllib.parse.urljoin(url, exc.headers.get("Location", ""))
+                host = urllib.parse.urlparse(hop).hostname or ""
+                if hop.startswith("https://") and (host == "huggingface.co" or host.endswith(".huggingface.co") or host.endswith(".hf.co")):
+                    url = hop
+                    continue
+            raise
+    raise OSError(f"fetch failed after {retries} attempts: {url[:80]}")
 
 
 def apply_patch(path: str, before: str, sub_patch: str) -> str:
@@ -160,14 +237,17 @@ def build_case(spec: dict) -> tuple[dict | None, str | None]:
         if not before.strip() or not after.strip():
             return None, "empty side"
         b_lines, a_lines = ranges(sub, "old"), ranges(sub, "new")
-        b0, b1 = window(before, b_lines)
-        a0, a1 = window(after, a_lines)
+        language = language_of(spec["path"])
+        win = window if language == "Python" else line_window
+        b0, b1 = win(before, b_lines)
+        a0, a1 = win(after, a_lines)
         bw = textwrap.dedent("\n".join(before.splitlines()[b0 - 1:b1])) + "\n"
         aw = textwrap.dedent("\n".join(after.splitlines()[a0 - 1:a1])) + "\n"
         if bw == aw:
             return None, "window unchanged"
-        for w in (bw, aw):  # a window that is not a parseable module is a broken window
-            ast.parse(w)
+        if language == "Python":
+            for w in (bw, aw):  # a window that is not a parseable module is a broken window
+                ast.parse(w)
         for side, w in (("before", bw), ("after", aw)):
             if leaky(w, spec["path"]):
                 return None, f"credential/host material in {side}"
@@ -176,6 +256,7 @@ def build_case(spec: dict) -> tuple[dict | None, str | None]:
         if not bl:
             return None, "changed lines outside window"
         return {"id": spec["id"], "fix": spec.get("fix", ""), "repo": spec.get("repo", ""), "path": spec["path"],
+                "language": language,
                 "before_lines": bl, "after_lines": al, "mechanism_words": words(spec.get("title", "")),
                 "before_window": [b0, b1], "after_window": [a0, a1], "verified": bool(spec.get("verified")),
                 "before_text": bw, "after_text": aw}, None
@@ -209,10 +290,90 @@ def load_swebench() -> list[dict]:
     return rows
 
 
+def load_rows(source: str) -> list[dict]:
+    """Every row of a datasets-server source (paged), or every JSONL row of a
+    per-language-directory source (files above max_file_mb are skipped: a 750 MB
+    single-repo file is not a corpus, it is an outlier)."""
+    spec = SOURCES[source]
+    if "dataset" in spec:
+        rows, offset = [], 0
+        while True:
+            page = json.loads(fetch(f"https://datasets-server.huggingface.co/rows?dataset={spec['dataset']}"
+                                    f"&config={spec['config']}&split={spec['split']}&offset={offset}&length=100"))
+            got = page.get("rows", [])
+            rows += [r["row"] for r in got]
+            if len(got) < 100:
+                break
+            offset += 100
+        return rows
+    hf = spec["hf_files"]
+    tree = json.loads(fetch(f"https://huggingface.co/api/datasets/{hf}/tree/main"))
+    rows = []
+    for top in tree:
+        sub = top.get("path", "")
+        if sub.startswith(".") or "." in sub.split("/")[-1:]:
+            continue
+        try:
+            files = json.loads(fetch(f"https://huggingface.co/api/datasets/{hf}/tree/main/{sub}"))
+        except OSError:
+            continue
+        for f in files:
+            if not f.get("path", "").endswith(".jsonl") or f.get("size", 0) > spec["max_file_mb"] * 1_000_000:
+                continue
+            text = fetch(f"https://huggingface.co/datasets/{hf}/resolve/main/{f['path']}")
+            rows += [dict(json.loads(ln), _language_dir=sub) for ln in text.splitlines() if ln.strip()]
+    return rows
+
+
+def _dig(row: dict, path) -> object:
+    if isinstance(path, tuple):
+        cur: object = row
+        for key in path:
+            cur = (cur or {}).get(key) if isinstance(cur, dict) else None
+        return cur
+    return row.get(path)
+
+
+def specs_from_rows(rows: list[dict], source: str) -> tuple[list[dict], list[tuple[str, str]]]:
+    spec = SOURCES[source]
+    specs, excluded = [], []
+    for r in rows:
+        if "only" in spec and r.get(spec["only"][0]) != spec["only"][1]:
+            continue  # not a defect fix (feature, refactoring, testing): out of a defect corpus by rule
+        patch = _dig(r, spec["patch"]) or ""
+        files = {p: d for p, d in split_patch(patch).items() if is_source_path(p)}
+        if not files:
+            excluded.append((str(r.get(spec["id"])), "no non-test source file in patch"))
+            continue
+        path = max(files, key=lambda p: len(ranges(files[p], "old")) + len(ranges(files[p], "new")))
+        if "Binary files" in files[path] or not ranges(files[path], "old"):
+            excluded.append((str(r.get(spec["id"])), "binary patch or no hunk"))
+            continue
+        churn = len(ranges(files[path], "old")) + len(ranges(files[path], "new"))
+        if churn > 160:
+            excluded.append((str(r.get(spec["id"])), "too large (>160 changed lines)"))
+            continue
+        repo = r["repo"] if "/" in str(r.get("repo", "")) else f"{r.get('org', '')}/{r.get('repo', '')}"
+        commit = str(_dig(r, spec["commit"]) or "")
+        case_id = str(r.get(spec["id"]) or f"{r.get('org', '')}__{r.get('repo', '')}-{r.get('number', '')}")
+        if case_id.endswith("-") or case_id in ("", "None"):
+            excluded.append((case_id, "no instance id"))
+            continue
+        specs.append({"id": case_id, "repo": repo, "fix": commit, "path": path, "sub_patch": files[path],
+                      "url": f"https://raw.githubusercontent.com/{repo}/{commit}/{path}",
+                      "title": (str(_dig(r, spec["title"]) or "").strip().splitlines() or [""])[0],
+                      "verified": False, "declared_language": r.get("language") or r.get("_language_dir")})
+    return specs, excluded
+
+
+def _is_python_source_path(path: str) -> bool:
+    return path.endswith(".py") and not re.search(r"(^|/)(tests?|testing|benchmarks?)/|(^|/)test_[^/]*\.py$|_test\.py$|conftest\.py$", path)
+
+
 def specs_from_swebench(rows: list[dict]) -> tuple[list[dict], list[tuple[str, str]]]:
     specs, excluded = [], []
     for r in rows:
-        files = {p: d for p, d in split_patch(r["patch"]).items() if is_source_path(p)}
+        files = {p: d for p, d in split_patch(r["patch"]).items() if _is_python_source_path(p)}
         if not files:
             excluded.append((r["instance_id"], "no non-test .py file in patch"))
             continue
@@ -242,7 +403,7 @@ def fetch_before(spec: dict) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--source", choices=("swebench", "fl4write"), required=True)
+    ap.add_argument("--source", choices=("swebench", "swebench_multilingual", "swebench_polybench", "multi_swe_bench", "fl4write"), required=True)
     ap.add_argument("--out", type=Path, required=True, help="corpus output directory")
     ap.add_argument("--limit", type=int, default=None, help="build only the first N specs (smoke)")
     ap.add_argument("--workers", type=int, default=8)
@@ -252,20 +413,28 @@ def main(argv: list[str] | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     for old in out.iterdir():
         if old.is_dir():
-            import shutil
             shutil.rmtree(old)
     excluded: list[tuple[str, str]] = []
-    if args.source == "swebench":
-        if args.rows_cache and args.rows_cache.exists():
-            rows = [json.loads(ln) for ln in args.rows_cache.read_text().splitlines() if ln.strip()]
+    if args.source == "swebench" or args.source in SOURCES:
+        if args.source == "swebench":
+            if args.rows_cache and args.rows_cache.exists():
+                rows = [json.loads(ln) for ln in args.rows_cache.read_text().splitlines() if ln.strip()]
+            else:
+                rows = load_swebench()
+                if args.rows_cache:
+                    args.rows_cache.parent.mkdir(parents=True, exist_ok=True)
+                    args.rows_cache.write_text("\n".join(json.dumps(r) for r in rows))
+            specs, ex = specs_from_swebench(rows)
         else:
-            rows = load_swebench()
-            if args.rows_cache:
-                args.rows_cache.parent.mkdir(parents=True, exist_ok=True)
-                args.rows_cache.write_text("\n".join(json.dumps(r) for r in rows))
-        specs, ex = specs_from_swebench(rows)
+            cache = args.out / f"{args.source}-rows.jsonl"
+            if cache.exists():
+                rows = [json.loads(ln) for ln in cache.read_text().splitlines() if ln.strip()]
+            else:
+                rows = load_rows(args.source)
+                cache.write_text("\n".join(json.dumps(r) for r in rows))
+            specs, ex = specs_from_rows(rows, args.source)
         excluded += ex
-        print(f"rows {len(rows)} (verified {sum(1 for r in rows if r.get('verified'))}) -> specs {len(specs)}", flush=True)
+        print(f"rows {len(rows)} -> specs {len(specs)}", flush=True)
         if args.limit:
             specs = specs[: args.limit]
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -293,7 +462,6 @@ def main(argv: list[str] | None = None) -> int:
         out.mkdir(parents=True, exist_ok=True)
         for old in out.iterdir():
             if old.is_dir():
-                import shutil
                 shutil.rmtree(old)
         log = subprocess.run(["git", "log", "origin/main", "--format=%H%x09%P%x09%s", "--no-merges"],
                              capture_output=True, text=True, check=True).stdout.splitlines()
@@ -332,6 +500,40 @@ def main(argv: list[str] | None = None) -> int:
             (d / "after.py.txt").write_text(case.pop("after_text"))
             case["tests"] = spec["tests"]
             cases[case["id"]] = case
+    # MECE within a source: the same code is ONE case. Two fixes at the same
+    # base state of the same function (two issues, one body) collapse into the
+    # case with the larger fix; the others are recorded as its aliases.
+    by_body: dict[tuple[str, str], str] = {}
+    for cid in sorted(cases):
+        key = (cases[cid]["path"], hashlib.sha256((out / cid / "before.py.txt").read_bytes()).hexdigest())
+        if key not in by_body:
+            by_body[key] = cid
+            continue
+        keep, drop = by_body[key], cid
+        if sum(len(cases[drop]["before_lines"]) for _ in [0]) > len(cases[keep]["before_lines"]):
+            keep, drop = drop, keep
+            by_body[key] = keep
+        cases[keep].setdefault("aliases", []).append(drop)
+        excluded.append((drop, f"same code as {keep} (collapsed)"))
+        cases.pop(drop)
+        shutil.rmtree(out / drop)
+    # MECE across sources built into the same root: a case already carried by an
+    # earlier source (same repository, commit and path, or the same BEFORE body)
+    # is not built twice.
+    for other in sorted(args.out.parent.glob("*/cases.json")) + sorted(args.out.glob("*/cases.json")):
+        if other.resolve() == (out / "cases.json").resolve():
+            continue
+        prior = json.loads(other.read_text())["cases"]
+        prior_keys = {(c.get("repo", ""), c["fix"], c["path"]) for c in prior.values()}
+        prior_bodies = {hashlib.sha256((other.parent / cid / "before.py.txt").read_bytes()).hexdigest()
+                        for cid in prior if (other.parent / cid / "before.py.txt").exists()}
+        for cid in sorted(cases):
+            c = cases[cid]
+            body = hashlib.sha256((out / cid / "before.py.txt").read_bytes()).hexdigest()
+            if (c.get("repo", ""), c["fix"], c["path"]) in prior_keys or body in prior_bodies:
+                excluded.append((cid, f"already carried by {other.parent.name}"))
+                cases.pop(cid)
+                shutil.rmtree(out / cid)
     # the same code must never be both clean and defective: an AFTER window whose
     # body is some case's BEFORE window (a later fix touched the same function)
     # is dropped — a finding there would be a false positive for one case and a
@@ -342,15 +544,22 @@ def main(argv: list[str] | None = None) -> int:
     for cid in crossed:
         excluded.append((cid, "after body is a before body (same code labelled clean and defective)"))
         cases.pop(cid)
-        import shutil
         shutil.rmtree(out / cid)
     body = {k: {kk: vv for kk, vv in v.items()} for k, v in cases.items()}
     digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
-    json.dump({"schema": "fl4write.reliability-corpus-history/v1", "source": args.source, "digest": digest,
-               "cases": body, "excluded": [{"id": i, "reason": r} for i, r in excluded]},
-              (out / "cases.json").open("w"), indent=1, sort_keys=True)
-    if args.source == "swebench":
-        (Path(__file__).resolve().parent / "corpora").mkdir(exist_ok=True)
+    atomic_write(out / "cases.json", json.dumps(
+        {"schema": "fl4write.reliability-corpus-history/v1", "source": args.source, "digest": digest,
+         "cases": body, "excluded": [{"id": i, "reason": r} for i, r in excluded]}, indent=1, sort_keys=True))
+    if args.source in SOURCES:
+        corpora = Path(__file__).resolve().parent / "corpora"
+        corpora.mkdir(exist_ok=True)
+        by_lang = Counter(c.get("language", "Python") for c in body.values())
+        pin = {"source": {k: v for k, v in SOURCES[args.source].items() if k not in ("only", "hf_files", "max_file_mb")},
+               "builder": f"tools/build-history-corpus.py --source {args.source}", "built_cases": len(cases), "digest": digest,
+               "by_language": dict(sorted(by_lang.items())), "by_repo": dict(sorted(Counter(c.get("repo", "") for c in body.values()).items())),
+               "excluded": dict(Counter(r.split(":")[0].split(" in ")[0] for _, r in excluded))}
+        atomic_write(corpora / f"{args.source}.json", json.dumps(pin, indent=1, sort_keys=True) + "\n")
+        print(f"pinned tools/corpora/{args.source}.json: by_language {pin['by_language']}")
     print(f"built {len(cases)} cases, excluded {len(excluded)}; digest {digest[:16]}; reasons: {dict(Counter(r.split(':')[0].split(' in ')[0] for _, r in excluded))}")
     return 0
 

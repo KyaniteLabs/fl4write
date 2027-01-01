@@ -71,9 +71,9 @@ def _diff_fallback_lines(chunk: str) -> tuple[str, set[int], list[tuple[int, lis
     return "\n".join(out_lines), added, hunks
 
 
-def _scan_fallback(chunk: str, path: str) -> tuple[list[StaticFinding], set[int]]:
+def _scan_fallback(chunk: str, path: str, guard_exceptions: tuple[str, ...] = ()) -> tuple[list[StaticFinding], set[int]]:
     content, added, hunks = _diff_fallback_lines(chunk)
-    hits = static_checks.scan_text(content, path)
+    hits = static_checks.scan_text(content, path, guard_exceptions=guard_exceptions)
     if not path.endswith(".py"):
         return hits, added
     try:
@@ -84,7 +84,7 @@ def _scan_fallback(chunk: str, path: str) -> tuple[list[StaticFinding], set[int]
     seen = {(h.pattern_id, h.path, h.line, h.message) for h in hits}
     for start_line, hlines in hunks:
         dedented = textwrap.dedent("\n".join(hlines))
-        for sf in static_checks.scan_text(dedented, path):
+        for sf in static_checks.scan_text(dedented, path, guard_exceptions=guard_exceptions):
             if sf.pattern_id == "MP9":
                 continue
             shifted = replace(sf, line=start_line + sf.line - 1)
@@ -111,6 +111,8 @@ def scan_diff(
     whole_file: bool = False,
 ) -> list[Finding]:
     """Scan changed files in a unified diff for MP1-MP9 findings."""
+    guard_exc = tuple(getattr(config, "static_guard_exceptions", ()) or ())
+
     from .analyzer import _diff_line_spans  # noqa: PLC0415
     from .diff_texts import _diff_path_texts  # noqa: PLC0415
 
@@ -124,9 +126,9 @@ def scan_diff(
             continue
         loaded = file_loader(path) if file_loader is not None else None
         if loaded is not None:
-            hits, allowed_lines = static_checks.scan_text(loaded, path), None
+            hits, allowed_lines = static_checks.scan_text(loaded, path, guard_exceptions=guard_exc), None
         else:
-            hits, allowed_lines = _scan_fallback(chunk, path)
+            hits, allowed_lines = _scan_fallback(chunk, path, guard_exc)
         for sf in hits:
             if not whole_file:
                 in_span = any(lo <= sf.line <= hi for lo, hi in spans.get(path, []))
@@ -163,6 +165,7 @@ def run_comorbidity_audit(
     *,
     include_tests_code: bool = False,
     max_rounds: int = 4,
+    guard_exceptions: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Run recursive twin-hunting rounds until no new metapatterns or findings emerge."""
     resolved = Path(root).resolve()
@@ -171,7 +174,7 @@ def run_comorbidity_audit(
     rounds_run = 0
     for round_no in range(1, max(1, max_rounds) + 1):
         rounds_run = round_no
-        batch = scan_repo(resolved, include_tests_code=include_tests_code, patterns=active)
+        batch = scan_repo(resolved, include_tests_code=include_tests_code, patterns=active, guard_exceptions=guard_exceptions)
         added = 0
         triggered: set[str] = set()
         for item in batch:
@@ -241,6 +244,23 @@ def to_sarif(scorecard: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _repo_law(repo_dir: Path) -> tuple[str, ...]:
+    """The audited repository's own law: ``static_guard_exceptions`` from any
+    ``fl4write*.yaml`` at its root (yaml only — no env expansion, no forge). A
+    repository without one is audited under the universal rule."""
+    import yaml  # noqa: PLC0415
+
+    for cfg_path in sorted(repo_dir.glob("fl4write*.yaml")):
+        try:
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError):
+            continue
+        law = data.get("static_guard_exceptions") if isinstance(data, dict) else None
+        if isinstance(law, (list, tuple)) and law:
+            return tuple(str(x) for x in law)
+    return ()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run recursive MP1-MP9 comorbidity audit.")
     parser.add_argument("repo_dir", type=Path, help="Directory to audit")
@@ -257,7 +277,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.repo_dir.exists():
         print(f"comorbidity error: directory not found: {args.repo_dir}", file=sys.stderr)
         return 2
-    scorecard = run_comorbidity_audit(args.repo_dir, include_tests_code=args.include_tests)
+    scorecard = run_comorbidity_audit(args.repo_dir, include_tests_code=args.include_tests,
+                                      guard_exceptions=_repo_law(args.repo_dir))
     fmt = "json" if args.json else args.format
     if fmt == "sarif":
         print(json.dumps(to_sarif(scorecard), indent=2, sort_keys=True))

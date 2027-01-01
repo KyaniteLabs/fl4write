@@ -449,3 +449,35 @@ class TestFrozenReplay:
         for key in ("replay_recall_planted_actionable", "replay_recall_planted_actionable_model"):
             assert key in mod.compare_replay(measured, measured) or True
         assert mod.compare_replay(measured, measured) == []
+
+
+class TestUniversalNotOverfit:
+    """MP1 names the project's guard exceptions only when the project configures
+    them; a universal reviewer has none and gets an advisory instead."""
+
+    SRC = ("import logging\n\n\ndef f():\n    try:\n        return 1\n"
+           "    except Exception as exc:\n        logging.debug('x %s', exc)\n        return None\n")
+
+    def test_with_a_configured_law_the_finding_is_major_and_names_it(self):
+        from fl4write import static_checks
+
+        hits = [h for h in static_checks.scan_text(self.SRC, "m.py",
+                                                    guard_exceptions=("OutOfBoundsWrite", "TelemetryCustodyError")) if h.pattern_id == "MP1"]
+        assert [(h.severity, h.message) for h in hits] == [("Major", "broad/bare except omits OutOfBoundsWrite/TelemetryCustodyError re-raise")]
+
+    def test_without_a_law_the_finding_is_advisory_and_names_no_project(self):
+        from fl4write import static_checks
+
+        hits = [h for h in static_checks.scan_text(self.SRC, "m.py") if h.pattern_id == "MP1"]
+        assert [(h.severity, h.message) for h in hits] == [("Minor", "broad/bare except logs or continues without re-raising (silent-failure risk)")]
+
+    def test_the_package_carries_no_project_law_and_this_repo_configures_its_own(self):
+        import re
+        from pathlib import Path
+        from fl4write import config as cfg
+
+        assert cfg.RepoConfig.model_fields["static_guard_exceptions"].default == ()
+        pkg = Path(cfg.__file__).parent
+        assert not re.search(r"OutOfBoundsWrite|TelemetryCustodyError", (pkg / "static_checks_ast.py").read_text())
+        repo_yaml = (pkg.parent / "fl4write.fl4write.yaml").read_text()
+        assert "static_guard_exceptions: [OutOfBoundsWrite, TelemetryCustodyError]" in repo_yaml

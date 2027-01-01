@@ -48,8 +48,8 @@
   "before_failed": 1
  },
  "hist-34796bf19e": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  },
@@ -84,8 +84,8 @@
   "before_failed": 1
  },
  "hist-47ea58c2cf": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  },
@@ -102,10 +102,10 @@
   "before_failed": 1
  },
  "hist-583653a15c": {
-  "after": "fail",
-  "after_failed": 1,
-  "before": "fail",
-  "before_failed": 1
+  "after": "pass",
+  "after_failed": 0,
+  "before": "pass",
+  "before_failed": 0
  },
  "hist-60f2b7354f": {
   "after": "fail",
@@ -132,8 +132,8 @@
   "before_failed": 1
  },
  "hist-6820374967": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  },
@@ -240,8 +240,8 @@
   "before_failed": 1
  },
  "hist-9f47cd84c0": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  },
@@ -264,14 +264,14 @@
   "before_failed": 1
  },
  "hist-a5637818a1": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  },
  "hist-a56dbd5dac": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  },
@@ -318,8 +318,8 @@
   "before_failed": 1
  },
  "hist-c0b514c8bc": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  },
@@ -432,8 +432,8 @@
   "before_failed": 1
  },
  "hist-dc50689a03": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  },
@@ -444,8 +444,8 @@
   "before_failed": 1
  },
  "hist-e26fe69dee": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  },
@@ -486,8 +486,8 @@
   "before_failed": 1
  },
  "hist-f762415891": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  },
@@ -498,8 +498,8 @@
   "before_failed": 1
  },
  "hist-ff2e580211": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  },
@@ -510,8 +510,8 @@
   "before_failed": 1
  },
  "hist-fffa2fc4d1": {
-  "after": "fail",
-  "after_failed": 1,
+  "after": "pass",
+  "after_failed": 0,
   "before": "fail",
   "before_failed": 1
  }

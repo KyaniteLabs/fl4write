@@ -8,7 +8,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 _STATEFUL_NAME_RE = re.compile(r"(?:json|state|receipt|artifact|cert|ledger|pending)", re.IGNORECASE)
-_GUARD_EXCEPTIONS = ("OutOfBoundsWrite", "TelemetryCustodyError")
 _BROAD_EXC_NAMES = frozenset({"Exception", "BaseException"})
 _NOQA_BLE_RE = re.compile(r"#\s*noqa:\s*[^#\n]*BLE001\s*(?:—|--|-|:)\s*\S", re.IGNORECASE)
 _XML_DANGEROUS = frozenset({
@@ -47,6 +46,9 @@ class AstContext:
     aliases: dict[str, str]
     is_suppressed: Callable[[list[str], int, str], bool]
     finding_cls: type
+    # project-specific exceptions a broad handler must re-raise (a repo law, from
+    # config). A universal reviewer has none: the finding is then advisory.
+    guard_exceptions: tuple[str, ...] = ()
 
 
 def attr_chain(node: ast.AST | None) -> str:
@@ -132,7 +134,12 @@ def check_mp1(ctx: AstContext) -> list:
     for node in ast.walk(ctx.tree):
         if not isinstance(node, ast.Try):
             continue
-        guards_preserved = any(_name_in_expr(h.type, _GUARD_EXCEPTIONS) for h in node.handlers)
+        guards = ctx.guard_exceptions
+        guards_preserved = bool(guards) and any(_name_in_expr(h.type, guards) for h in node.handlers)
+        # a universal reading: a try that re-raises in ANY handler already
+        # distinguishes what must propagate from what it degrades on — the broad
+        # handler is then a deliberate fallback, not a silent failure
+        any_propagates = any(_has_raise(h.body) for h in node.handlers)
         for h in node.handlers:
             if not _is_broad_handler(h, ctx.aliases) or ctx.is_suppressed(ctx.lines, h.lineno, "MP1"):
                 continue
@@ -144,11 +151,20 @@ def check_mp1(ctx: AstContext) -> list:
                     ctx.sym_map.get(h.lineno, ""),
                 ))
             elif not guards_preserved and not _has_raise(h.body) and not _NOQA_BLE_RE.search(line_text):
-                out.append(ctx.finding_cls(
-                    "MP1", "Major", ctx.rel, h.lineno,
-                    "broad/bare except omits OutOfBoundsWrite/TelemetryCustodyError re-raise",
-                    ctx.sym_map.get(h.lineno, ""),
-                ))
+                if not guards and any_propagates:
+                    continue
+                if guards:
+                    out.append(ctx.finding_cls(
+                        "MP1", "Major", ctx.rel, h.lineno,
+                        "broad/bare except omits " + "/".join(guards) + " re-raise",
+                        ctx.sym_map.get(h.lineno, ""),
+                    ))
+                else:
+                    out.append(ctx.finding_cls(
+                        "MP1", "Minor", ctx.rel, h.lineno,
+                        "broad/bare except logs or continues without re-raising (silent-failure risk)",
+                        ctx.sym_map.get(h.lineno, ""),
+                    ))
     return out
 
 

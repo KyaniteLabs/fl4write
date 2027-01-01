@@ -165,7 +165,8 @@ def _symbol_map(tree: ast.AST) -> dict[int, str]:
     return mapping
 
 
-def scan_text(text: str, rel_path: str, *, code_checks: bool = True) -> list[StaticFinding]:
+def scan_text(text: str, rel_path: str, *, code_checks: bool = True,
+              guard_exceptions: tuple[str, ...] = ()) -> list[StaticFinding]:
     """Scan in-memory source text for MP1-MP9 (MP9 runs on all text files)."""
     lines = text.splitlines()
     findings = _check_mp9(lines, rel_path)
@@ -183,6 +184,7 @@ def scan_text(text: str, rel_path: str, *, code_checks: bool = True) -> list[Sta
         aliases=build_import_aliases(tree),
         is_suppressed=_is_suppressed,
         finding_cls=StaticFinding,
+        guard_exceptions=tuple(guard_exceptions),
     )
     for checker in (check_mp1, check_mp2, check_mp3, check_mp4, check_mp5, check_mp6):
         findings.extend(checker(ctx))
@@ -191,7 +193,8 @@ def scan_text(text: str, rel_path: str, *, code_checks: bool = True) -> list[Sta
     return sorted(findings, key=lambda f: (f.pattern_id, f.path, f.line, f.message))
 
 
-def scan_file(path: Path, rel_path: str | None = None, *, code_checks: bool = True) -> list[StaticFinding]:
+def scan_file(path: Path, rel_path: str | None = None, *, code_checks: bool = True,
+              guard_exceptions: tuple[str, ...] = ()) -> list[StaticFinding]:
     """Read and scan one file for MP1-MP9 findings."""
     rel = rel_path if rel_path is not None else path.as_posix()
     try:
@@ -200,7 +203,8 @@ def scan_file(path: Path, rel_path: str | None = None, *, code_checks: bool = Tr
         return []
     if b"\0" in raw:
         return []
-    return scan_text(raw.decode("utf-8", errors="ignore"), rel, code_checks=code_checks)
+    return scan_text(raw.decode("utf-8", errors="ignore"), rel, code_checks=code_checks,
+                     guard_exceptions=guard_exceptions)
 
 
 def iter_repo_files(root: Path) -> list[tuple[Path, str]]:
@@ -224,13 +228,14 @@ def scan_repo(
     *,
     include_tests_code: bool = False,
     patterns: set[str] | None = None,
+    guard_exceptions: tuple[str, ...] = (),
 ) -> list[StaticFinding]:
     """Recursively scan a directory tree for MP1-MP9 findings."""
     findings: list[StaticFinding] = []
     for path, rel in iter_repo_files(root):
         in_tests = "tests" in Path(rel).parts
         run_code = path.suffix == ".py" and (include_tests_code or not in_tests)
-        for item in scan_file(path, rel, code_checks=run_code):
+        for item in scan_file(path, rel, code_checks=run_code, guard_exceptions=guard_exceptions):
             if patterns is None or item.pattern_id in patterns:
                 findings.append(item)
     return sorted(findings, key=lambda f: (f.pattern_id, f.path, f.line, f.message))
