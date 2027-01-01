@@ -57,16 +57,20 @@ def _window(root: Path, case_id: str, side: str) -> str:
     return (root / case_id / f"{side}.py.txt").read_text(encoding="utf-8")
 
 
-def _case(root: Path, case_id: str, row: dict, side: str) -> dict:
+def _case(root: Path, case_id: str, row: dict, side: str, source: str = "history") -> dict:
     files = {row["path"]: _window(root, case_id, side)}
+    # a case id is qualified by its source: two datasets carry the same upstream
+    # PR at different base revisions, and an unqualified id would merge them
     case = {
-        "id": f"{case_id}-{side}",
+        "id": f"{source}:{case_id}-{side}",
+        "source": source,
         "origin": f"history {row.get('repo', '')} {row['fix'][:10]} ({side} window)".replace("  ", " ").replace("history  ", "history "),
         "title": "Historical window",
         "files": files,
         "repo": row.get("repo", "fl4write"),
         "fix_commit": row["fix"],
         "language": row.get("language", "Python"),
+        "verified": bool(row.get("verified")),
     }
     if side == "before":
         case["defect_class"] = "history"
@@ -82,9 +86,9 @@ def _case(root: Path, case_id: str, row: dict, side: str) -> dict:
     return case
 
 
-def _pairs(root: Path, cases: dict) -> tuple[list[dict], list[dict]]:
-    before = [_case(root, cid, row, "before") for cid, row in sorted(cases.items())]
-    after = [_case(root, cid, row, "after") for cid, row in sorted(cases.items())]
+def _pairs(root: Path, cases: dict, source: str = "history") -> tuple[list[dict], list[dict]]:
+    before = [_case(root, cid, row, "before", source) for cid, row in sorted(cases.items())]
+    after = [_case(root, cid, row, "after", source) for cid, row in sorted(cases.items())]
     return before, after
 
 
@@ -113,11 +117,11 @@ def polyglot_cases() -> tuple[list[dict], list[dict]]:
             body = hashlib.sha256(next(iter(c["files"].values())).encode()).hexdigest()
             return (c["repo"], c["fix_commit"], c["planted"]["path"], body)
 
-        kept = {c["id"].rsplit("-", 1)[0] for c in b if _key(c) not in seen}
+        kept = {c["id"] for c in b if _key(c) not in seen}
         for c in b:
             seen.add(_key(c))
-        before += [c for c in b if c["id"].rsplit("-", 1)[0] in kept]
-        after += [c for c in a if c["id"].rsplit("-", 1)[0] in kept]
+        before += [c for c in b if c["id"] in kept]
+        after += [c for c in a if c["id"] in kept]
     return before, after
 
 
@@ -128,4 +132,16 @@ def external_cases(source: str) -> tuple[list[dict], list[dict]]:
     if not (root / "cases.json").exists():
         raise RuntimeError(f"external corpus {source!r} not built: {root}/cases.json "
                            f"(tools/build-history-corpus.py --source {source} --out {root.parent})")
-    return _pairs(root, _read(root)["cases"])
+    data = _read(root)
+    cases = data["cases"]
+    pin_path = Path(__file__).resolve().parent.parent / "tools" / "corpora" / f"{source}.json"
+    if pin_path.exists():
+        import hashlib  # noqa: PLC0415
+
+        pin = json.loads(pin_path.read_text(encoding="utf-8"))
+        if pin.get("windows_sha256"):
+            lines = sorted(f"{cid} {hashlib.sha256((root / cid / 'before.py.txt').read_bytes()).hexdigest()} "
+                           f"{hashlib.sha256((root / cid / 'after.py.txt').read_bytes()).hexdigest()}" for cid in cases)
+            if hashlib.sha256("\n".join(lines).encode()).hexdigest() != pin["windows_sha256"]:
+                raise RuntimeError(f"external corpus {source!r}: window bytes differ from the pin")
+    return _pairs(root, cases, source)

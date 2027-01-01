@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import collections
 import hashlib
 import json
 import os
@@ -52,24 +53,52 @@ LANGUAGE_BY_EXT = {".py": "Python", ".java": "Java", ".go": "Go", ".rs": "Rust",
                    ".hh": "C++", ".ts": "TypeScript", ".tsx": "TypeScript", ".js": "JavaScript", ".jsx": "JavaScript",
                    ".mjs": "JavaScript", ".cjs": "JavaScript", ".php": "PHP", ".rb": "Ruby", ".cs": "C#", ".scala": "Scala"}
 # test paths per language family (a fix's test files are never the reviewed file)
-_TEST_PATH_RE = re.compile(r"(^|/)(tests?|testing|spec|specs|__tests__|testdata|test_fixtures)/"
-                           r"|(^|/)test_[^/]*\.py$|_test\.py$|conftest\.py$"
-                           r"|_test\.go$|_test\.rs$|_test\.c(pp|c)?$|_test\.cc$|Test\.c(pp|c)?$"
-                           r"|(^|/)[A-Z][A-Za-z0-9]*(Test|Tests|IT|TestCase)\.java$|Tests?\.kt$"
-                           r"|\.(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$|Test\.php$|_test\.php$"
-                           r"|_spec\.rb$|_test\.rb$|Tests?\.swift$|Test\.cs$", re.I)
+_TEST_PATH_RE = re.compile(
+    r"(^|/)(tests?|testing|testdata|test_fixtures|__tests__|Tests?)/"           # any language: a test directory
+    r"|(^|/)test_[^/]*\.py$|_test\.py$|conftest\.py$"                          # Python
+    r"|_test\.go$"                                                                # Go
+    r"|_test\.(c|cc|cpp|cxx)$|(^|/)test_[^/]*\.(c|cc|cpp|cxx)$"                 # C / C++
+    r"|(^|/)[A-Z][A-Za-z0-9]*(Test|Tests|IT|TestCase)\.java$"                    # Java (case-sensitive: IcebergSplit is source)
+    r"|Tests?\.kt$|(^|/)test/"                                                    # Kotlin
+    r"|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)(tests?|spec|__tests__)/[^/]*\.[cm]?[jt]sx?$"
+    r"|(^|/)(test|tests)[-_./][^/]*\.[cm]?[jt]sx?$"                               # JS/TS incl. test-utils helpers
+    r"|Test\.php$|_test\.php$"
+    r"|_spec\.rb$|_test\.rb$"
+    r"|Tests?\.swift$")
+_TEST_FRAMEWORK_IMPORT_RE = re.compile(
+    r"from\s+['\"](@testing-library|jest|vitest|mocha|chai|sinon|pytest|unittest)|require\(['\"](@testing-library|jest|vitest|mocha|chai|sinon)")
 
 
-def language_of(path: str) -> str:
+def looks_like_test_file(path: str, text: str | None) -> bool:
+    """Path rules, then content: a JS/TS helper that imports a test framework is test infra."""
+    if _TEST_PATH_RE.search(path):
+        return True
+    return bool(text and language_of(path) in ("JavaScript", "TypeScript") and _TEST_FRAMEWORK_IMPORT_RE.search(text))
+
+
+
+
+_CPP_HEADER_HINTS = re.compile(r"\bnamespace\b|\btemplate\s*<|\w+::\w+|#include\s*<(string|vector|map|memory|utility|algorithm|"
+                               r"type_traits|functional|iostream|unordered_map|set|array|optional|variant|cstdint|cstddef)>"
+                               r"|\bclass\s+\w+\s*(?::[^{]*)?\{[^}]*\b(public|private|protected)\s*:|\busing\s+namespace\b")
+
+
+def language_of(path: str, text: str | None = None) -> str:
+    """Language from the extension; a header is classified by its content when
+    the text is at hand (audit A: 52 of 56 `.h` selections were C++)."""
     name = path.rsplit("/", 1)[-1]
     if "." not in name:
         return "Other"
-    return LANGUAGE_BY_EXT.get("." + name.rsplit(".", 1)[-1].lower(), "Other")
+    ext = "." + name.rsplit(".", 1)[-1].lower()
+    lang = LANGUAGE_BY_EXT.get(ext, "Other")
+    if lang == "C" and ext == ".h" and text is not None and _CPP_HEADER_HINTS.search(text):
+        return "C++"
+    return lang
 
 
-def is_source_path(path: str) -> bool:
+def is_source_path(path: str, text: str | None = None) -> bool:
     """A known source language and not a test file (the per-language rules above)."""
-    return language_of(path) != "Other" and not _TEST_PATH_RE.search(path)
+    return language_of(path, text) != "Other" and not looks_like_test_file(path, text)
 
 
 def line_window(src_text: str, changed: list[int]) -> tuple[int, int]:
@@ -104,13 +133,36 @@ MAX_WINDOW = 220
 
 
 def ranges(diff_text: str, side: str) -> list[int]:
-    out = []
-    for m in HUNK.finditer(diff_text):
-        a, b, c, d = m.groups()
-        start, n = (int(a), int(b or 1)) if side == "old" else (int(c), int(d or 1))
-        out.extend(range(start, start + max(n, 1)))
-    return sorted(set(out))
-
+    """Line numbers a unified diff really EDITS on one side — deletions on the
+    old side, insertions on the new — plus the anchor line of a pure
+    insertion (old side) or pure deletion (new side). Hunk-header counts
+    include context lines and must not be used (audit B: 36,625 header labels
+    against 8,459 real deletions on SWE-bench)."""
+    edits: set[int] = set()
+    anchors: set[int] = set()
+    old = new = 0
+    for line in diff_text.splitlines():
+        m = HUNK.match(line)
+        if m:
+            a, b, c, d = m.groups()
+            old, new = int(a), int(c)
+            if (b or 1) == "0":
+                anchors.add(("old", old))
+            if (d or 1) == "0":
+                anchors.add(("new", new))
+            continue
+        if line.startswith(("diff --git", "index ", "--- ", "+++ ", "@@", "\\")):
+            continue
+        if line.startswith("-"):
+            edits.add(("old", old))
+            old += 1
+        elif line.startswith("+"):
+            edits.add(("new", new))
+            new += 1
+        elif line.startswith(" ") or line == "":
+            old += 1
+            new += 1
+    return sorted({ln for which, ln in edits | anchors if which == side})
 
 def _stmt_span(node: ast.stmt) -> tuple[int, int]:
     """(first line, last line) of a statement, decorators included."""
@@ -234,10 +286,12 @@ def build_case(spec: dict) -> tuple[dict | None, str | None]:
         before = spec["before"]
         sub = spec["sub_patch"]
         after = spec["after"] if "after" in spec else apply_patch(spec["path"], before, sub)
+        if not is_source_path(spec["path"], before):
+            return None, "test infrastructure by content or unknown language"
         if not before.strip() or not after.strip():
             return None, "empty side"
         b_lines, a_lines = ranges(sub, "old"), ranges(sub, "new")
-        language = language_of(spec["path"])
+        language = language_of(spec["path"], before)
         win = window if language == "Python" else line_window
         b0, b1 = win(before, b_lines)
         a0, a1 = win(after, a_lines)
@@ -334,6 +388,9 @@ def _dig(row: dict, path) -> object:
     return row.get(path)
 
 
+UNSELECTED_EXTENSIONS: collections.Counter = collections.Counter()  # "Other": extensions no rule selects, reported in the pin
+
+
 def specs_from_rows(rows: list[dict], source: str) -> tuple[list[dict], list[tuple[str, str]]]:
     spec = SOURCES[source]
     specs, excluded = [], []
@@ -341,7 +398,11 @@ def specs_from_rows(rows: list[dict], source: str) -> tuple[list[dict], list[tup
         if "only" in spec and r.get(spec["only"][0]) != spec["only"][1]:
             continue  # not a defect fix (feature, refactoring, testing): out of a defect corpus by rule
         patch = _dig(r, spec["patch"]) or ""
-        files = {p: d for p, d in split_patch(patch).items() if is_source_path(p)}
+        split_files = split_patch(patch)
+        for p in split_files:
+            if language_of(p) == "Other" and "." in p.rsplit("/", 1)[-1]:
+                UNSELECTED_EXTENSIONS["." + p.rsplit(".", 1)[-1].lower()] += 1
+        files = {p: d for p, d in split_files.items() if is_source_path(p)}
         if not files:
             excluded.append((str(r.get(spec["id"])), "no non-test source file in patch"))
             continue
@@ -527,11 +588,19 @@ def main(argv: list[str] | None = None) -> int:
         prior_keys = {(c.get("repo", ""), c["fix"], c["path"]) for c in prior.values()}
         prior_bodies = {hashlib.sha256((other.parent / cid / "before.py.txt").read_bytes()).hexdigest()
                         for cid in prior if (other.parent / cid / "before.py.txt").exists()}
+        prior_after = {hashlib.sha256((other.parent / cid / "after.py.txt").read_bytes()).hexdigest()
+                       for cid in prior if (other.parent / cid / "after.py.txt").exists()}
         for cid in sorted(cases):
             c = cases[cid]
             body = hashlib.sha256((out / cid / "before.py.txt").read_bytes()).hexdigest()
-            if (c.get("repo", ""), c["fix"], c["path"]) in prior_keys or body in prior_bodies:
+            after_body = hashlib.sha256((out / cid / "after.py.txt").read_bytes()).hexdigest()
+            if (c.get("repo", ""), c["fix"], c["path"]) in prior_keys or body in prior_bodies or body in prior_after:
                 excluded.append((cid, f"already carried by {other.parent.name}"))
+                cases.pop(cid)
+                shutil.rmtree(out / cid)
+            elif after_body in prior_bodies:
+                # the same code is never both clean (here) and defective (there)
+                excluded.append((cid, f"after body is a before body in {other.parent.name}"))
                 cases.pop(cid)
                 shutil.rmtree(out / cid)
     # the same code must never be both clean and defective: an AFTER window whose
@@ -556,10 +625,15 @@ def main(argv: list[str] | None = None) -> int:
         by_lang = Counter(c.get("language", "Python") for c in body.values())
         rows_cache = next(iter(args.out.glob(f"{args.source}-rows*.jsonl")), None)
         rows_sha = hashlib.sha256(rows_cache.read_bytes()).hexdigest() if rows_cache else None
-        pin = {"source": {**{k: v for k, v in SOURCES[args.source].items() if k not in ("only", "hf_files", "max_file_mb")},
-                          **({"rows_sha256": rows_sha} if rows_sha else {})},
+        window_lines = sorted(f"{cid} {hashlib.sha256((out / cid / 'before.py.txt').read_bytes()).hexdigest()} "
+                              f"{hashlib.sha256((out / cid / 'after.py.txt').read_bytes()).hexdigest()}" for cid in cases)
+        windows_sha = hashlib.sha256("\n".join(window_lines).encode()).hexdigest()
+        pin = {"source": {**SOURCES[args.source], **({"rows_sha256": rows_sha} if rows_sha else {})},
                "builder": f"tools/build-history-corpus.py --source {args.source}", "built_cases": len(cases), "digest": digest,
                "by_language": dict(sorted(by_lang.items())), "by_repo": dict(sorted(Counter(c.get("repo", "") for c in body.values()).items())),
+               "verified_in_built": sum(1 for c in body.values() if c.get("verified")),
+               "windows_sha256": windows_sha,  # binds the window bytes, not only the metadata
+               "unselected_extensions": dict(UNSELECTED_EXTENSIONS.most_common()),  # "Other", reported
                "excluded": dict(Counter(r.split(":")[0].split(" in ")[0] for _, r in excluded))}
         atomic_write(corpora / f"{args.source}.json", json.dumps(pin, indent=1, sort_keys=True) + "\n")
         print(f"pinned tools/corpora/{args.source}.json: by_language {pin['by_language']}")

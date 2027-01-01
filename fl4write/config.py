@@ -605,6 +605,18 @@ class RepoConfig(_StrictModel):
     @classmethod
     def _law_as_tuple(cls, value: object) -> object:
         return tuple(value) if isinstance(value, (list, tuple)) else value
+
+    @field_validator("static_guard_exceptions")
+    @classmethod
+    def _law_names_real_guards(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        """A guard law names specific exception classes. ``Exception`` or
+        ``BaseException`` would exempt every broad handler from MP1 — a
+        repository's config cannot switch the rule off (audit E)."""
+        broad = {"Exception", "BaseException", "BaseExceptionGroup", "ExceptionGroup"}
+        for name in value:
+            if name.split(".")[-1] in broad or not name.isidentifier() or len(value) > 8:
+                raise ValueError(f"static_guard_exceptions must name specific exception classes (<= 8), got {value!r}")
+        return tuple(value)
     static_only: bool = False  # deterministic-only mode: zero LLM calls
     comorbidity_sweep: bool = False  # opt-in recursive comorbidity twin-hunting sweep
     bot_login: str = Field(default="fl4write[bot]", min_length=1)  # the account comments post AS; the

@@ -1,36 +1,37 @@
 {
  "builder": "tools/build-history-corpus.py --source swebench",
- "built_cases": 1939,
+ "built_cases": 1684,
  "by_language": {
-  "Python": 1939
+  "Python": 1684
  },
  "by_repo": {
-  "astropy/astropy": 76,
-  "django/django": 771,
-  "matplotlib/matplotlib": 138,
-  "mwaskom/seaborn": 16,
-  "pallets/flask": 9,
-  "psf/requests": 42,
-  "pydata/xarray": 87,
-  "pylint-dev/pylint": 51,
-  "pytest-dev/pytest": 105,
-  "scikit-learn/scikit-learn": 176,
-  "sphinx-doc/sphinx": 157,
-  "sympy/sympy": 311
+  "astropy/astropy": 73,
+  "django/django": 611,
+  "matplotlib/matplotlib": 121,
+  "mwaskom/seaborn": 13,
+  "pallets/flask": 8,
+  "psf/requests": 36,
+  "pydata/xarray": 80,
+  "pylint-dev/pylint": 45,
+  "pytest-dev/pytest": 87,
+  "scikit-learn/scikit-learn": 177,
+  "sphinx-doc/sphinx": 148,
+  "sympy/sympy": 285
  },
- "digest": "147dfb1cdd52cd13f6f223eee1410495f787ff05fcd4629a464c435488e9ab9a",
+ "digest": "73fff346922f6808bd0ef75869bc3d98c6a3170e74286d49cbfda1e480f7b694",
  "excluded": {
-  "FileNotFoundError": 1,
-  "IndentationError": 89,
-  "after body is a before body (same code labelled clean and defective)": 63,
-  "fetch HTTPError": 12,
+  "FileNotFoundError": 2,
+  "IndentationError": 168,
+  "SyntaxError": 121,
+  "after body is a before body (same code labelled clean and defective)": 51,
+  "changed lines outside window": 200,
+  "credential/host material": 5,
+  "fetch HTTPError": 21,
   "same code as django__django-14140 (collapsed)": 1,
   "same code as scikit-learn__scikit-learn-13910 (collapsed)": 1,
   "same code as sphinx-doc__sphinx-8620 (collapsed)": 1,
-  "same code as sympy__sympy-12144 (collapsed)": 1,
-  "same code as sympy__sympy-13185 (collapsed)": 1,
-  "too large (>160 changed lines)": 184,
-  "window unchanged": 1
+  "same code as sympy__sympy-12286 (collapsed)": 1,
+  "too large (>160 changed lines)": 38
  },
  "source": {
   "commit": "base_commit",
@@ -42,5 +43,8 @@
   "rows_sha256": "923499babfe44d59ae072f3fae35fb37d8f471550a115ba619f1a294b50870b2",
   "split": "test",
   "title": "problem_statement"
- }
+ },
+ "unselected_extensions": {},
+ "verified_in_built": 362,
+ "windows_sha256": "c75d22d327faaabde5539f409db8c7e8929a54ee6d43b4a6bd62876e96e0e10f"
 }

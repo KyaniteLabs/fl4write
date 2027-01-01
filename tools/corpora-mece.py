@@ -48,6 +48,10 @@ def corpora() -> dict[str, tuple[Path, dict]]:
 
 
 def check(verbose: bool = True) -> dict:
+    """Two passes, so the result does not depend on source order (the first
+    version was order-dependent: reversed, it found 17 crossings the forward
+    order hid — audit A). Pass one indexes every case, body and label; pass two
+    compares everything against everything."""
     problems: list[str] = []
     seen_keys: dict[tuple, str] = {}
     before_bodies: dict[str, str] = {}
@@ -55,7 +59,8 @@ def check(verbose: bool = True) -> dict:
     by_language: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     other: collections.Counter = collections.Counter()
     total = 0
-    for source, (root, data) in corpora().items():
+    sources = sorted(corpora().items())
+    for source, (root, data) in sources:
         for cid, row in data["cases"].items():
             total += 1
             lang = row.get("language") or ("Python" if source == "history" else _b.language_of(row["path"]))
@@ -65,37 +70,37 @@ def check(verbose: bool = True) -> dict:
             if lang == "Other":
                 other[row["path"].rsplit(".", 1)[-1]] += 1
             by_language[lang][source] += 1
+            tag = f"{source}/{cid}"
             bw = hashlib.sha256((root / cid / "before.py.txt").read_bytes()).hexdigest()
-            # a case is a WINDOW of a file at a commit: two PRs fixing two things in
-            # one file at one base commit are two cases (different code), not one
+            aw = hashlib.sha256((root / cid / "after.py.txt").read_bytes()).hexdigest()
             key = (row.get("repo", ""), row["fix"], row["path"], bw)
-            if key in seen_keys and seen_keys[key] != f"{source}/{cid}":
-                problems.append(f"duplicate case {key[:3]}: {seen_keys[key]} and {source}/{cid}")
-            seen_keys[key] = f"{source}/{cid}"
-            aw = hashlib.sha256((root / cid / "after.py.txt").read_bytes()).hexdigest()
+            if key in seen_keys and seen_keys[key] != tag:
+                problems.append(f"duplicate case {key[:3]}: {seen_keys[key]} and {tag}")
+            seen_keys[key] = tag
             if bw in before_bodies:
-                problems.append(f"shared BEFORE body: {source}/{cid} and {before_bodies[bw]}")
+                problems.append(f"shared BEFORE body: {tag} and {before_bodies[bw]}")
             if aw in after_bodies:
-                problems.append(f"shared AFTER body: {source}/{cid} and {after_bodies[aw]}")
-            before_bodies[bw] = f"{source}/{cid}"
-            after_bodies[aw] = f"{source}/{cid}"
-        # the same code is never both clean and defective
-        for cid in data["cases"]:
-            aw = hashlib.sha256((root / cid / "after.py.txt").read_bytes()).hexdigest()
-            if aw in before_bodies and not before_bodies[aw].startswith(f"{source}/{cid}"):
-                problems.append(f"{source}/{cid}: AFTER body is a BEFORE body ({before_bodies[aw]})")
+                problems.append(f"shared AFTER body: {tag} and {after_bodies[aw]}")
+            before_bodies.setdefault(bw, tag)
+            after_bodies.setdefault(aw, tag)
+        for pin_key, pin_value in (data.get("unselected_extensions") or {}).items():
+            other[pin_key] += pin_value
+    # the same code is never both clean and defective — across sources included
+    for aw, after_tag in after_bodies.items():
+        if aw in before_bodies and before_bodies[aw] != after_tag:
+            problems.append(f"AFTER body is a BEFORE body: {after_tag} and {before_bodies[aw]}")
     gaps = [lang for lang in KNOWN_LANGUAGES if lang not in by_language]
-    table = {lang: dict(sources) for lang, sources in sorted(by_language.items(), key=lambda kv: -sum(kv[1].values()))}
+    table = {lang: dict(sources_) for lang, sources_ in sorted(by_language.items(), key=lambda kv: -sum(kv[1].values()))}
     if verbose:
-        print(f"MECE check over {total} cases in {len(corpora())} corpora")
+        print(f"MECE check over {total} cases in {len(sources)} corpora")
         print(f"  {'language':12s} {'cases':>6s}  sources")
-        for lang, sources in table.items():
-            print(f"  {lang:12s} {sum(sources.values()):6d}  {sources}")
+        for lang, sources_ in table.items():
+            print(f"  {lang:12s} {sum(sources_.values()):6d}  {sources_}")
         if other:
-            print(f"  {'Other':12s} {sum(other.values()):6d}  by extension {dict(other)}")
+            print(f"  {'Other':12s} {sum(other.values()):6d}  by extension {dict(other.most_common(12))}")
         print(f"  gaps (known languages with no case): {gaps or 'none'}")
         print(f"  problems: {len(problems)}")
-        for p in problems[:20]:
+        for p in problems[:30]:
             print("   ", p)
     return {"total": total, "by_language": table, "other": dict(other), "gaps": gaps, "problems": problems}
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import sys
 import textwrap
 from collections import Counter
@@ -244,10 +245,12 @@ def to_sarif(scorecard: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _repo_law(repo_dir: Path) -> tuple[str, ...]:
-    """The audited repository's own law: ``static_guard_exceptions`` from any
-    ``fl4write*.yaml`` at its root (yaml only — no env expansion, no forge). A
-    repository without one is audited under the universal rule."""
+def _proposed_law(repo_dir: Path) -> tuple[str, ...]:
+    """What the audited tree's own ``fl4write*.yaml`` proposes as its guard law.
+    A proposal only: the tree under audit must not be able to relax its own
+    gate (audit E: `static_guard_exceptions: [Exception]` silenced MP1). The
+    law that is applied comes from the operator — ``--guard-exceptions`` or
+    FL4WRITE_GUARD_EXCEPTIONS — and any difference is reported."""
     import yaml  # noqa: PLC0415
 
     for cfg_path in sorted(repo_dir.glob("fl4write*.yaml")):
@@ -259,6 +262,13 @@ def _repo_law(repo_dir: Path) -> tuple[str, ...]:
         if isinstance(law, (list, tuple)) and law:
             return tuple(str(x) for x in law)
     return ()
+
+
+def operator_law(cli_value: str | None) -> tuple[str, ...]:
+    raw = cli_value if cli_value is not None else os.environ.get("FL4WRITE_GUARD_EXCEPTIONS", "")
+    law = tuple(x.strip() for x in raw.split(",") if x.strip())
+    broad = {"Exception", "BaseException", "BaseExceptionGroup", "ExceptionGroup"}
+    return tuple(x for x in law if x.split(".")[-1] not in broad)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -273,12 +283,20 @@ def main(argv: list[str] | None = None) -> int:
         default="high",
         help="Exit 1 when findings at or above this severity exist (default: high/major)",
     )
+    parser.add_argument("--guard-exceptions", default=None,
+                        help="the operator's guard law for MP1 (comma-separated); default FL4WRITE_GUARD_EXCEPTIONS. "
+                             "The audited tree's own fl4write*.yaml is a proposal and is reported, never applied")
     args = parser.parse_args(argv)
     if not args.repo_dir.exists():
         print(f"comorbidity error: directory not found: {args.repo_dir}", file=sys.stderr)
         return 2
+    law = operator_law(args.guard_exceptions)
+    proposal = _proposed_law(args.repo_dir)
+    if proposal and set(proposal) != set(law):
+        print(f"comorbidity: audited tree proposes guard law {list(proposal)}; operator law {list(law)} is applied",
+              file=sys.stderr)
     scorecard = run_comorbidity_audit(args.repo_dir, include_tests_code=args.include_tests,
-                                      guard_exceptions=_repo_law(args.repo_dir))
+                                      guard_exceptions=law)
     fmt = "json" if args.json else args.format
     if fmt == "sarif":
         print(json.dumps(to_sarif(scorecard), indent=2, sort_keys=True))

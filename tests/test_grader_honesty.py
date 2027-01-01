@@ -471,6 +471,49 @@ class TestUniversalNotOverfit:
         hits = [h for h in static_checks.scan_text(self.SRC, "m.py") if h.pattern_id == "MP1"]
         assert [(h.severity, h.message) for h in hits] == [("Minor", "broad/bare except logs or continues without re-raising (silent-failure risk)")]
 
+    def test_a_sibling_re_raise_does_not_hide_a_swallowed_failure(self):
+        """Audit E: a failed write reported success behind a broad handler while a
+        sibling handler re-raised something unrelated. No law: advisory Minor
+        (a reviewer's nudge). With the law and the guards not re-raised: Major."""
+        from fl4write import static_checks
+
+        src = ("def save(path, data):\n    try:\n        write(path, data)\n"
+               "    except ValueError:\n        raise\n"
+               "    except Exception as exc:\n        log.debug('save failed: %s', exc)\n    return True\n")
+        no_law = [h for h in static_checks.scan_text(src, "m.py") if h.pattern_id == "MP1"]
+        assert [(h.severity, h.line) for h in no_law] == [("Minor", 6)]
+        law = [h for h in static_checks.scan_text(src, "m.py", guard_exceptions=("OutOfBoundsWrite",)) if h.pattern_id == "MP1"]
+        assert [(h.severity, h.line) for h in law] == [("Major", 6)]
+
+    def test_a_repository_cannot_exempt_itself_with_a_broad_guard(self):
+        from fl4write import config as cfg, static_checks
+
+        with pytest.raises(ValueError, match="specific exception classes"):
+            cfg.RepoConfig.model_validate({"repo": "a/b", "forges": {"forgejo": {"role": "primary", "api_base": "http://x", "token_env": "T"}},
+                                           "model": {"endpoint": "http://x", "model": "m", "key_env": ""},
+                                           "static_guard_exceptions": ["Exception"]})
+        # and the scanner ignores broad names even if handed one directly
+        src = "def f():\n    try:\n        return 1\n    except Exception as exc:\n        log.debug('%s', exc)\n"
+        hits = static_checks.scan_text(src, "m.py", guard_exceptions=("Exception",))
+        assert [(h.severity) for h in hits if h.pattern_id == "MP1"] == ["Minor"]
+
+    def test_the_audit_applies_the_operator_law_and_only_reports_the_trees_proposal(self, tmp_path, monkeypatch, capsys):
+        from fl4write import comorbidity
+
+        (tmp_path / "fl4write.repo.yaml").write_text("static_guard_exceptions: [Exception]\n")
+        (tmp_path / "m.py").write_text("import logging\nlog = logging.getLogger()\n\n\ndef f():\n    try:\n        return 1\n"
+                                       "    except Exception as exc:\n        log.debug('%s', exc)\n    return 2\n")
+        assert comorbidity._proposed_law(tmp_path) == ("Exception",)
+        monkeypatch.delenv("FL4WRITE_GUARD_EXCEPTIONS", raising=False)
+        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        rc = comorbidity.main([str(tmp_path), "--json", "--fail-on", "any", "--guard-exceptions", "OutOfBoundsWrite"])
+        err = capsys.readouterr().err
+        assert rc == 1  # the operator's law (OutOfBoundsWrite) is applied: the handler does not re-raise it -> Major
+        assert "audited tree proposes guard law ['Exception']; operator law ['OutOfBoundsWrite'] is applied" in err
+        assert comorbidity.operator_law(None) == ()
+        monkeypatch.setenv("FL4WRITE_GUARD_EXCEPTIONS", "A, Exception ,B")
+        assert comorbidity.operator_law(None) == ("A", "B")
+
     def test_the_package_carries_no_project_law_and_this_repo_configures_its_own(self):
         import re
         from pathlib import Path

@@ -42,6 +42,10 @@ jobs:
         run: shellcheck -S warning run-cycle.sh tools/*.sh
       - name: Fast gate (ruff + mypy + self-dogfood + replay + parallel pytest + cov ratchet + doc-truth)
         shell: bash
+        env:
+          # this repository's MP1 law is operator configuration (here), never read
+          # from the audited tree (audit E): a PR cannot relax its own gate
+          FL4WRITE_GUARD_EXCEPTIONS: OutOfBoundsWrite,TelemetryCustodyError
         run: ./tools/ci-fast.sh
       - name: Check out the shared CI tooling
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1

@@ -134,12 +134,13 @@ def check_mp1(ctx: AstContext) -> list:
     for node in ast.walk(ctx.tree):
         if not isinstance(node, ast.Try):
             continue
-        guards = ctx.guard_exceptions
-        guards_preserved = bool(guards) and any(_name_in_expr(h.type, guards) for h in node.handlers)
-        # a universal reading: a try that re-raises in ANY handler already
-        # distinguishes what must propagate from what it degrades on — the broad
-        # handler is then a deliberate fallback, not a silent failure
-        any_propagates = any(_has_raise(h.body) for h in node.handlers)
+        # a configured guard is preserved only by the handler that names it AND
+        # re-raises; a sibling re-raise is no evidence (audit E: a failed write
+        # reported success behind `except ValueError: raise`). Broad names are
+        # never guards: a repository cannot exempt itself from the rule.
+        guards = tuple(g for g in ctx.guard_exceptions if g.split(".")[-1] not in _BROAD_EXC_NAMES)
+        guards_preserved = any(_name_in_expr(h.type, guards) and _has_raise(h.body)
+                               for h in node.handlers) if guards else False
         for h in node.handlers:
             if not _is_broad_handler(h, ctx.aliases) or ctx.is_suppressed(ctx.lines, h.lineno, "MP1"):
                 continue
@@ -151,8 +152,6 @@ def check_mp1(ctx: AstContext) -> list:
                     ctx.sym_map.get(h.lineno, ""),
                 ))
             elif not guards_preserved and not _has_raise(h.body) and not _NOQA_BLE_RE.search(line_text):
-                if not guards and any_propagates:
-                    continue
                 if guards:
                     out.append(ctx.finding_cls(
                         "MP1", "Major", ctx.rel, h.lineno,

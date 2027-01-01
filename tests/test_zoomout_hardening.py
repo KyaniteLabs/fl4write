@@ -40,6 +40,7 @@ def _make_config(tmp_path: Path, **overrides) -> config.RepoConfig:
         },
         "severity_vocab": ["Critical", "Major", "Minor", "Nit"],
         "static_checks": True,
+        "static_guard_exceptions": ["OutOfBoundsWrite", "TelemetryCustodyError"],  # this repository's law (fl4write.fl4write.yaml); the v3 corpus is about it
         "comorbidity_sweep": False,
         "shadow": False,
         "bot_login": "fl4write",

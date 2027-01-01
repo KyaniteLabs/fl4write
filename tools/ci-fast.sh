@@ -50,7 +50,10 @@ trap 'rm -f "$JUNIT_TMP" "$COV_TMP"' EXIT
 python3 -m ruff check .
 python3 -m mypy
 if [ -n "${FL4WRITE_SARIF_OUT:-}" ]; then
-  python3 -m fl4write.comorbidity . --format sarif --fail-on any > "$FL4WRITE_SARIF_OUT"
+  # The MP1 guard law is operator configuration (a CI variable or a local export);
+  # it is never read from the audited tree, which must not relax its own gate.
+  : "${FL4WRITE_GUARD_EXCEPTIONS:?set FL4WRITE_GUARD_EXCEPTIONS to this repository law, e.g. OutOfBoundsWrite,TelemetryCustodyError}"
+python3 -m fl4write.comorbidity . --format sarif --fail-on any > "$FL4WRITE_SARIF_OUT"
 else
   python3 -m fl4write.comorbidity . --fail-on any
 fi
