@@ -36,6 +36,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from dataclasses import dataclass
+from typing import Any
 
 from . import http_client, scrub, writeguard
 from .capabilities import RISK_SEVERITY_MAP
@@ -72,6 +73,11 @@ from .analyzer_gates import (
 )
 
 log = logging.getLogger("fl4write.analyzer")
+
+# Set by a measurement harness to keep every live exchange — the reasoning
+# trace a template-driven server returns beside the content, which the
+# reviewer itself never persists. None in the product.
+_RESPONSE_RECORDER: Any = None
 
 MAX_DIFF_CHARS = 60_000
 MAX_FILE_BYTES = 200_000
@@ -335,6 +341,12 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
                  latency_s=round(_lat, 2),
                  prompt_tokens=_usage.get("prompt_tokens"),
                  completion_tokens=_usage.get("completion_tokens"))
+    if _RESPONSE_RECORDER is not None:
+        try:
+            _RESPONSE_RECORDER({"model": route.model, "mode": mode, "system": system,
+                                "prompt": prompt, "envelope": data})
+        except Exception as exc:  # noqa: BLE001 — a recorder must never break a review
+            log.warning("response recorder failed (%s: %s) — review unaffected", type(exc).__name__, exc)
     return content
 
 

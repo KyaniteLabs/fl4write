@@ -49,11 +49,13 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import sys
 import time
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -505,6 +507,50 @@ def build_config(base_config_path: str | Path,
     return base
 
 
+@contextmanager
+def _reasoning_recorder(out_dir: Path | None):
+    """Keep every live exchange's reasoning trace beside the report
+    (``reasoning-traces.jsonl``): prompt, system, the server's reasoning and
+    the final content, with the gatekeeper's exchanges marked. Live calls
+    only — a cache hit serves the content without re-running the model and
+    has no trace to keep."""
+    if out_dir is None:
+        yield
+        return
+    from . import analyzer as _an  # noqa: PLC0415
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "reasoning-traces.jsonl"
+
+    def _row(exchange: dict) -> None:
+        env_raw = exchange.get("envelope")
+        env: dict = env_raw if isinstance(env_raw, dict) else {}
+        choices_raw = env.get("choices")
+        raw_choices: list = choices_raw if isinstance(choices_raw, list) else []
+        first = raw_choices[0] if raw_choices else {}
+        choice: dict = first if isinstance(first, dict) else {}
+        message_raw = choice.get("message")
+        msg: dict = message_raw if isinstance(message_raw, dict) else {}
+        row = {
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "model": exchange.get("model"), "mode": exchange.get("mode"),
+            "gate": exchange.get("system") is not None,
+            "finish_reason": choice.get("finish_reason"), "usage": env.get("usage"),
+            "prompt_sha256": hashlib.sha256(exchange["prompt"].encode("utf-8")).hexdigest(),
+            "prompt": exchange["prompt"], "system": exchange.get("system"),
+            "reasoning": msg.get("reasoning_content"), "content": msg.get("content"),
+        }
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row) + "\n")
+
+    previous = _an._RESPONSE_RECORDER
+    _an._RESPONSE_RECORDER = _row
+    try:
+        yield
+    finally:
+        _an._RESPONSE_RECORDER = previous
+
+
 def _guarded_run(case: dict, config: RepoConfig) -> dict:
     try:
         rec = run_case(case, config)
@@ -551,7 +597,7 @@ def run_measurement(config: RepoConfig, runs: int = 5,
     cache = ResponseCache(cache_dir)
     collector = TransportCollector()
 
-    with collector:
+    with collector, _reasoning_recorder(out_dir):
         # --- determinism lane: bare calls, no wrapper installed at all ---
         det_records: list[dict] = []
         for cid in sample_ids:
