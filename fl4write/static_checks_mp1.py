@@ -406,16 +406,17 @@ def _finally_exits(finalbody: list[ast.stmt]) -> list[tuple[int, str]]:
         if context_exprs and any(isinstance(i.context_expr, ast.Call) and _leaf(i.context_expr.func, {}).split(".")[-1] == "suppress"
                                  for i in items):
             contained = True  # everything under a contextlib.suppress is contained by construction
+        line = getattr(node, "lineno", 0)
         if isinstance(node, ast.Return):
-            found.append((node.lineno, "finally returns"))
+            found.append((line, "finally returns"))
         elif isinstance(node, (ast.Break, ast.Continue)) and not in_loop:
-            found.append((node.lineno, "finally breaks/continues"))
+            found.append((line, "finally breaks/continues"))
         elif isinstance(node, ast.Raise) and node.exc is not None:
-            found.append((node.lineno, "finally raises a new exception"))
+            found.append((line, "finally raises a new exception"))
         elif isinstance(node, ast.Call) and not contained and not _safe_cleanup_call(node):
-            found.append((node.lineno, "a cleanup in finally can raise and replace the in-flight exception"))
+            found.append((line, "a cleanup in finally can raise and replace the in-flight exception"))
         elif not contained and _raises_implicitly(node):
-            found.append((node.lineno, "an operation in finally can raise and replace the in-flight exception"))
+            found.append((line, "an operation in finally can raise and replace the in-flight exception"))
         in_loop = in_loop or isinstance(node, (ast.For, ast.AsyncFor, ast.While))  # a loop in the finally holds its own break/continue
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
