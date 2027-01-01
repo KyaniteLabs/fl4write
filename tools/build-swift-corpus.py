@@ -207,6 +207,40 @@ def prove(case: dict, scratch: Path) -> dict:
     return {"before": b, "after": a, "before_tail": bmsg, "after_tail": amsg}
 
 
+def _mine_and_build(repos: list[str], clone_dir: Path, out: Path, workers: int) -> tuple[dict, list[tuple[str, str]]]:
+    excluded: list[tuple[str, str]] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        mined = list(pool.map(lambda r: mine(r, clone_dir), repos))
+    specs = [s for sp, _ in mined for s in sp]
+    excluded += [e for _, ex in mined for e in ex]
+    print(f"mined {len(specs)} fix commits from {len(repos)} packages ({len(excluded)} excluded)", flush=True)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        built = list(pool.map(build, specs))
+    cases: dict[str, dict] = {}
+    for spec, (case, reason) in zip(specs, built, strict=True):
+        if case is None:
+            excluded.append((spec["id"], reason or "unknown"))
+            continue
+        d = out / case["id"]
+        d.mkdir()
+        (d / "before.py.txt").write_text(case.pop("before_text"))
+        (d / "after.py.txt").write_text(case.pop("after_text"))
+        cases[case["id"]] = case
+    return cases, excluded
+
+
+def _prove_sample(cases: dict, n: int, scratch: Path, out: Path) -> dict:
+    """Run the fix's own tests on the parent (must fail) and the fix (must
+    pass) for the first n cases of fast packages; write proof.json."""
+    scratch.mkdir(parents=True, exist_ok=True)
+    proven: dict = {}
+    for c in [c for c in cases.values() if c["repo"] in FAST_TO_PROVE][:n]:
+        proven[c["id"]] = prove(c, scratch)
+        print(f"proved {c['id']}: {proven[c['id']].get('before')} -> {proven[c['id']].get('after')}", flush=True)
+    B.atomic_write(out / "proof.json", json.dumps(proven, indent=1, sort_keys=True) + "\n")
+    return proven
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, default=Path.home() / ".local/share/fl4write/corpora")
@@ -222,24 +256,7 @@ def main(argv: list[str] | None = None) -> int:
         if old.is_dir():
             shutil.rmtree(old)
     repos = args.repos.split(",")
-    excluded: list[tuple[str, str]] = []
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        mined = list(pool.map(lambda r: mine(r, args.clone_dir), repos))
-    specs = [s for sp, _ in mined for s in sp]
-    excluded += [e for _, ex in mined for e in ex]
-    print(f"mined {len(specs)} fix commits from {len(repos)} packages ({len(excluded)} excluded)", flush=True)
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        built = list(pool.map(build, specs))
-    cases: dict[str, dict] = {}
-    for spec, (case, reason) in zip(specs, built, strict=True):
-        if case is None:
-            excluded.append((spec["id"], reason or "unknown"))
-            continue
-        d = out / case["id"]
-        d.mkdir()
-        (d / "before.py.txt").write_text(case.pop("before_text"))
-        (d / "after.py.txt").write_text(case.pop("after_text"))
-        cases[case["id"]] = case
+    cases, excluded = _mine_and_build(repos, args.clone_dir, out, args.workers)
     # the same code is one case
     by_body: dict[tuple[str, str], str] = {}
     for cid in sorted(cases):
@@ -258,15 +275,7 @@ def main(argv: list[str] | None = None) -> int:
             excluded.append((cid, "after body is a before body"))
             cases.pop(cid)
             shutil.rmtree(out / cid)
-    proven = {}
-    if args.prove:
-        scratch = args.clone_dir / "scratch"
-        scratch.mkdir(exist_ok=True)
-        candidates = [c for c in cases.values() if c["repo"] in FAST_TO_PROVE][: args.prove]
-        for c in candidates:
-            proven[c["id"]] = prove(c, scratch)
-            print(f"proved {c['id']}: {proven[c['id']].get('before')} -> {proven[c['id']].get('after')}", flush=True)
-        B.atomic_write(out / "proof.json", json.dumps(proven, indent=1, sort_keys=True) + "\n")
+    proven = _prove_sample(cases, args.prove, args.clone_dir / "scratch", out) if args.prove else {}
     body = {k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")} for k, v in cases.items()}
     digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     B.atomic_write(out / "cases.json", json.dumps({"schema": "fl4write.reliability-corpus-history/v1", "source": "swift_history",

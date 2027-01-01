@@ -476,82 +476,18 @@ def main(argv: list[str] | None = None) -> int:
         if old.is_dir():
             shutil.rmtree(old)
     excluded: list[tuple[str, str]] = []
-    if args.source == "swebench" or args.source in SOURCES:
-        if args.source == "swebench":
-            if args.rows_cache and args.rows_cache.exists():
-                rows = [json.loads(ln) for ln in args.rows_cache.read_text().splitlines() if ln.strip()]
-            else:
-                rows = load_swebench()
-                if args.rows_cache:
-                    args.rows_cache.parent.mkdir(parents=True, exist_ok=True)
-                    args.rows_cache.write_text("\n".join(json.dumps(r) for r in rows))
-            specs, ex = specs_from_swebench(rows)
-        else:
-            cache = args.out / f"{args.source}-rows.jsonl"
-            if cache.exists():
-                rows = [json.loads(ln) for ln in cache.read_text().splitlines() if ln.strip()]
-            else:
-                rows = load_rows(args.source)
-                cache.write_text("\n".join(json.dumps(r) for r in rows))
-            specs, ex = specs_from_rows(rows, args.source)
-        excluded += ex
-        print(f"rows {len(rows)} -> specs {len(specs)}", flush=True)
-        if args.limit:
-            specs = specs[: args.limit]
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            specs = list(pool.map(fetch_before, specs))
-        kept = []
-        for spec in specs:
-            if spec.get("before") is None:
-                excluded.append((spec["id"], "fetch " + spec.get("fetch_error", "failed")))
-            else:
-                kept.append(spec)
-        specs = kept
-        cases = {}
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            for spec, (case, reason) in zip(specs, pool.map(build_case, specs), strict=True):
-                if case is None:
-                    excluded.append((spec["id"], reason or "unknown"))
-                    continue
-                d = out / case["id"]
-                d.mkdir()
-                (d / "before.py.txt").write_text(case.pop("before_text"))
-                (d / "after.py.txt").write_text(case.pop("after_text"))
-                cases[case["id"]] = case
-    else:
-        out = out.parent / "history"
-        out.mkdir(parents=True, exist_ok=True)
-        for old in out.iterdir():
-            if old.is_dir():
-                shutil.rmtree(old)
-        log = subprocess.run(["git", "log", "origin/main", "--format=%H%x09%P%x09%s", "--no-merges"],
-                             capture_output=True, text=True, check=True).stdout.splitlines()
-        specs = []
-        for row in log:
-            sha, parents, subject = row.split("\t")
-            if not re.match(r"^fix(\(|:)", subject):
-                continue
-            parent = parents.split()[0]
-            stat = subprocess.run(["git", "diff", "--numstat", parent, sha], capture_output=True, text=True).stdout
-            src = [(pth, int(a), int(d)) for a, d, pth in (ln.split("\t") for ln in stat.strip().splitlines())
-                   if pth.startswith("fl4write/") and pth.endswith(".py") and a != "-"]
-            tests = [ln.split("\t")[2] for ln in stat.strip().splitlines() if ln.split("\t")[2].startswith("tests/")]
-            if not src or not tests:
-                continue
-            path = max(src, key=lambda t: t[1] + t[2])[0]
-            if sum(t[1] + t[2] for t in src) > 80:
-                excluded.append((sha, "too large (>80 changed lines across source)"))
-                continue
-            sub = subprocess.run(["git", "diff", "-U0", parent, sha, "--", path], capture_output=True, text=True).stdout
-            if not sub.strip():
-                continue
-            specs.append({"id": f"hist-{sha[:10]}", "repo": "", "fix": sha, "path": path, "sub_patch": sub,
-                          "before": subprocess.run(["git", "show", f"{parent}:{path}"], capture_output=True, text=True).stdout,
-                          "after": subprocess.run(["git", "show", f"{sha}:{path}"], capture_output=True, text=True).stdout,
-                          "title": subject, "verified": False, "tests": tests})
-        cases = {}
-        for spec in specs:
-            case, reason = build_case(spec)
+    cases, n_specs, out = _collect(args, out, excluded)
+    _collapse_same_code(out, cases, excluded)
+    _collapse_across_sources(args, out, cases, excluded)
+    _drop_crossings(out, cases, excluded)
+    return _finalize(args, out, cases, excluded, n_specs)
+
+
+def _write_cases(out: Path, specs: list[dict], excluded: list[tuple[str, str]], workers: int) -> dict:
+    """Build every spec in parallel and write the cases under out/<case-id>/."""
+    cases: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for spec, (case, reason) in zip(specs, pool.map(build_case, specs), strict=True):
             if case is None:
                 excluded.append((spec["id"], reason or "unknown"))
                 continue
@@ -559,8 +495,99 @@ def main(argv: list[str] | None = None) -> int:
             d.mkdir()
             (d / "before.py.txt").write_text(case.pop("before_text"))
             (d / "after.py.txt").write_text(case.pop("after_text"))
-            case["tests"] = spec["tests"]
             cases[case["id"]] = case
+    return cases
+
+
+def _rows_for(args: argparse.Namespace) -> list[dict]:
+    """The source's rows, cached beside the output so a rerun never re-pages."""
+    if args.source == "swebench":
+        if args.rows_cache and args.rows_cache.exists():
+            return [json.loads(ln) for ln in args.rows_cache.read_text().splitlines() if ln.strip()]
+        rows = load_swebench()
+        if args.rows_cache:
+            args.rows_cache.parent.mkdir(parents=True, exist_ok=True)
+            args.rows_cache.write_text("\n".join(json.dumps(r) for r in rows))
+        return rows
+    cache = args.out / f"{args.source}-rows.jsonl"
+    if cache.exists():
+        return [json.loads(ln) for ln in cache.read_text().splitlines() if ln.strip()]
+    rows = load_rows(args.source)
+    cache.write_text("\n".join(json.dumps(r) for r in rows))
+    return rows
+
+
+def _collect_registry(args: argparse.Namespace, out: Path, excluded: list[tuple[str, str]]) -> tuple[dict, int]:
+    """swebench and the registry sources: rows -> specs -> fetched -> built."""
+    rows = _rows_for(args)
+    specs, ex = specs_from_swebench(rows) if args.source == "swebench" else specs_from_rows(rows, args.source)
+    excluded += ex
+    print(f"rows {len(rows)} -> specs {len(specs)}", flush=True)
+    if args.limit:
+        specs = specs[: args.limit]
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        specs = list(pool.map(fetch_before, specs))
+    kept = []
+    for spec in specs:
+        if spec.get("before") is None:
+            excluded.append((spec["id"], "fetch " + spec.get("fetch_error", "failed")))
+        else:
+            kept.append(spec)
+    return _write_cases(out, kept, excluded, args.workers), len(specs)
+
+
+def _fl4write_specs(excluded: list[tuple[str, str]]) -> list[dict]:
+    """This repository's own fix commits: a non-test source file and a test,
+    <= 80 changed lines; BEFORE from the parent, AFTER from the fix."""
+    def git(*a: str) -> str:
+        return subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout
+
+    specs = []
+    for row in git("log", "origin/main", "--format=%H%x09%P%x09%s", "--no-merges").splitlines():
+        sha, parents, subject = row.split("\t")
+        if not re.match(r"^fix(\(|:)", subject):
+            continue
+        parent = parents.split()[0]
+        cols = [ln.split("\t") for ln in git("diff", "--numstat", parent, sha).strip().splitlines()]
+        src = [(pth, int(a), int(d)) for a, d, pth in cols
+               if pth.startswith("fl4write/") and pth.endswith(".py") and a != "-"]
+        tests = [pth for a, d, pth in cols if pth.startswith("tests/")]
+        if not src or not tests:
+            continue
+        path = max(src, key=lambda t: t[1] + t[2])[0]
+        if sum(t[1] + t[2] for t in src) > 80:
+            excluded.append((sha, "too large (>80 changed lines across source)"))
+            continue
+        sub = git("diff", "-U0", parent, sha, "--", path)
+        if sub.strip():
+            specs.append({"id": f"hist-{sha[:10]}", "repo": "", "fix": sha, "path": path, "sub_patch": sub,
+                          "before": git("show", f"{parent}:{path}"), "after": git("show", f"{sha}:{path}"),
+                          "title": subject, "verified": False, "tests": tests})
+    return specs
+
+
+def _collect_fl4write(out: Path, excluded: list[tuple[str, str]]) -> tuple[dict, int, Path]:
+    out = out.parent / "history"
+    out.mkdir(parents=True, exist_ok=True)
+    for old in out.iterdir():
+        if old.is_dir():
+            shutil.rmtree(old)
+    specs = _fl4write_specs(excluded)
+    cases = _write_cases(out, specs, excluded, 1)
+    for case in cases.values():
+        case["tests"] = next(s["tests"] for s in specs if s["id"] == case["id"])
+    return cases, len(specs), out
+
+
+def _collect(args: argparse.Namespace, out: Path, excluded: list[tuple[str, str]]) -> tuple[dict, int, Path]:
+    """(every case of the source; specs tried; the directory they were written to)."""
+    if args.source == "fl4write":
+        return _collect_fl4write(out, excluded)
+    cases, n = _collect_registry(args, out, excluded)
+    return cases, n, out
+
+
+def _collapse_same_code(out: Path, cases: dict, excluded: list[tuple[str, str]]) -> None:
     # MECE within a source: the same code is ONE case. Two fixes at the same
     # base state of the same function (two issues, one body) collapse into the
     # case with the larger fix; the others are recorded as its aliases.
@@ -578,6 +605,8 @@ def main(argv: list[str] | None = None) -> int:
         excluded.append((drop, f"same code as {keep} (collapsed)"))
         cases.pop(drop)
         shutil.rmtree(out / drop)
+
+def _collapse_across_sources(args: argparse.Namespace, out: Path, cases: dict, excluded: list[tuple[str, str]]) -> None:
     # MECE across sources built into the same root: a case already carried by an
     # earlier source (same repository, commit and path, or the same BEFORE body)
     # is not built twice.
@@ -603,6 +632,8 @@ def main(argv: list[str] | None = None) -> int:
                 excluded.append((cid, f"after body is a before body in {other.parent.name}"))
                 cases.pop(cid)
                 shutil.rmtree(out / cid)
+
+def _drop_crossings(out: Path, cases: dict, excluded: list[tuple[str, str]]) -> None:
     # the same code must never be both clean and defective: an AFTER window whose
     # body is some case's BEFORE window (a later fix touched the same function)
     # is dropped — a finding there would be a false positive for one case and a
@@ -614,6 +645,8 @@ def main(argv: list[str] | None = None) -> int:
         excluded.append((cid, "after body is a before body (same code labelled clean and defective)"))
         cases.pop(cid)
         shutil.rmtree(out / cid)
+
+def _finalize(args: argparse.Namespace, out: Path, cases: dict, excluded: list[tuple[str, str]], n_specs: int) -> int:
     body = {k: {kk: vv for kk, vv in v.items()} for k, v in cases.items()}
     digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     atomic_write(out / "cases.json", json.dumps(

@@ -47,6 +47,33 @@ def corpora() -> dict[str, tuple[Path, dict]]:
     return found
 
 
+def _index_corpus(source: str, root: Path, data: dict, state: dict) -> None:
+    """Every case of one corpus: language consistency, identity, shared bodies."""
+    for cid, row in data["cases"].items():
+        state["total"] += 1
+        lang = row.get("language") or ("Python" if source == "history" else _b.language_of(row["path"]))
+        derived = _b.language_of(row["path"], (root / cid / "before.py.txt").read_text(encoding="utf-8"))
+        header_ok = row["path"].endswith(".h") and lang in ("C", "C++") and derived in ("C", "C++")
+        if lang != derived and not header_ok:
+            state["problems"].append(f"{source}/{cid}: recorded language {lang!r} != derived {derived!r}")
+        if lang == "Other":
+            state["other"][row["path"].rsplit(".", 1)[-1]] += 1
+        state["by_language"][lang][source] += 1
+        bw = hashlib.sha256((root / cid / "before.py.txt").read_bytes()).hexdigest()
+        key = (row.get("repo", ""), row["fix"], row["path"], bw)
+        if key in state["seen_keys"] and state["seen_keys"][key] != f"{source}/{cid}":
+            state["problems"].append(f"duplicate case {key[:3]}: {state['seen_keys'][key]} and {source}/{cid}")
+        state["seen_keys"][key] = f"{source}/{cid}"
+        if bw in state["before_bodies"]:
+            state["problems"].append(f"shared BEFORE body: {source}/{cid} and {state['before_bodies'][bw]}")
+        aw = hashlib.sha256((root / cid / "after.py.txt").read_bytes()).hexdigest()
+        if aw in state["after_bodies"]:
+            state["problems"].append(f"shared AFTER body: {source}/{cid} and {state['after_bodies'][aw]}")
+        state["before_bodies"][bw] = f"{source}/{cid}"
+        state["after_bodies"][aw] = f"{source}/{cid}"
+
+
+
 def check(verbose: bool = True) -> dict:
     """Two passes, so the result does not depend on source order (the first
     version was order-dependent: reversed, it found 17 crossings the forward
@@ -59,35 +86,11 @@ def check(verbose: bool = True) -> dict:
     by_language: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     other: collections.Counter = collections.Counter()
     total = 0
-    sources = sorted(corpora().items())
-    for source, (root, data) in sources:
-        for cid, row in data["cases"].items():
-            total += 1
-            lang = row.get("language") or ("Python" if source == "history" else _b.language_of(row["path"]))
-            derived = _b.language_of(row["path"], (root / cid / "before.py.txt").read_text(encoding="utf-8"))
-            # a header's C/C++ is judged by content at build time on the WHOLE file;
-            # the window may lack the hint, so for .h the recorded C/C++ stands
-            header_ok = row["path"].endswith(".h") and lang in ("C", "C++") and derived in ("C", "C++")
-            if lang != derived and not header_ok:
-                problems.append(f"{source}/{cid}: recorded language {lang!r} != derived {derived!r}")
-            if lang == "Other":
-                other[row["path"].rsplit(".", 1)[-1]] += 1
-            by_language[lang][source] += 1
-            tag = f"{source}/{cid}"
-            bw = hashlib.sha256((root / cid / "before.py.txt").read_bytes()).hexdigest()
-            aw = hashlib.sha256((root / cid / "after.py.txt").read_bytes()).hexdigest()
-            key = (row.get("repo", ""), row["fix"], row["path"], bw)
-            if key in seen_keys and seen_keys[key] != tag:
-                problems.append(f"duplicate case {key[:3]}: {seen_keys[key]} and {tag}")
-            seen_keys[key] = tag
-            if bw in before_bodies:
-                problems.append(f"shared BEFORE body: {tag} and {before_bodies[bw]}")
-            if aw in after_bodies:
-                problems.append(f"shared AFTER body: {tag} and {after_bodies[aw]}")
-            before_bodies.setdefault(bw, tag)
-            after_bodies.setdefault(aw, tag)
-        for pin_key, pin_value in (data.get("unselected_extensions") or {}).items():
-            other[pin_key] += pin_value
+    state = {"seen_keys": seen_keys, "before_bodies": before_bodies, "after_bodies": after_bodies,
+             "by_language": by_language, "other": other, "problems": problems, "total": 0}
+    for source, (root, data) in sorted(corpora().items()):
+        _index_corpus(source, root, data, state)
+    total = state["total"]
     # the same code is never both clean and defective — across sources included
     for aw, after_tag in after_bodies.items():
         if aw in before_bodies and before_bodies[aw] != after_tag:
@@ -95,7 +98,7 @@ def check(verbose: bool = True) -> dict:
     gaps = [lang for lang in KNOWN_LANGUAGES if lang not in by_language]
     table = {lang: dict(sources_) for lang, sources_ in sorted(by_language.items(), key=lambda kv: -sum(kv[1].values()))}
     if verbose:
-        print(f"MECE check over {total} cases in {len(sources)} corpora")
+        print(f"MECE check over {total} cases in {len(corpora())} corpora")
         print(f"  {'language':12s} {'cases':>6s}  sources")
         for lang, sources_ in table.items():
             print(f"  {lang:12s} {sum(sources_.values()):6d}  {sources_}")

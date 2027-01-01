@@ -81,6 +81,52 @@ def near_fixed_lines(row: dict, case: dict) -> bool:
     return bool(anchors) and min(abs(int(row["line"]) - a) for a in anchors) <= 2
 
 
+def _scan_before(case: dict, cfg, use_ruff: bool, after_rows: dict, by_fixed: dict, state: dict) -> None:
+    """Every bar for one BEFORE window: at the fix's lines, by mechanism, and
+    fix-consistent (the same rule does not fire on the fixed lines after)."""
+    _, diff = build_case_diff(case)
+    static = actionable(_rows(comorbidity.scan_diff(diff, cfg)))
+    ruff = actionable(ruff_rows(case["planted"]["path"], next(iter(case["files"].values())))) if use_ruff else []
+    fixed = case["id"].rsplit("-", 1)[0]
+    a_case = by_fixed.get(fixed)
+    for name, rows in (("static", static), ("ruff", ruff), ("union", static + ruff)):
+        hit = [r for r in rows if finding_at_planted_location(r, case)]
+        if hit:
+            state["tools"][name][0].add(case["id"])
+        if [r for r in hit if finding_hits_planted(r, case)]:
+            state["tools"][name][1].add(case["id"])
+        for r in hit:
+            state["rule_hits"][(name, r["rule_id"])] += 1
+            persists = a_case is not None and any(
+                x["rule_id"] == r["rule_id"] and min(abs(int(x["line"]) - a) for a in a_case["after_lines"]) <= 2
+                for x in after_rows.get(fixed, []))
+            state["rule_hits"][(name, r["rule_id"], "persists-after" if persists else "fix-consistent")] += 1
+            if not persists:
+                state["tools"][name][2].add(case["id"])
+    parts = case["origin"].split(" ")
+    repo = parts[1].split("/")[0] if len(parts) > 3 else "fl4write"
+    caught = bool(case["id"] in state["tools"]["union"][0])
+    state["per_repo"][repo][0] += caught
+    state["per_repo"][repo][1] += 1
+    if case.get("verified"):
+        state["verified"][0] += caught
+        state["verified"][1] += 1
+
+
+def _scan_after(case: dict, cfg, use_ruff: bool, state: dict) -> None:
+    """Noise on one fixed window: any actionable finding, and one on the fixed lines."""
+    _, diff = build_case_diff(case)
+    static = actionable(_rows(comorbidity.scan_diff(diff, cfg)))
+    path = next(iter(case["files"]))
+    ruff = actionable(ruff_rows(path, case["files"][path])) if use_ruff else []
+    for name, rows in (("static", static), ("ruff", ruff), ("union", static + ruff)):
+        if rows:
+            state["fp_noise"][name] += 1
+            if any(near_fixed_lines(r, case) for r in rows):
+                state["fp_recurrence"][name] += 1
+
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", choices=("history", "swebench"), required=True)
@@ -102,53 +148,13 @@ def main(argv: list[str] | None = None) -> int:
     rule_hits: collections.Counter = collections.Counter()
     per_repo: dict[str, list[int]] = collections.defaultdict(lambda: [0, 0])
     verified = [0, 0]
+    state = {"tools": tools, "rule_hits": rule_hits, "per_repo": per_repo, "verified": verified,
+             "fp_noise": fp_noise, "fp_recurrence": fp_recurrence}
+    by_fixed = {c["id"].rsplit("-", 1)[0]: c for c in after}
     for case in before:
-        _, diff = build_case_diff(case)
-        static = actionable(_rows(comorbidity.scan_diff(diff, cfg)))
-        ruff = actionable(ruff_rows(case["planted"]["path"], next(iter(case["files"].values())))) if args.ruff else []
-        for name, rows in (("static", static), ("ruff", ruff), ("union", static + ruff)):
-            hit = [r for r in rows if finding_at_planted_location(r, case)]
-            if hit:
-                tools[name][0].add(case["id"])
-                for r in hit:
-                    rule_hits[(name, r["rule_id"])] += 1
-            # the mechanism bar: the same finding must also carry >= 2 of the
-            # issue title's content words — a lint hit on the changed line for an
-            # unrelated reason (raise-without-from, zip-without-strict) is a
-            # coincidence, not a catch
-            if [r for r in hit if finding_hits_planted(r, case)]:
-                tools[name][1].add(case["id"])
-            # the fix-consistency bar (word-free): the same rule fires at the fix's
-            # lines BEFORE and does not fire on the fixed lines AFTER — the rule
-            # flagged the thing the fix changed. A hit that persists after the fix
-            # was a coincidence on the changed line.
-            fixed = case["id"].rsplit("-", 1)[0]
-            if fixed in after_rows:
-                a_case = next(c for c in after if c["id"].rsplit("-", 1)[0] == fixed)
-                for r in hit:
-                    persists = any(x["rule_id"] == r["rule_id"] and min(abs(int(x["line"]) - a) for a in a_case["after_lines"]) <= 2
-                                   for x in after_rows[fixed])
-                    rule_hits[(name, r["rule_id"], "fix-consistent" if not persists else "persists-after")] += 1
-                    if not persists:
-                        tools[name][2].add(case["id"])
-        parts = case["origin"].split(" ")
-        repo = parts[1].split("/")[0] if len(parts) > 3 else "fl4write"
-        caught = bool(case["id"] in tools["union"][0])
-        per_repo[repo][0] += caught
-        per_repo[repo][1] += 1
-        if case.get("verified"):
-            verified[0] += caught
-            verified[1] += 1
+        _scan_before(case, cfg, args.ruff, after_rows, by_fixed, state)
     for case in after:
-        _, diff = build_case_diff(case)
-        static = actionable(_rows(comorbidity.scan_diff(diff, cfg)))
-        path = next(iter(case["files"]))
-        ruff = actionable(ruff_rows(path, case["files"][path])) if args.ruff else []
-        for name, rows in (("static", static), ("ruff", ruff), ("union", static + ruff)):
-            if rows:
-                fp_noise[name] += 1
-                if any(near_fixed_lines(r, case) for r in rows):
-                    fp_recurrence[name] += 1
+        _scan_after(case, cfg, args.ruff, state)
     n, m = len(before), len(after)
 
     def line(label: str, k: int, total: int) -> str:

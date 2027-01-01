@@ -547,13 +547,10 @@ def run_measurement(config: RepoConfig, runs: int = 5,
     return report
 
 
-def format_summary(report: dict) -> str:
-    lines = []
-    r = report["route"]
-    lines.append(f"# fl4write reliability report ({r['model']} @ {r['endpoint']}, "
-                 f"T={r['temperature']}, seed={r['seed']})")
-    d = report["determinism"]
+def _verify_and_determinism_lines(report: dict) -> list[str]:
+    lines: list[str] = []
     v = report.get("verify") or {}
+    d = report["determinism"]
     if v:
         vr, vc = v.get("recall", {}), v.get("clean", {})
         lines.append(f"\n## Shipped tests executed (the deterministic oracle)\n"
@@ -573,6 +570,12 @@ def format_summary(report: dict) -> str:
         lines.append(f"  - {cid}: {c['agreement_rate']:.1%} agreement, "
                      f"{c['distinct_signatures']} distinct signatures, "
                      f"{c['flag_flips']} flag flips, {c['severity_flips']} severity flips")
+    return lines
+
+
+def _recall_lines(report: dict) -> list[str]:
+    lines: list[str] = []
+    rc = report["recall"]
     rc = report["recall"]
     lines.append(f"\n## Planted-defect recall\n- any-finding: {rc['recall_any']:.1%}  "
                  f"actionable (Crit/Major): {rc['recall_actionable']:.1%}  "
@@ -606,6 +609,12 @@ def format_summary(report: dict) -> str:
         lines.append(f"  - {cls}: any={any_n}/{c.get('cases', 0)} "
                      f"actionable={act_n}/{c.get('cases', 0)} "
                      f"planted={c.get('planted_actionable_cases', 0)}/{c.get('cases', 0)}")
+    return lines
+
+
+def _fp_lines(report: dict) -> list[str]:
+    lines: list[str] = []
+    fp = report["false_positives"]
     fp = report["false_positives"]
     lines.append(f"\n## False positives (clean diffs)\n- noise: {fp['noise_fp_rate']:.1%}  "
                  f"actionable defect-claims: {fp['actionable_fp_rate']:.1%} "
@@ -616,6 +625,11 @@ def format_summary(report: dict) -> str:
     if fp.get("law_note_rate") is not None:
         lines.append(f"- coverage-only law notes (excluded from actionable bar): "
                      f"{fp['law_note_rate']:.1%}")
+    return lines
+
+
+def _calibration_lines(report: dict) -> list[str]:
+    lines: list[str] = []
     cal = report["calibration"]
     lines.append(f"\n## Honest uncertainty\n- numeric confidence emitted by product: "
                  f"{cal['confidence_field_emitted']}")
@@ -636,6 +650,18 @@ def format_summary(report: dict) -> str:
     for sev, row in cal["table"].items():
         p = f"{row['precision']:.1%}" if row["precision"] is not None else "n/a"
         lines.append(f"  - {sev}: n={row['n']} tp={row['tp']} fp={row['fp']} precision={p}")
+    return lines
+
+
+def format_summary(report: dict) -> str:
+    lines = []
+    r = report["route"]
+    lines.append(f"# fl4write reliability report ({r['model']} @ {r['endpoint']}, "
+                 f"T={r['temperature']}, seed={r['seed']})")
+    lines += _verify_and_determinism_lines(report)
+    lines += _recall_lines(report)
+    lines += _fp_lines(report)
+    lines += _calibration_lines(report)
     lines.append(f"\ncall budget: {report['call_budget']}")
     return "\n".join(lines)
 

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import importlib.util
 import json
 import re
 import subprocess
@@ -25,23 +24,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fl4write.fidelity.metrics import wilson  # noqa: E402
 
+import _corpus_probe as _probe  # noqa: E402  (sibling module: tools/)
+
 HERE = Path(__file__).resolve().parent
 MYPY = [sys.executable, "-m", "mypy", "--check-untyped-defs", "--no-incremental", "--cache-dir=/dev/null",
         "--hide-error-context", "--no-pretty", "--no-error-summary",
         "--disable-error-code=import-untyped", "--disable-error-code=import-not-found"]
 ERR = re.compile(r"^(.*?):(\d+): error: (.*)  \[([a-z\-]+)\]$")
-
-
-def load_specs(limit: int) -> list[dict]:
-    spec = importlib.util.spec_from_file_location("b", HERE / "build-history-corpus.py")
-    b = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(b)
-    rows = [json.loads(ln) for ln in (Path.home() / ".local/state/fl4write-corpora/swebench-rows.jsonl").read_text().splitlines() if ln.strip()]
-    specs, _ = b.specs_from_swebench(rows)
-    specs = specs[:limit]
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        specs = list(pool.map(b.fetch_before, specs))
-    return [s for s in specs if s.get("before") is not None]
 
 
 def mypy_file(path: str, text: str) -> list[tuple[int, str]]:
@@ -77,16 +66,13 @@ _B = None
 
 
 def main(argv: list[str] | None = None) -> int:
-    global _B
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sample", type=int, default=300)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args(argv)
-    spec = importlib.util.spec_from_file_location("b", HERE / "build-history-corpus.py")
-    _B = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(_B)
-    specs = load_specs(args.sample)
+    global _B
+    specs, _B = _probe.load_specs(args.sample)
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         results = list(pool.map(one, specs))
     ok = [r for r in results if r and "error" not in r]
