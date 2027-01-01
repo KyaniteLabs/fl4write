@@ -66,8 +66,10 @@ print(json.dumps(out))
 def download(repo: str, sha: str, dst: Path) -> bool:
     url = f"https://github.com/{repo}/archive/{sha}.tar.gz"
     try:
+        from fl4write import http_client  # noqa: PLC0415  (no-redirect, no-proxy opener: MP2)
+
         req = urllib.request.Request(url, headers={"User-Agent": "fl4write-probe"})
-        with urllib.request.urlopen(req, timeout=120) as r, tempfile.NamedTemporaryFile(suffix=".tgz", delete=False) as tmp:
+        with http_client.urlopen(req, timeout=120) as r, tempfile.NamedTemporaryFile(suffix=".tgz", delete=False) as tmp:
             tmp.write(r.read())
         with tarfile.open(tmp.name) as tf:
             members = tf.getmembers()

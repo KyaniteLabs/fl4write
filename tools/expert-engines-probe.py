@@ -14,6 +14,7 @@ import argparse
 import collections
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -59,7 +60,10 @@ def engine_rows(engine: str, path: str, text: str) -> list[tuple[int, str]]:
         f = Path(d) / "m.py"
         f.write_text(text)
         if engine == "pyright":
-            (Path(d) / "pyrightconfig.json").write_text(json.dumps(PYRIGHT_CONFIG))
+            cfg = Path(d) / "pyrightconfig.json"
+            cfg_tmp = Path(d) / "pyrightconfig.json.tmp"
+            cfg_tmp.write_text(json.dumps(PYRIGHT_CONFIG))
+            os.replace(cfg_tmp, cfg)  # atomic even in a scratch dir: the repo's MP5 law
             res = subprocess.run(PYRIGHT + ["m.py"], cwd=d, capture_output=True, text=True, timeout=300)
             try:
                 out = []
