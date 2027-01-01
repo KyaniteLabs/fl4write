@@ -287,7 +287,7 @@ def test_labelled_fixture_scores_offline_without_telemetry(isolated_home):
     assert not isolated_home.exists()  # metrics never emit
 
 
-def test_example_end_to_end_matches_the_pinned_verdict(capsys):
+def test_example_end_to_end_matches_the_pinned_verdict(capsys, tmp_path):
     expected = json.loads((EXAMPLE / "expected.json").read_text(encoding="utf-8"))
     title, _, body = (EXAMPLE / "pr.md").read_text(encoding="utf-8").partition("\n")
     argv = ["score", "--request", str(EXAMPLE / "issue.md"), "--pr-title", title, "--pr-body-text", body.strip(),
@@ -297,6 +297,15 @@ def test_example_end_to_end_matches_the_pinned_verdict(capsys):
     assert fidelity_main(argv) == 0
     second = json.loads(capsys.readouterr().out)
     assert first["signature"] == second["signature"] and first == expected
+    # git counts each hunk as written (no --recount): a header that overstates its body is a corrupt patch.
+    # Run from outside the repository: from a subdirectory inside it, git silently skips every path.
+    numstat = subprocess.run(["git", "apply", "--numstat", str(EXAMPLE / "pr.diff")],
+                             capture_output=True, text=True, cwd=tmp_path, check=False)
+    assert numstat.returncode == 0, numstat.stderr
+    assert [row.split("\t")[2] for row in numstat.stdout.splitlines()] == [
+        "billing/client.py", "billing/config.py", "tests/billing/test_client.py", "webhooks/sender.py",
+        "billing/models.py", "uv.lock", ".forgejo/workflows/ci.yml"]
+    assert expected["diff"]["paths_seen"] == len(numstat.stdout.splitlines())
 
 
 def test_cli_module_ships_and_exits_zero_for_every_outcome(tmp_path, isolated_home):

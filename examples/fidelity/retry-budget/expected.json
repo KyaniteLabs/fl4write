@@ -3,7 +3,7 @@
   "confidence": 0.6,
   "coverage": 1.0,
   "diff": {
-    "chars_seen": 2838,
+    "chars_seen": 2833,
     "chars_total": null,
     "paths_seen": 7,
     "truncated": false
