@@ -350,7 +350,11 @@ def _quotes(low: str) -> list[_Quote]:
             continue
         m = _QUOTED_CALL_RE.fullmatch(text)
         if m:
-            out.append(_Quote(open_at, m.group(1), tuple(int(n) for n in m.group(2).split(","))))
+            try:
+                ints = tuple(int(n) for n in m.group(2).split(","))
+            except ValueError:
+                continue  # more digits than int() reads: the message is untrusted text
+            out.append(_Quote(open_at, m.group(1), ints))
     return out
 
 
@@ -499,7 +503,11 @@ def _new_file_source(path_text: str) -> str | None:
     added = lines[start + 3:]
     if added and added[-1].startswith("\\"):
         added = added[:-1]  # "\ No newline at end of file"
-    if len(added) != int(counted.group(1)) or not all(line[:1] == "+" for line in added):
+    try:
+        declared = int(counted.group(1))
+    except ValueError:
+        return None  # more digits than int() reads: no file has that many lines
+    if len(added) != declared or not all(line[:1] == "+" for line in added):
         return None
     return "\n".join(line[1:] for line in added) + "\n"
 
@@ -529,24 +537,40 @@ def _sites(proof: _FileProof, subject: str) -> list[tuple[ast.Call, bool]] | Non
     return sites
 
 
+# A guard that names a time limit is on only as a literal finite positive number
+_TIME_LIMIT_GUARDS = frozenset({"timeout"})
+
+
 def _guard_on(call: ast.Call, guard: str) -> bool:
     """The call passes ``guard`` as its OWN keyword, set to a literal that is
-    on: not None or False or zero, which switch it off; not a negative
-    number; not a value computed elsewhere (a name, a call, f(timeout=...))."""
+    on for what the guard names: a time limit as a finite positive number of
+    seconds, any other guard as a flag, literally True. None or False or zero
+    switch it off; so does a negative or infinite number, a string (what it
+    means, `'disabled'` or `'utf-8'`, is not the tree's to read), a bool
+    passed as a time, and a value computed elsewhere (a name, a call,
+    f(timeout=...))."""
     for keyword in call.keywords:
         if keyword.arg == guard:
             value = keyword.value.value if type(keyword.value) is ast.Constant else None
-            if value is None:  # or not a literal at all
-                return False
-            if isinstance(value, (int, float)):  # False and 0 are not above zero
-                return value > 0
-            return isinstance(value, (str, bytes)) and bool(value)
+            if guard in _TIME_LIMIT_GUARDS:
+                if type(value) is int:  # an integer is always finite
+                    return value > 0
+                return type(value) is float and math.isfinite(value) and value > 0
+            return value is True
     return False
 
 
+# The methods whose first positional argument is a bound on a read; for any
+# other call that argument may be an identifier or a count of something else
+_BOUNDED_READS = frozenset({"read", "recv"})
+
+
 def _bounded(call: ast.Call) -> bool:
-    """The call's first positional argument is a literal positive integer: the
-    bound a reading of the call as `name()` says is missing."""
+    """The call is a read or a recv method whose first positional argument is a
+    literal positive integer: the bound a reading of the call as `name()` says
+    is missing. `loader.fetch(7)` passes an identifier, not a limit."""
+    if not isinstance(call.func, ast.Attribute) or call.func.attr not in _BOUNDED_READS:
+        return False
     first = call.args[0] if call.args else None
     return type(first) is ast.Constant and type(first.value) is int and first.value > 0
 

@@ -208,19 +208,21 @@ def test_a_message_with_several_claims_or_no_subject_is_left_alone(message) -> N
 @pytest.mark.parametrize("body", [
     "def load(path):\n    reader = open\n    return open(path, encoding='utf-8').read()\n",
     "def load(path):\n    return open(path, encoding='').read()\n",
-], ids=["plain-name-taken-as-a-value", "empty-string-guard"])
-def test_a_plain_name_taken_as_a_value_or_an_empty_literal_is_no_guard(body) -> None:
+    # a string is not read as a guard switched on: what `'utf-8'` or `'disabled'`
+    # means is not the tree's to read; the one literal that switches a flag on is
+    # True (the proof's first version refuted this one)
+    "def load(path):\n    return open(path, encoding='utf-8').read()\n",
+], ids=["plain-name-taken-as-a-value", "empty-string-guard", "string-guard"])
+def test_a_plain_name_taken_as_a_value_or_an_empty_or_string_literal_is_no_guard(body) -> None:
     assert _after_new_file("loader.py", body, "`open` reads the file without an encoding.") == "Major"
 
 
 @pytest.mark.parametrize("body, message", [
     ("def run(cmd):\n    return pool.run(cmd, check=True)\n",
      "pool.run is called without a check, so a failure reads as success."),
-    ("def load(path):\n    return open(path, encoding='utf-8').read()\n",
-     "`open` reads the file without an encoding."),
     ("def run(a):\n    return pool.execute(a, timeout=30)\n\n\ndef again(b):\n    return pool.execute(b, timeout=60)\n",
      "pool.execute is invoked without a timeout."),
-], ids=["boolean-guard", "string-guard", "every-call-guarded"])
+], ids=["boolean-guard", "every-call-guarded"])
 def test_every_call_passing_the_guard_as_its_own_keyword_is_refuted(body, message) -> None:
     assert _after_new_file("worker.py", body, message) == "Minor"
 

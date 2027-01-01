@@ -90,6 +90,9 @@ REFUTED = [
      "pool.execute is invoked without a timeout. A stuck lock holder blocks the worker indefinitely."),
     # ...and the guard named in backticks
     ("worker.py", WORKER, "pool.execute runs without a `timeout`."),
+    # a guard that is a flag is on as a literal True
+    ("worker.py", "def run(cmd):\n    return pool.run(cmd, check=True)\n",
+     "pool.run is called without a check, so a failure reads as success."),
     # 2. a call called unbounded, written without the bound the source passes
     ("drain.py", DRAIN,
      "`conn.recv()` pulls the whole datagram into memory with no size limit."),
@@ -101,7 +104,7 @@ REFUTED = [
 
 @pytest.mark.parametrize("path, body, message", REFUTED,
                          ids=["guard-present-backticked", "guard-present-bare", "guard-named-in-backticks",
-                              "bound-dropped", "snippet-absent"])
+                              "flag-present-true", "bound-dropped", "snippet-absent"])
 def test_claim_the_hunk_contradicts_is_not_actionable(monkeypatch, path, body, message) -> None:
     assert _severity(monkeypatch, _new_file(path, body), path, message) == "Minor"
 
@@ -130,6 +133,17 @@ KEPT = [
      "`pool.execute` is invoked without a timeout.", "guard-zero"),
     ("worker.py", "def run(query):\n    return pool.run(query, check=False)\n",
      "pool.run is called without a check, so a failure reads as success.", "guard-false"),
+    # a time limit is on only as a literal finite positive number of seconds: a
+    # string, a bool and an infinite float each leave the call without a timeout
+    ("worker.py", "def run(query):\n    return pool.execute(query, timeout='disabled')\n",
+     "pool.execute is invoked without a timeout.", "timeout-is-a-string"),
+    ("worker.py", "def run(query):\n    return pool.execute(query, timeout=True)\n",
+     "pool.execute is invoked without a timeout.", "timeout-is-true"),
+    ("worker.py", "def run(query):\n    return pool.execute(query, timeout=1e999)\n",
+     "pool.execute is invoked without a timeout.", "timeout-is-infinite"),
+    # a string is not read as switching a flag on either
+    ("worker.py", "def run(cmd):\n    return pool.run(cmd, check='disabled')\n",
+     "pool.run is called without a check, so a failure reads as success.", "flag-is-a-string"),
     # the guard is on another call in the same file
     ("worker.py", "def run(url):\n    sock.settimeout(5)\n    return opener.open(url).read()\n",
      "`opener.open` is invoked without a timeout.", "guard-on-another-call"),
@@ -145,6 +159,15 @@ KEPT = [
     # 2. the read really is unbounded
     ("drain.py", "def drain(conn):\n    return conn.recv()\n",
      "`conn.recv()` pulls the whole datagram into memory with no size limit.", "unbounded-true"),
+    # the positive integer is an identifier, not a bound: only a read or a recv takes a size
+    ("loader.py", "def load(key):\n    return loader.fetch(7)\n",
+     "loader.fetch() loads the entire object into memory with no size limit.", "id-is-not-a-bound"),
+    # the bounded read is the element of a comprehension or a generator
+    # expression: it runs once per iteration, like the body of a loop
+    ("drain.py", "def drain(conn, peers):\n    return [conn.recv(4096) for _ in peers]\n",
+     "`conn.recv()` pulls the whole datagram into memory with no size limit.", "bound-in-a-comprehension"),
+    ("drain.py", "def drain(conn, peers):\n    return b''.join(conn.recv(4096) for _ in peers)\n",
+     "`conn.recv()` pulls the whole datagram into memory with no size limit.", "bound-in-a-generator-expression"),
     # the omitted argument is a variable, not a bound: `name()` may just be a mention
     ("drain.py", "def drain(conn, size):\n    return conn.recv(size)\n",
      "`conn.recv()` returns the whole datagram with no error handling.", "argument-is-a-variable"),
@@ -218,6 +241,24 @@ def test_no_hunk_text_for_the_path_fails_open(monkeypatch) -> None:
                       message="pool.execute is invoked without a timeout.")
     analyzer_gates._apply_source_contradiction_ceiling([finding], {})
     assert finding.severity == "Major"
+
+
+def test_hostile_numbers_never_crash_and_prove_nothing() -> None:
+    # int() refuses a run of more than 4,300 digits. The message and the hunk
+    # header are untrusted text: neither may raise out of the ceiling, and
+    # neither says anything about the file.
+    from fl4write import analyzer_gates
+    from fl4write.models import Finding
+
+    too_long = "9" * 5000
+    quoted = Finding(rule_id="security", severity="Major", path="retry.py", line=1,
+                     message=f"run_with_retry gives up after 3 attempts (range(1, {too_long})).")
+    worker = Finding(rule_id="security", severity="Major", path="worker.py", line=1,
+                     message="pool.execute is invoked without a timeout.")
+    hostile_count = _new_file("worker.py", WORKER).replace("+1,2 @@", f"+1,{too_long} @@")
+    analyzer_gates._apply_source_contradiction_ceiling(
+        [quoted, worker], {"retry.py": _new_file("retry.py", RETRY), "worker.py": hostile_count})
+    assert [quoted.severity, worker.severity] == ["Major", "Major"]
 
 
 # --- the replay measures what the product does ---------------------------------
