@@ -33,7 +33,7 @@ _PEM_HEADER = "-----BEGIN " + "(?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
 _LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ssh-user", re.compile(r"\bssh\s+" + _OP_USER + r"@", re.IGNORECASE)),
     ("private-host", re.compile(r"\b(?:" + _PRIVATE_HOST + r"|" + _MAC_HOST + r"(?:book-air|-mini)?|Mac\.lan)\b", re.IGNORECASE)),
-    ("home-path", re.compile(r"/(?:home|Users)/" + _OP_USER + r"(?:/|\b)")),
+    ("home-path", re.compile(r"/(?:home|Users)/" + _OP_USER + r"[A-Za-z0-9._-]*(?:/|\b)")),
     ("legacy-secret-store", re.compile(re.escape(_SINTER_DIR))),
     ("raw-pem", re.compile(_PEM_HEADER)),
 )

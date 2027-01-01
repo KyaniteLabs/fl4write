@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 
 from .fidelity.metrics import wilson
-from .reliability_fp import ACTIONABLE
+from .reliability_fp import ACTIONABLE, _is_law_note
 
 # How far a finding's line may sit from the planted line and still be the
 # same location (a reviewer may anchor the statement, the call or the def).
@@ -227,7 +227,7 @@ def planted_label(case: dict) -> dict | None:
 
 def _words_hit(label: dict, text: str) -> bool:
     """Secondary bar for history labels: enough of the fix subject's content
-    words appear in the finding's rule_id + message."""
+    words appear in the finding's message."""
     words = label.get("mechanism_words") or []
     need = min(MIN_MECHANISM_WORDS, len(words))
     return need == 0 or sum(1 for w in words if w in text) >= need
@@ -250,39 +250,39 @@ def _is_coverage_request(message: str) -> bool:
 
 def finding_hits_planted(finding: dict, case: dict) -> bool:
     """True when a finding names the planted defect of ``case``: anchored in
-    the case (line within PLANTED_LINE_WINDOW when on the planted file — a
+    the case (line > 0 within PLANTED_LINE_WINDOW when on the planted file — a
     finding anchored on the failing test that proves the defect still
-    counts), every marker group of the label matched by rule_id + message,
-    and not a request for a test."""
+    counts), every marker group of the label matched by message,
+    and not a coverage-only law note or request for a test."""
     label = planted_label(case)
-    if label is None or _is_coverage_request(finding.get("message", "")):
+    if label is None or _is_law_note(finding) or _is_coverage_request(finding.get("message", "")):
         return False
     path = finding.get("path")
     if path == label["path"]:
         line = int(finding.get("line") or 0)
         anchors = label.get("lines") or [label["line"]]
-        if line and min(abs(line - a) for a in anchors) > label.get("line_window", PLANTED_LINE_WINDOW):
+        if line <= 0 or min(abs(line - a) for a in anchors) > label.get("line_window", PLANTED_LINE_WINDOW):
             return False
     elif path not in case.get("files", {}):
         return False
-    text = f"{finding.get('rule_id', '')} {finding.get('message', '')}".lower()
+    text = str(finding.get("message", "")).lower()
     if "markers" in label:
         return all(any(alt.lower() in text for alt in group) for group in label["markers"])
     return _words_hit(label, text)
 
 
 def finding_at_planted_location(finding: dict, case: dict) -> bool:
-    """The location bar alone: path matches and the line is within the window
+    """The location bar alone: path matches and line > 0 is within the window
     of a line the fix changed (or the planted line). Mechanism not required."""
     label = planted_label(case)
-    if label is None or _is_coverage_request(finding.get("message", "")):
+    if label is None or _is_law_note(finding) or _is_coverage_request(finding.get("message", "")):
         return False
     if finding.get("path") != label["path"]:
         return False
     line = int(finding.get("line") or 0)
     anchors = label.get("lines") or [label["line"]]
     window = label.get("line_window", PLANTED_LINE_WINDOW)
-    return not line or min(abs(line - a) for a in anchors) <= window
+    return line > 0 and min(abs(line - a) for a in anchors) <= window
 
 
 _PLANTED_BARS = ("any", "actionable")

@@ -879,11 +879,15 @@ def analyze(
         if plane_down == n:
             raise ModelPlaneDown(
                 f"model plane down — all {n} signature-vote samples dead: {last_err}")
-        if truncated == n:
-            # GH #53: every sample answered and every sample was cut off at
-            # the token budget — the distinct class the review lane keys on.
+        if truncated > 0 and (plane_down + truncated) == n:
+            # GH #53: every sample that answered was cut off at the token
+            # budget (even if others hit a transient outage) — the plane is
+            # not dead, so surface the truncation class the review lane keys on.
+            detail = (f"all {n} signature-vote samples truncated"
+                      if truncated == n
+                      else f"{truncated}/{n} signature-vote samples truncated ({plane_down} plane-down)")
             raise ModelTruncated(
-                f"all {n} signature-vote samples truncated — not a dead model: {last_err}")
+                f"{detail} — not a dead model: {last_err}")
         raise ModelUnavailable(f"all {n} signature-vote samples failed: {last_err}")
 
     counts = Counter(sigs)

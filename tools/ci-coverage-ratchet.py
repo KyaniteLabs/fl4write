@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -12,9 +13,6 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-
-from fl4write.telemetry import TelemetryCustodyError
-from fl4write.writeguard import OutOfBoundsWrite
 
 PROTECTED_SECURITY_MODULES: tuple[str, ...] = (
     "fl4write/writeguard.py",
@@ -27,6 +25,8 @@ PROTECTED_SECURITY_MODULES: tuple[str, ...] = (
     "fl4write/junit_parse.py",
     "fl4write/static_checks.py",
     "fl4write/static_checks_ast.py",
+    "fl4write/static_checks_mp1.py",
+    "fl4write/config_law.py",
     "fl4write/comorbidity.py",
 )
 TOLERANCE = 0.15
@@ -144,10 +144,9 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
-    except (OutOfBoundsWrite, TelemetryCustodyError):
-        raise
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
+    except BaseException:  # fl4write: allow-MP1: unlinks temp file (OSError suppressed) then bare re-raise preserves guard identity
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
 
 

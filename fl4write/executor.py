@@ -404,9 +404,7 @@ def _push_token_env(workdir: Path, token: str) -> dict[str, str]:
     try:
         helper.write_text("#!/bin/sh\nprintf '%s\\n' " + shlex.quote(token) + "\n")
         helper.chmod(stat.S_IRUSR | stat.S_IXUSR)
-    except (OutOfBoundsWrite, TelemetryCustodyError):
-        raise
-    except BaseException:
+    except BaseException:  # fl4write: allow-MP1: removes temp askpass dir (ignore_errors=True) then bare re-raise preserves guard identity
         shutil.rmtree(askpass_dir, ignore_errors=True)
         raise
     env = _sandbox_env()

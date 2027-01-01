@@ -31,9 +31,9 @@ class TestTrustDecision:
         assert _run({"a.py": "x = 1\n"}) is None
         assert rv.shipped_test_paths({"a.py": "", "tests/test_x.py": "", "x_test.py": ""}) == ["tests/test_x.py", "x_test.py"]
 
-    def test_the_decision_is_about_where_the_content_came_from(self):
+    def test_the_decision_is_about_where_the_content_came_from(self, tmp_path):
         assert _run({"a.py": "x = 1\n", "test_a.py": PASSING}, trusted=None)["outcome"] == "skipped"
-        out = _run({"a.py": "x = 1\n", "test_a.py": PASSING}, provenance=Path("/Users/somewhere/else/corpus/case-1"))
+        out = _run({"a.py": "x = 1\n", "test_a.py": PASSING}, provenance=tmp_path.parent / "outside-corpus" / "case-1")
         assert out["outcome"] == "skipped" and "trusted root" in out["reason"]
 
     def test_an_absolute_key_inside_the_root_writes_nothing(self, tmp_path):
@@ -47,7 +47,7 @@ class TestTrustDecision:
         out = _run({"deep/../../../fl4write-verify-escape.py": "x = 1\n", "test_a.py": PASSING}, trusted=tmp_path, provenance=tmp_path)
         assert out["outcome"] == "skipped"
         assert not (tmp_path.parent.parent / "fl4write-verify-escape.py").exists()
-        assert not Path("/Users/simongonzalezdecruz/fl4write-verify-escape.py").exists()
+        assert not (Path.home() / "fl4write-verify-escape.py").exists()
 
     def test_a_planted_symlink_is_not_followed(self, tmp_path):
         # the case's own test replaces a module with a symlink to an operator
@@ -131,8 +131,31 @@ class TestEvidence:
         assert out["outcome"] == "error" and "disagrees" in out["reason"]
 
     def test_the_entire_filesystem_is_not_a_trusted_root(self):
-        out = _run({"a.py": "x = 1\n", "test_a.py": PASSING}, trusted=Path("/"), provenance=Path("/"))
-        assert out["outcome"] == "skipped" and "entire filesystem" in out["reason"]
+        for root in (Path("/"), Path("/usr/..")):
+            assert root.resolve() == Path("/")
+            out = _run({"a.py": "x = 1\n", "test_a.py": PASSING}, trusted=root, provenance=root)
+            assert out["outcome"] == "skipped" and "entire filesystem" in out["reason"]
+
+    def test_errno_111_is_a_real_failure_not_a_sandbox_limit(self, tmp_path):
+        junit = tmp_path / "junit.xml"
+        junit.write_text(
+            '<testsuites><testsuite tests="1" failures="1">'
+            '<testcase classname="t" name="test_conn">'
+            '<failure>OSError: [Errno 111] Connection refused</failure>'
+            '</testcase></testsuite></testsuites>',
+            encoding="utf-8",
+        )
+        assert rv._from_junit(junit, 1, "fail")["outcome"] == "fail"
+
+    def test_bwrap_mounts_tmpfs_before_scratch_and_seatbelt_escapes_paths(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(rv.sys, "platform", "linux")
+        monkeypatch.setattr(rv.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+        wrapper = rv._sandbox_wrapper(tmp_path, tmp_path / "probe.py")
+        assert wrapper is not None
+        assert wrapper.index("--tmpfs") < wrapper.index("--bind")
+        assert rv._escape_seatbelt_path('/tmp/a"b\\c') == '/tmp/a\\"b\\\\c'
+        assert rv._escape_seatbelt_path("/tmp/bad\nline") is None
+        assert rv._escape_seatbelt_path("/tmp/bad\x00nul") is None
 
     def test_a_hanging_test_is_an_error_not_a_pass(self):
         hanging = "import time\n\n\ndef test_hangs():\n    time.sleep(30)\n"

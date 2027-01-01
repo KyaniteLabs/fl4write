@@ -284,6 +284,28 @@ def _prove_sample(cases: dict, n: int, scratch: Path, out: Path) -> dict:
     return proven
 
 
+def proof_summary(proven: dict[str, dict]) -> tuple[str, dict]:
+    """Compute defect_lane and proof_sample metadata from a proof map.
+    A mined source enters the defect lane only when >= 10 sampled fixes are
+    ALL fail-before/pass-after."""
+    sampled = len(proven)
+    fail_pass = sum(1 for v in proven.values() if v.get("before") == "fail" and v.get("after") == "pass")
+    pass_parent = sum(1 for v in proven.values() if v.get("before") == "pass")
+    lane = "proven" if (sampled >= 10 and fail_pass == sampled) else "unproven"
+    if sampled == 0:
+        note = "no proof sample recorded yet"
+    elif lane == "proven":
+        note = f"{fail_pass} of {sampled} sampled fixes fail on parent and pass on fix"
+    else:
+        note = f"{pass_parent} of {sampled} sampled fixes pass on the parent tree; lane stays unproven"
+    return lane, {
+        "sampled": sampled,
+        "fail_before_pass_after": fail_pass,
+        "pass_on_parent_too": pass_parent,
+        "note": note,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, default=Path.home() / ".local/share/fl4write/corpora")
@@ -324,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     B.atomic_write(out / "cases.json", json.dumps({"schema": "fl4write.reliability-corpus-history/v1", "source": "swift_history",
                                                     "digest": digest, "cases": body,
                                                     "excluded": [{"id": i, "reason": r} for i, r in excluded]}, indent=1, sort_keys=True))
+    lane, proof_sample = proof_summary(proven)
     pin = {"source": {"kind": "git-mined", "repos": repos, "selection": "fix-subject commits that change a non-test .swift file and a test, <= 80 changed lines"},
            "builder": "tools/build-swift-corpus.py", "built_cases": len(cases), "digest": digest,
            "by_language": {"Swift": len(cases)}, "by_repo": dict(sorted(Counter(c["repo"] for c in body.values()).items())),
@@ -332,10 +355,8 @@ def main(argv: list[str] | None = None) -> int:
            # fixes (two samples, two window generations) had tests that PASS on
            # the parent tree — the "fix + test changed" signal mines fix commits,
            # not test-proven defects
-           "defect_lane": "unproven" if not any(v.get("before") == "fail" and v.get("after") == "pass" for v in proven.values()) else "proven",
-           "proof_sample": {"sampled": len(proven),
-                            "fail_before_pass_after": sum(1 for v in proven.values() if v.get("before") == "fail" and v.get("after") == "pass"),
-                            "pass_on_parent_too": sum(1 for v in proven.values() if v.get("before") == "pass")},
+           "defect_lane": lane,
+           "proof_sample": proof_sample,
            "excluded": dict(Counter(r.split(":")[0].split(" in ")[0] for _, r in excluded))}
     corpora = HERE / "corpora"
     corpora.mkdir(exist_ok=True)

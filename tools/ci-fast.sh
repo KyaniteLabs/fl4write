@@ -56,9 +56,11 @@ if [ -n "${FL4WRITE_SARIF_OUT:-}" ]; then
   # it is never read from the audited tree, which must not relax its own gate.
   : "${FL4WRITE_GUARD_EXCEPTIONS:?set FL4WRITE_GUARD_EXCEPTIONS to this repository law, e.g. OutOfBoundsWrite,TelemetryCustodyError}"
   : "${FL4WRITE_GUARD_BASES:?set FL4WRITE_GUARD_BASES to the classes that catch the guards by ancestry, e.g. RuntimeError}"
-python3 -m fl4write.comorbidity . --format sarif --fail-on any > "$FL4WRITE_SARIF_OUT"
+  python3 -m fl4write.comorbidity . --format sarif --fail-on any > "$FL4WRITE_SARIF_OUT"
 else
-  python3 -m fl4write.comorbidity . --fail-on any
+  FL4WRITE_GUARD_EXCEPTIONS="${FL4WRITE_GUARD_EXCEPTIONS:-OutOfBoundsWrite,TelemetryCustodyError}" \
+  FL4WRITE_GUARD_BASES="${FL4WRITE_GUARD_BASES:-RuntimeError}" \
+    python3 -m fl4write.comorbidity . --fail-on any
 fi
 python3 tools/fleet-config-audit.py . --fail-on-leak
 python3 tools/ci-replay-ratchet.py --fixture tests/fixtures/reliability_replay_v3.json --baseline tools/ci-replay-baseline.json
