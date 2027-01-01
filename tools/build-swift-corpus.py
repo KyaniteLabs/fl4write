@@ -25,6 +25,7 @@ import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import contextlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -233,8 +234,10 @@ def swift_test(repo_dir: Path, sha: str, tests: list[str] | None, scratch: Path)
                 return "error", tail[-160:]  # a build error is not a failing test
             return "fail", tail[-160:]
         finally:
-            subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt)], capture_output=True)
-            subprocess.run(["git", "-C", str(repo_dir), "worktree", "prune"], capture_output=True)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt)], capture_output=True)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                subprocess.run(["git", "-C", str(repo_dir), "worktree", "prune"], capture_output=True)
 
 
 def prove(case: dict, scratch: Path) -> dict:
@@ -325,6 +328,14 @@ def main(argv: list[str] | None = None) -> int:
            "builder": "tools/build-swift-corpus.py", "built_cases": len(cases), "digest": digest,
            "by_language": {"Swift": len(cases)}, "by_repo": dict(sorted(Counter(c["repo"] for c in body.values()).items())),
            "proven": {k: f"{v.get('before')}->{v.get('after')}" for k, v in proven.items()},
+           # a mined source never joins the defect lane on its own: 22 of 22 sampled
+           # fixes (two samples, two window generations) had tests that PASS on
+           # the parent tree — the "fix + test changed" signal mines fix commits,
+           # not test-proven defects
+           "defect_lane": "unproven" if not any(v.get("before") == "fail" and v.get("after") == "pass" for v in proven.values()) else "proven",
+           "proof_sample": {"sampled": len(proven),
+                            "fail_before_pass_after": sum(1 for v in proven.values() if v.get("before") == "fail" and v.get("after") == "pass"),
+                            "pass_on_parent_too": sum(1 for v in proven.values() if v.get("before") == "pass")},
            "excluded": dict(Counter(r.split(":")[0].split(" in ")[0] for _, r in excluded))}
     corpora = HERE / "corpora"
     corpora.mkdir(exist_ok=True)
