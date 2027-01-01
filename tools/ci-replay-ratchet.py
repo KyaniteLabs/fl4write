@@ -120,7 +120,8 @@ def measure_replay(fixture: dict[str, Any]) -> dict[str, Any]:
             rm["planted_by_source"]["model"]["recall_actionable"] or 0.0), 4),
         "replay_recall_planted_actionable_static": round(float(
             rm["planted_by_source"]["static"]["recall_actionable"] or 0.0), 4),
-        "replay_gate": "pre-gatekeeper (offline; the fixture has no gatekeeper transcript)",
+        "replay_gate": ("pre-gatekeeper (offline; the fixture has no gatekeeper transcript); "
+                        "transcripts were produced under PR titles that leaked the case id"),
         "replay_clean_crit_major_findings": crit_major_fp,
         # Case level, from the same fp_metrics the cadence report gates on:
         # the numerator, its denominator, and Critical findings as a count.

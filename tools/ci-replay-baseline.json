@@ -6,7 +6,7 @@
   "replay_clean_cases": 9,
   "replay_clean_crit_major_findings": 2,
   "replay_clean_critical_findings": 0,
-  "replay_gate": "pre-gatekeeper (offline; the fixture has no gatekeeper transcript)",
+  "replay_gate": "pre-gatekeeper (offline; the fixture has no gatekeeper transcript); transcripts were produced under PR titles that leaked the case id",
   "replay_recall_actionable": 1.0,
   "replay_recall_planted_actionable": 1.0,
   "replay_recall_planted_actionable_model": 0.7778,

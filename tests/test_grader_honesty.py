@@ -97,6 +97,36 @@ class TestRecallNamesTheDefect:
                      if hit(_finding(PLANTED[c["id"]]["path"], PLANTED[c["id"]]["line"], message), c)]
         assert offending == [], offending
 
+    def test_recorded_real_model_findings_hit_their_labels(self):
+        """Positive calibration on real model output: the 2026-09-17 run
+        (docs/reliability-report-baseline-2026-09-17.json, Qwen) found every
+        then-defect case at the old bar; its findings must satisfy the labels.
+        First pass of this grader rejected three of them because the model had
+        filed real defect claims under tests-family rule_ids."""
+        recorded = json.loads((REPO / "docs" / "reliability-report-baseline-2026-09-17.json").read_text(encoding="utf-8"))
+        by_id = {c["id"]: c for c in DEFECT_CASES}
+        hits = []
+        for rec in recorded["records"]["recall"]:
+            if rec["case_id"] in by_id:  # precedence-bug was relabelled clean after that run
+                hits.append((rec["case_id"],
+                             any(reliability.finding_hits_planted(f, by_id[rec["case_id"]])
+                                 for f in rec["findings"])))
+        assert len(hits) == 9 and all(hit for _, hit in hits), hits
+
+    def test_a_finding_anchored_on_the_failing_test_still_counts(self):
+        # recorded Qwen finding for median-unsorted: on the test file, names the mechanism
+        case = next(c for c in DEFECT_CASES if c["id"] == "median-unsorted")
+        f = _finding("fl4write-proof/test_proof_target.py", 5,
+                     "The test `test_median_odd_unsorted` fails against the implementation. "
+                     "The function `median` assumes sorted input.")
+        assert reliability.finding_hits_planted(f, case)
+        f["message"] = "The test uses magic numbers."
+        assert not reliability.finding_hits_planted(f, case)  # markers still decide
+
+    def test_a_finding_outside_the_case_never_counts(self):
+        f = _finding("elsewhere.py", 4, "`except Exception: pass` swallows every exception.")
+        assert not reliability.finding_hits_planted(f, MP1)
+
     def test_law_note_never_counts_as_a_hit(self):
         note = _finding("guard_probe.py", 4, "New logic is added with no accompanying test for the except path",
                         severity="Minor", rule_id="tests")

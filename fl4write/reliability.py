@@ -63,8 +63,14 @@ from .analyzer import ModelUnavailable, analyze
 from .analyzer import verdict_signature  # canonical home: analyzer (re-export)
 from .config import ModelRoute, RepoConfig, load_config
 from .models import Finding, PullRequest
-from .reliability_planted import PLANTED_LINE_WINDOW, planted_label
-from .reliability_fp import _is_law_note
+from .reliability_planted import (  # noqa: F401  (planted scoring lives with the labels)
+    PLANTED_LINE_WINDOW,
+    _planted_fields,
+    _planted_summary,
+    finding_hits_planted,
+    planted_label,
+)
+from .reliability_planted import _group_by_case, _planted_case_counts
 from .reliability_fp import fp_metrics  # noqa: F401  (re-export: tests and the ratchet import it here)
 
 # Transport evidence, serving identity, receipt building and the raw-response
@@ -140,38 +146,6 @@ def _production_gate(model_findings: list[Finding], config: RepoConfig) -> tuple
         return list(model_findings), {"applied": False, "dropped": 0, "failed_open": False}
     kept, dropped, failed_open = gatekeeper.filter_findings(list(model_findings), config)
     return kept, {"applied": True, "dropped": dropped, "failed_open": failed_open}
-
-
-def finding_hits_planted(finding: dict, case: dict) -> bool:
-    """True when a finding names the planted defect of ``case``: same path,
-    line within PLANTED_LINE_WINDOW, every marker group of the label matched
-    by rule_id + message, and not a coverage-only law note."""
-    label = planted_label(case)
-    if label is None or _is_law_note(finding):
-        return False
-    if finding.get("path") != label["path"]:
-        return False
-    line = finding.get("line") or 0
-    if line and abs(int(line) - label["line"]) > PLANTED_LINE_WINDOW:
-        return False
-    text = f"{finding.get('rule_id', '')} {finding.get('message', '')}".lower()
-    return all(any(alt.lower() in text for alt in group) for group in label["markers"])
-
-
-_PLANTED_BARS = ("any", "actionable")
-_PLANTED_SOURCES = ("model", "static")
-
-
-def _planted_fields(rows: list[dict]) -> dict:
-    """Record-level planted-hit flags from tagged finding rows."""
-    out: dict = {}
-    for bar in _PLANTED_BARS:
-        hits = [r for r in rows if r.get("hits_planted")
-                and (bar == "any" or r.get("severity") in ACTIONABLE)]
-        out[f"planted_hit_{bar}"] = bool(hits)
-        for source in _PLANTED_SOURCES:
-            out[f"planted_hit_{bar}_{source}"] = any(r.get("source") == source for r in hits)
-    return out
 
 
 def run_case(case: dict, config: RepoConfig) -> dict:
@@ -327,13 +301,6 @@ def recall_metrics(defect_records: list[dict]) -> dict:
     }
 
 
-def _group_by_case(records: list[dict]) -> dict[str, list[dict]]:
-    by_case: dict[str, list[dict]] = {}
-    for record in records:
-        by_case.setdefault(record["case_id"], []).append(record)
-    return by_case
-
-
 def _class_row(runs: list[dict]) -> dict:
     by_case = _group_by_case(runs)
     caught_any = sum(any(r["flag"] == "defect" for r in samples) for samples in by_case.values())
@@ -349,61 +316,6 @@ def _class_row(runs: list[dict]) -> dict:
         "planted_actionable_cases": p_act,
         "planted_labelled_cases": labelled,
     }
-
-
-def _planted_summary(defect_records: list[dict], by_class: dict[str, list[dict]], n: int) -> dict:
-    """The honest bar and its source split. ``recall_planted_*`` is None =
-    UNKNOWN when any case carries no planted-hit data: fail-closed, never a
-    number that looks complete."""
-    all_by_case = _group_by_case([r for runs in by_class.values() for r in runs])
-    labelled_total = sum(
-        1 for samples in all_by_case.values()
-        if any(f"planted_hit_{b}" in r for r in samples for b in _PLANTED_BARS))
-    unlabelled_cases = n - labelled_total
-
-    def _rate(suffix: str) -> float | None:
-        caught, labelled = _planted_counts(all_by_case, suffix)
-        if unlabelled_cases or not labelled:
-            return None
-        return caught / labelled
-
-    by_source = {
-        source: {"recall_any": _rate(f"any_{source}"),
-                 "recall_actionable": _rate(f"actionable_{source}"),
-                 "cases": labelled_total}
-        for source in _PLANTED_SOURCES
-    }
-    return {
-        "recall_planted_any": _rate("any"),
-        "recall_planted_actionable": _rate("actionable"),
-        "planted_by_source": by_source,
-        "planted_unlabeled_cases": unlabelled_cases,
-        "planted_unlabeled_records": sum(
-            1 for r in defect_records if not any(f"planted_hit_{b}" in r for b in _PLANTED_BARS)),
-    }
-
-
-def _planted_counts(by_case: dict[str, list[dict]], suffix: str) -> tuple[int, int]:
-    """(caught, labelled) cases at one planted bar: a case is caught when any
-    of its runs carries True; labelled when any run carries the key."""
-    key = f"planted_hit_{suffix}"
-    caught = labelled = 0
-    for samples in by_case.values():
-        vals = [r.get(key) for r in samples]
-        if not any(v is not None for v in vals):
-            continue
-        labelled += 1
-        if any(vals):
-            caught += 1
-    return caught, labelled
-
-
-def _planted_case_counts(by_case: dict[str, list[dict]]) -> tuple[int, int, int]:
-    """Per-class (planted_any, planted_actionable, labelled) case counts."""
-    p_any, _ = _planted_counts(by_case, "any")
-    p_act, _ = _planted_counts(by_case, "actionable")
-    _, labelled = _planted_counts(by_case, "any")
-    return p_any, p_act, labelled
 
 
 def _caught_counts(entry: dict) -> tuple[int, int, int]:
