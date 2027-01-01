@@ -139,7 +139,9 @@ class TestSweBenchWhenBuilt:
         before, after = hist.external_cases("swebench")
         root = hist.EXTERNAL_ROOT / "swebench"
         data = json.loads((root / "cases.json").read_text(encoding="utf-8"))
-        assert pin["source"] == {"dataset": "princeton-nlp/SWE-bench", "config": "default", "split": "test", "rows": 2294}
+        expected = {"dataset": "princeton-nlp/SWE-bench", "config": "default", "split": "test", "rows": 2294}
+        assert {k: pin["source"].get(k) for k in expected} == expected
+        assert re.fullmatch(r"[0-9a-f]{64}", pin["source"]["rows_sha256"])  # the rows are pinned too
         assert data["digest"] == pin["digest"], "corpus rebuilt: update the pin with the reason"
         assert len(before) == len(after) == pin["built_cases"]
         assert pin["built_cases"] >= 1500, "SWE-bench build lost most of its cases"
