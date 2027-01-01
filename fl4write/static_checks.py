@@ -21,8 +21,9 @@ from .static_checks_ast import (
     check_mp6,
 )
 
-# Require an explicit reason separator after the pattern id (no bare suppressions).
-_ALLOW_RE = re.compile(r"#\s*fl4write:\s*allow-(MP[1-9])(?:\s*[:—-]\s*|\s+\()(\S.*)", re.IGNORECASE)
+# Require an explicit reason after the pattern id: a separator, then text that
+# contains a letter (no bare, empty, digit- or punctuation-only suppressions).
+_ALLOW_RE = re.compile(r"#\s*fl4write:\s*allow-(MP[1-9])(?:\s*[:—-]\s*|\s+\()(\S*[^\W\d_].*)", re.IGNORECASE)
 _TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
 _IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 _OP_USER = "si" + "mon"
