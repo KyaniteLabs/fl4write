@@ -395,6 +395,31 @@ def _raises_implicitly(node: ast.AST) -> bool:
     return isinstance(node, (ast.Await, ast.Assert))
 
 
+def _suppressing_with(node: ast.AST) -> bool:
+    """A `with` whose context expressions include contextlib.suppress(...):
+    everything under it is contained by construction."""
+    if not isinstance(node, (ast.With, ast.AsyncWith)):
+        return False
+    return any(isinstance(i.context_expr, ast.Call) and _leaf(i.context_expr.func, {}).split(".")[-1] == "suppress" for i in node.items)
+
+
+def _exit_reason(node: ast.AST, in_loop: bool, contained: bool) -> str | None:
+    """Why this node can discard an in-flight exception while a finally runs, or None."""
+    if isinstance(node, ast.Return):
+        return "finally returns"
+    if isinstance(node, (ast.Break, ast.Continue)):
+        return None if in_loop else "finally breaks/continues"  # a loop in the finally holds its own break/continue
+    if isinstance(node, ast.Raise) and node.exc is not None:
+        return "finally raises a new exception"
+    if contained:
+        return None  # under a contextlib.suppress or its own try: contained by construction
+    if isinstance(node, ast.Call) and not _safe_cleanup_call(node):
+        return "a cleanup in finally can raise and replace the in-flight exception"
+    if _raises_implicitly(node):
+        return "an operation in finally can raise and replace the in-flight exception"
+    return None
+
+
 def _finally_exits(finalbody: list[ast.stmt]) -> list[tuple[int, str]]:
     """Everything in a finally that can discard an in-flight exception: an
     explicit return/break/continue (loop-local ones excepted), a new raise, or
@@ -403,34 +428,19 @@ def _finally_exits(finalbody: list[ast.stmt]) -> list[tuple[int, str]]:
     found: list[tuple[int, str]] = []
 
     def walk(node: ast.AST, in_loop: bool, contained: bool) -> None:
-        items = node.items if isinstance(node, (ast.With, ast.AsyncWith)) else []
-        context_exprs = {id(i.context_expr) for i in items}
-        if context_exprs and any(isinstance(i.context_expr, ast.Call) and _leaf(i.context_expr.func, {}).split(".")[-1] == "suppress"
-                                 for i in items):
-            contained = True  # everything under a contextlib.suppress is contained by construction
-        line = getattr(node, "lineno", 0)
-        if isinstance(node, ast.Return):
-            found.append((line, "finally returns"))
-        elif isinstance(node, (ast.Break, ast.Continue)) and not in_loop:
-            found.append((line, "finally breaks/continues"))
-        elif isinstance(node, ast.Raise) and node.exc is not None:
-            found.append((line, "finally raises a new exception"))
-        elif isinstance(node, ast.Call) and not contained and not _safe_cleanup_call(node):
-            found.append((line, "a cleanup in finally can raise and replace the in-flight exception"))
-        elif not contained and _raises_implicitly(node):
-            found.append((line, "an operation in finally can raise and replace the in-flight exception"))
-        in_loop = in_loop or isinstance(node, (ast.For, ast.AsyncFor, ast.While))  # a loop in the finally holds its own break/continue
+        contained = contained or _suppressing_with(node)
+        reason = _exit_reason(node, in_loop, contained)
+        if reason is not None:
+            found.append((getattr(node, "lineno", 0), reason))
+        in_loop = in_loop or isinstance(node, (ast.For, ast.AsyncFor, ast.While))
+        context_exprs = {id(i.context_expr) for i in node.items} if isinstance(node, (ast.With, ast.AsyncWith)) else set()
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
                 continue  # another scope: its return/break does not exit this finally
             if id(child) in context_exprs:
                 continue  # the containment expression itself (contextlib.suppress(...)) is not a cleanup
-            held = contained or (isinstance(child, ast.Try) and bool(child.handlers))  # a call inside its own try is contained
-            if isinstance(child, (ast.With, ast.AsyncWith)) and any(
-                    isinstance(i.context_expr, ast.Call) and _leaf(i.context_expr.func, {}).split(".")[-1] == "suppress"
-                    for i in child.items):
-                held = True  # contextlib.suppress around the cleanup: contained by construction
-            walk(child, in_loop, held)
+            held = contained or (isinstance(child, ast.Try) and bool(child.handlers)) or _suppressing_with(child)
+            walk(child, in_loop, held)  # a call inside its own try or a suppress is contained
 
     for stmt in finalbody:
         walk(stmt, False, False)
