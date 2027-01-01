@@ -485,6 +485,22 @@ class TestUniversalNotOverfit:
         law = [h for h in static_checks.scan_text(src, "m.py", guard_exceptions=("OutOfBoundsWrite",)) if h.pattern_id == "MP1"]
         assert [(h.severity, h.line) for h in law] == [("Major", 6)]
 
+    def test_one_re_raised_guard_does_not_cover_the_others(self):
+        """Audit chunk 1: with ValueError and OSError configured, re-raising only
+        ValueError silenced MP1 while `except Exception` returned True on a
+        failed write. Every configured guard must be re-raised by a handler
+        that names it; the finding names exactly the ones that are not."""
+        from fl4write import static_checks
+
+        src = ("def save(path, data):\n    try:\n        write(path, data)\n"
+               "    except ValueError:\n        raise\n"
+               "    except Exception as exc:\n        log.debug('save failed: %s', exc)\n    return True\n")
+        hits = [h for h in static_checks.scan_text(src, "m.py", guard_exceptions=("ValueError", "OSError")) if h.pattern_id == "MP1"]
+        assert [(h.severity, h.message) for h in hits] == [("Major", "broad/bare except omits OSError re-raise")]
+        # both re-raised by their naming handlers: the broad handler is a deliberate fallback
+        both = src.replace("    except ValueError:\n        raise\n", "    except (ValueError, OSError):\n        raise\n")
+        assert [h for h in static_checks.scan_text(both, "m.py", guard_exceptions=("ValueError", "OSError")) if h.pattern_id == "MP1"] == []
+
     def test_a_repository_cannot_exempt_itself_with_a_broad_guard(self):
         from fl4write import config as cfg, static_checks
 

@@ -134,13 +134,14 @@ def check_mp1(ctx: AstContext) -> list:
     for node in ast.walk(ctx.tree):
         if not isinstance(node, ast.Try):
             continue
-        # a configured guard is preserved only by the handler that names it AND
-        # re-raises; a sibling re-raise is no evidence (audit E: a failed write
-        # reported success behind `except ValueError: raise`). Broad names are
-        # never guards: a repository cannot exempt itself from the rule.
+        # EVERY configured guard must be re-raised by a handler that names it; one
+        # re-raised guard is no evidence for the others (audit chunk 1: with
+        # ValueError and OSError configured, re-raising only ValueError silenced
+        # MP1 while a failed write returned True behind `except Exception`).
+        # Broad names are never guards: a repository cannot exempt itself.
         guards = tuple(g for g in ctx.guard_exceptions if g.split(".")[-1] not in _BROAD_EXC_NAMES)
-        guards_preserved = any(_name_in_expr(h.type, guards) and _has_raise(h.body)
-                               for h in node.handlers) if guards else False
+        re_raised = {g for h in node.handlers if _has_raise(h.body) for g in guards if _name_in_expr(h.type, (g,))}
+        missing = tuple(g for g in guards if g not in re_raised)
         for h in node.handlers:
             if not _is_broad_handler(h, ctx.aliases) or ctx.is_suppressed(ctx.lines, h.lineno, "MP1"):
                 continue
@@ -151,14 +152,14 @@ def check_mp1(ctx: AstContext) -> list:
                     "broad/bare except swallows error silently with pass",
                     ctx.sym_map.get(h.lineno, ""),
                 ))
-            elif not guards_preserved and not _has_raise(h.body) and not _NOQA_BLE_RE.search(line_text):
-                if guards:
+            elif not _has_raise(h.body) and not _NOQA_BLE_RE.search(line_text):
+                if missing:
                     out.append(ctx.finding_cls(
                         "MP1", "Major", ctx.rel, h.lineno,
-                        "broad/bare except omits " + "/".join(guards) + " re-raise",
+                        "broad/bare except omits " + "/".join(missing) + " re-raise",
                         ctx.sym_map.get(h.lineno, ""),
                     ))
-                else:
+                elif not guards:
                     out.append(ctx.finding_cls(
                         "MP1", "Minor", ctx.rel, h.lineno,
                         "broad/bare except logs or continues without re-raising (silent-failure risk)",
