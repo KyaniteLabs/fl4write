@@ -531,6 +531,39 @@ class TestUniversalNotOverfit:
         good = head + "    except (ValueError, OSError):\n        raise\n    except Exception as exc:\n        log.debug('%s', exc)\n" + tail
         assert [h for h in static_checks.scan_text(good, "m.py", guard_exceptions=law) if h.pattern_id == "MP1"] == []
 
+    def test_the_analysis_is_per_guard_and_decides_wrapping_suppression_and_loops(self):
+        """The guarantee is a bounded control-flow analysis, not a pattern: a
+        guard propagates only as itself, only from a handler that can catch it."""
+        from fl4write import static_checks
+
+        law = ("OutOfBoundsWrite", "TelemetryCustodyError")
+        head = "def run(call):\n    try:\n        return call()\n"
+        tail = "    return None\n"
+
+        def mp1(body: str) -> list[tuple[str, str]]:
+            return [(h.severity, h.message) for h in static_checks.scan_text(head + body + tail, "m.py", guard_exceptions=law) if h.pattern_id == "MP1"]
+
+        # the deliberate fallback this repository uses: a broad handler that
+        # re-raises the guards through an isinstance branch, degrades on the rest
+        fallback = ("    except Exception as exc:\n        if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):\n"
+                    "            raise\n        log.debug('failed: %s', exc)\n")
+        assert mp1(fallback) == []
+        # swallow-by-wrapping: the guard is converted into another exception
+        wrap = "    except Exception as exc:\n        raise FixError('unavailable') from exc\n"
+        assert [m for _, m in mp1(wrap)] == ["broad/bare except omits OutOfBoundsWrite/TelemetryCustodyError re-raise"]
+        # a suppressing context manager is never evidence
+        suppressed = "    except (OutOfBoundsWrite, TelemetryCustodyError):\n        with suppress(Exception):\n            raise\n    except Exception as exc:\n        log.debug('%s', exc)\n"
+        assert any("OutOfBoundsWrite/TelemetryCustodyError swallows it" in m for _, m in mp1(suppressed))
+        # a re-raise in an infinite loop with no break is reached
+        loop = "    except (OutOfBoundsWrite, TelemetryCustodyError):\n        while True:\n            raise\n    except Exception as exc:\n        log.debug('%s', exc)\n"
+        assert mp1(loop) == []
+        # both branches of an if/else re-raising is unconditional
+        both = "    except (OutOfBoundsWrite, TelemetryCustodyError) as exc:\n        if exc:\n            raise\n        else:\n            raise\n    except Exception as exc:\n        log.debug('%s', exc)\n"
+        assert mp1(both) == []
+        # a handler catching only ValueError cannot propagate an OSError guard
+        narrow = "    except ValueError:\n        raise\n    except Exception as exc:\n        log.debug('%s', exc)\n"
+        assert mp1(narrow) == [("Major", "broad/bare except omits OutOfBoundsWrite/TelemetryCustodyError re-raise")]
+
     def test_a_repository_cannot_exempt_itself_with_a_broad_guard(self):
         from fl4write import config as cfg, static_checks
 

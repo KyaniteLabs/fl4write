@@ -7,6 +7,7 @@ sandbox-caused outcome is an error, never a pass and never a catch."""
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from fl4write import reliability_verify as rv
@@ -61,6 +62,47 @@ class TestTrustDecision:
         # sandbox is not OS isolation): the oracle reports what the test did, honestly
         assert out["outcome"] in ("pass", "fail")
         assert secret.read_text() == "secret\n"
+
+
+class TestOsSandbox:
+    """The test process runs under an OS sandbox: no network, no writes outside
+    the scratch directory; a preflight probe proves both before any case runs."""
+
+    ATTACK = (
+        "import socket\n\n\n"
+        "def test_cannot_write_outside():\n"
+        "    try:\n"
+        "        open('/tmp/fl4write-verify-escape.txt', 'w').write('x')\n"
+        "        raise AssertionError('wrote outside the scratch directory')\n"
+        "    except PermissionError:\n"
+        "        pass\n\n\n"
+        "def test_cannot_reach_the_network():\n"
+        "    try:\n"
+        "        socket.create_connection(('1.1.1.1', 53), timeout=3)\n"
+        "        raise AssertionError('reached the network')\n"
+        "    except PermissionError:\n"
+        "        pass\n"
+    )
+
+    def test_the_seatbelt_denies_writes_outside_and_network(self):
+        out = _run({"test_sandbox.py": self.ATTACK})
+        assert out["outcome"] == "pass", out
+        assert out["sandbox"] in ("seatbelt", "bubblewrap")
+        assert not Path("/tmp/fl4write-verify-escape.txt").exists()
+
+    def test_without_an_effective_sandbox_nothing_runs_unless_the_operator_allows_it(self, monkeypatch):
+        monkeypatch.setattr(rv, "_sandbox_wrapper", lambda scratch, probe: None)
+        files = {"proof_target.py": MEDIAN, "test_proof_target.py": FAILING}
+        skipped = rv.run_shipped_tests(files, 60, trusted_root=TRUSTED, provenance=TRUSTED)
+        assert skipped["outcome"] == "skipped" and "OS sandbox" in skipped["reason"]
+        overridden = rv.run_shipped_tests(files, 60, trusted_root=TRUSTED, provenance=TRUSTED, allow_unsandboxed=True)
+        assert overridden["outcome"] == "fail" and overridden["sandbox"] == "none (operator override)"
+
+    def test_an_ineffective_sandbox_fails_closed(self, monkeypatch):
+        monkeypatch.setattr(rv, "_sandbox_wrapper", lambda scratch, probe: [sys.executable, "-c", "import sys; sys.exit(0)"])  # a "wrapper" that is no sandbox
+        files = {"proof_target.py": MEDIAN, "test_proof_target.py": PASSING}
+        out = rv.run_shipped_tests(files, 60, trusted_root=TRUSTED, provenance=TRUSTED)
+        assert out["outcome"] == "skipped" and "ineffective" in out["reason"]
 
 
 class TestEvidence:

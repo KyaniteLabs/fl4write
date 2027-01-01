@@ -587,6 +587,10 @@ class RepoConfig(_StrictModel):
     # the measurement harness executes a case's shipped tests only when every
     # file lies under this root; None = never (the lane reports skipped)
     trusted_test_root: str | None = None
+    # execute shipped tests even where no OS sandbox (seatbelt/bubblewrap) is
+    # available; recorded on every result as `sandbox: none`. Default False:
+    # the lane is skipped instead (unknown, never a pass).
+    allow_unsandboxed_tests: bool = False
     verify_tests: bool = True  # run the diff's own tests sandboxed; a failing
     # diff is a deterministic Critical (prompt-only tracing missed planted bugs)
     signature_vote_n: int = Field(default=3, ge=1, le=9)

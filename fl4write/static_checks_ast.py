@@ -122,19 +122,89 @@ def _has_raise(body: list[ast.stmt]) -> bool:
     return any(isinstance(sub, ast.Raise) for stmt in body for sub in ast.walk(stmt))
 
 
-def _re_raises(body: list[ast.stmt]) -> bool:
-    """Whether a handler body re-raises UNCONDITIONALLY: a raise at the top
-    level of the body, or one in both branches of a top-level if/else. A raise
-    under an if (the wrong class, conditionally), a try (annullable by a nested
-    except), a with (suppressable), a loop (possibly dead) or a nested def
-    (never called) is not evidence (audit chunk 1: d1, c2, f1-f3 — each let a
-    failed write return True with MP1 silent)."""
-    for stmt in body:
-        if isinstance(stmt, ast.Raise):
-            return True
-        if isinstance(stmt, ast.If) and stmt.orelse and _re_raises(stmt.body) and _re_raises(stmt.orelse):
-            return True
+def _is_reraise(node: ast.Raise, name: str | None) -> bool:
+    """A re-raise propagates the caught exception AS ITSELF: a bare `raise`,
+    or `raise exc` naming the handler's bound exception. `raise Other(...)`
+    wraps (the guard is converted, not propagated); `raise X from exc` wraps."""
+    if node.exc is None:
+        return True
+    return isinstance(node.exc, ast.Name) and name is not None and node.exc.id == name
+
+
+def _always_raises(stmts: list[ast.stmt], name: str | None) -> bool:
+    """Whether executing these statements always ends in a RE-RAISE of the
+    caught exception — never a return, break, continue or fall-through, and
+    never a wrapped exception. Bounded control-flow analysis over the AST
+    (audit chunk 1's shapes d1/x1/c2/f1-f3 and the swallow-by-wrapping found
+    in this repository are all decided by it):
+      raise / raise exc            -> yes
+      return, break, continue      -> no (completes)
+      if/else: both branches yes   -> yes; otherwise falls through
+      try: body yes AND every handler yes AND finally yes -> yes
+      with: never evidence (a context manager may suppress)
+      for: never (may run zero times); while True with no break/return
+           and a body that always re-raises -> yes
+      match: every case yes with a wildcard -> yes
+    anything else (expression, nested def, ...) falls through to the next
+    statement."""
+    for st in stmts:
+        if isinstance(st, ast.Raise):
+            return _is_reraise(st, name)
+        if isinstance(st, (ast.Return, ast.Break, ast.Continue)):
+            return False
+        if isinstance(st, ast.If):
+            if st.orelse and _always_raises(st.body, name) and _always_raises(st.orelse, name):
+                return True
+        elif isinstance(st, ast.Try):
+            if _always_raises(st.body, name) and all(_always_raises(h.body, h.name or name) for h in st.handlers) \
+                    and (not st.finalbody or _always_raises(st.finalbody, name)):
+                return True
+        elif isinstance(st, ast.While) and isinstance(st.test, ast.Constant) and st.test.value is True:
+            if _always_raises(st.body, name) and not any(isinstance(n, (ast.Break, ast.Return)) for n in ast.walk(st)):
+                return True
+        elif isinstance(st, ast.Match):
+            cases = st.cases
+            wildcard = any(isinstance(c.pattern, ast.MatchAs) and c.pattern.pattern is None for c in cases)
+            if wildcard and all(_always_raises(c.body, name) for c in cases):
+                return True
     return False
+
+
+def _re_raises(body: list[ast.stmt], name: str | None = None) -> bool:
+    return _always_raises(body, name)
+
+
+def _guard_names_in(node: ast.expr, guards: tuple[str, ...]) -> set[str]:
+    """The configured guards an expression names: a name/attribute, or a tuple of them."""
+    if isinstance(node, ast.Tuple):
+        out: set[str] = set()
+        for elt in node.elts:
+            out |= _guard_names_in(elt, guards)
+        return out
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        last = node.id if isinstance(node, ast.Name) else node.attr
+        return {g for g in guards if g.split(".")[-1] == last}
+    return set()
+
+
+def _propagated(body: list[ast.stmt], name: str | None, catchable: tuple[str, ...]) -> set[str]:
+    """The configured guards this handler lets propagate AS THEMSELVES, among
+    the guards it can CATCH: every catchable guard when the body always
+    re-raises; plus the guards named by a top-level `if isinstance(exc, (G1,
+    G2)): raise` whose body re-raises — the common deliberate-fallback shape
+    (`except Exception as exc: if isinstance(exc, Guards): raise; ...degrade`).
+    A conditional re-raise of anything else propagates no guard; a handler that
+    catches only ValueError cannot propagate an OSError guard."""
+    if _always_raises(body, name):
+        return set(catchable)
+    out: set[str] = set()
+    for st in body:
+        if isinstance(st, ast.If) and _always_raises(st.body, name) and isinstance(st.test, ast.Call) \
+                and isinstance(st.test.func, ast.Name) and st.test.func.id == "isinstance" \
+                and len(st.test.args) == 2 and isinstance(st.test.args[0], ast.Name) \
+                and name is not None and st.test.args[0].id == name:
+            out |= _guard_names_in(st.test.args[1], catchable)
+    return out
 
 
 def _safe_yaml_loaders(tree: ast.AST) -> set[str]:
@@ -151,19 +221,24 @@ def check_mp1(ctx: AstContext) -> list:
     for node in ast.walk(ctx.tree):
         if not isinstance(node, ast.Try):
             continue
-        # EVERY configured guard must be re-raised, unconditionally, by a
-        # handler that names it. Broad names are never guards: a repository
-        # cannot exempt itself from the rule.
+        # EVERY configured guard must propagate as itself from every handler
+        # that can catch it: unconditionally, or through an isinstance branch
+        # that names it. Broad names are never guards.
         guards = tuple(g for g in ctx.guard_exceptions if g.split(".")[-1] not in _BROAD_EXC_NAMES)
-        re_raised = {g for h in node.handlers if _re_raises(h.body) for g in guards if _name_in_expr(h.type, (g,))}
-        missing = tuple(g for g in guards if g not in re_raised)
+        propagated: set[str] = set()
+        for h in node.handlers:
+            names = tuple(g for g in guards if _name_in_expr(h.type, (g,)))
+            catchable = guards if _is_broad_handler(h, ctx.aliases) else names
+            propagated |= _propagated(h.body, h.name, catchable)
+        missing = tuple(g for g in guards if g not in propagated)
         for h in node.handlers:
             broad = _is_broad_handler(h, ctx.aliases)
             names = tuple(g for g in guards if _name_in_expr(h.type, (g,)))
             if (not broad and not names) or ctx.is_suppressed(ctx.lines, h.lineno, "MP1"):
                 continue
             line_text = ctx.lines[h.lineno - 1] if 0 <= h.lineno - 1 < len(ctx.lines) else ""
-            re_raises = _re_raises(h.body)
+            noqa = bool(_NOQA_BLE_RE.search(line_text))
+            re_raises_all = _always_raises(h.body, h.name)
             if broad and _is_pass_only(h.body):
                 out.append(ctx.finding_cls(
                     "MP1", "Major", ctx.rel, h.lineno,
@@ -171,15 +246,15 @@ def check_mp1(ctx: AstContext) -> list:
                     ctx.sym_map.get(h.lineno, ""),
                 ))
                 continue
-            if names and not re_raises:
-                # a handler that names a configured guard and does not re-raise
-                # it swallows exactly what the law says must propagate
+            here = _propagated(h.body, h.name, guards if broad else names)
+            swallowed = tuple(g for g in names if g not in here)
+            if swallowed and not noqa:
                 out.append(ctx.finding_cls(
                     "MP1", "Major", ctx.rel, h.lineno,
-                    "handler for " + "/".join(names) + " swallows it (no unconditional re-raise)",
+                    "handler for " + "/".join(swallowed) + " swallows it (no re-raise as itself)",
                     ctx.sym_map.get(h.lineno, ""),
                 ))
-            if broad and not re_raises and not _NOQA_BLE_RE.search(line_text):
+            if broad and not re_raises_all and not noqa:
                 if missing:
                     out.append(ctx.finding_cls(
                         "MP1", "Major", ctx.rel, h.lineno,

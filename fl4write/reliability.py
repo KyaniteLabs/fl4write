@@ -207,7 +207,8 @@ def run_case(case: dict, config: RepoConfig) -> dict:
     # the trust decision is about where the case's content came from: the
     # loader records it; the synthetic corpora are this package's own files
     provenance = Path(case["origin_dir"]) if case.get("origin_dir") else Path(corpus.__file__).parent
-    verify = run_shipped_tests(case["files"], trusted_root=trusted, provenance=provenance)
+    verify = run_shipped_tests(case["files"], trusted_root=trusted, provenance=provenance,
+                               allow_unsandboxed=bool(getattr(config, "allow_unsandboxed_tests", False)))
     label = planted_label(case)
     rows = []
     for f, source in tagged:

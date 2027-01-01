@@ -17,13 +17,19 @@ conftest cannot forge a pass. A failure whose text is a sandbox limit (file
 size, memory) is an ``error``, not a catch. The process runs in its own session
 and the whole group is killed on timeout, so grandchildren do not outlive it.
 Plugin autoload is off; the operator environment never reaches the test.
+Operating-system isolation (residual risk closed): the test process runs
+under an OS sandbox — the seatbelt (sandbox-exec) on darwin, bubblewrap on
+Linux — that denies network and every write outside the scratch directory. A
+preflight probe under the same sandbox must show both denials before any
+case runs; otherwise the lane reports ``skipped: sandbox ineffective``. On a
+host with neither sandbox the lane is skipped unless the operator sets
+``allow_unsandboxed_tests`` (recorded on every result as ``sandbox: none``).
 Real PRs go through the product's verify gate (engine_steps), a different
-policy: non-fork PRs, an env allowlist, a disposable HOME, junit evidence, a
-group kill, and opt-in Docker isolation (FL4WRITE_TEST_IMAGE) — the harness's
-scratch directory is NOT operating-system isolation."""
+policy with opt-in Docker isolation (FL4WRITE_TEST_IMAGE)."""
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -34,6 +40,64 @@ TIMEOUT_S = 120
 _SANDBOX_MARKERS = ("File too large", "Errno 36", "Cannot allocate memory", "Errno 12",
                     "Resource temporarily unavailable", "Errno 11", "BlockingIOError")
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+_SEATBELT = """(version 1)
+(allow default)
+(deny network*)
+(deny file-write*)
+(allow file-write* (subpath "{scratch}") (subpath "{scratch_resolved}")
+                  (literal "/dev/null") (regex #"^/dev/tty") (regex #"^/dev/ptmx"))
+"""
+_PREFLIGHT = """import os, socket, sys
+out = []
+try:
+    open(sys.argv[2], "w").write("x"); out.append("write-outside")
+except OSError as exc:
+    out.append("write-outside-blocked:" + type(exc).__name__)
+try:
+    socket.create_connection(("1.1.1.1", 53), timeout=3).close(); out.append("network")
+except OSError as exc:
+    out.append("network-blocked:" + type(exc).__name__)
+try:
+    open(os.path.join(sys.argv[1], "inside.txt"), "w").write("x"); out.append("write-inside")
+except OSError as exc:
+    out.append("write-inside-blocked:" + type(exc).__name__)
+print(" ".join(out))
+"""
+
+
+def _sandbox_wrapper(scratch: Path, probe_path: Path) -> list[str] | None:
+    """The prefix that puts a command under the OS sandbox, or None when the
+    host has none: seatbelt on darwin, bubblewrap on Linux."""
+    resolved = str(scratch.resolve())
+    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists():
+        profile = scratch / "sandbox.sb"
+        profile.write_text(_SEATBELT.format(scratch=scratch, scratch_resolved=resolved), encoding="utf-8")
+        return ["/usr/bin/sandbox-exec", "-f", str(profile)]
+    bwrap = shutil.which("bwrap")
+    if bwrap:
+        return [bwrap, "--unshare-net", "--new-session", "--ro-bind", "/", "/", "--bind", str(scratch), str(scratch),
+                "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--chdir", str(scratch)]
+    return None
+
+
+def _preflight(wrapper: list[str] | None, scratch: Path, home: str, timeout: int) -> str | None:
+    """None when the sandbox is effective; else the reason it is not."""
+    if wrapper is None:
+        return "no OS sandbox available on this host"
+    probe = scratch / "preflight.py"
+    probe.write_text(_PREFLIGHT, encoding="utf-8")
+    outside = scratch.parent / f"fl4write-preflight-outside-{scratch.name}.txt"  # same user temp tree, OUTSIDE the scratch
+    cmd = [*wrapper, sys.executable, "-I", str(probe), str(scratch), str(outside)]
+    try:
+        res = subprocess.run(cmd, cwd=scratch, env={"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": str(scratch)},
+                             capture_output=True, text=True, timeout=30)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return f"preflight failed: {type(exc).__name__}"
+    report = res.stdout.strip()
+    if "write-outside-blocked" in report and "network-blocked" in report and "write-inside" in report \
+            and "write-inside-blocked" not in report and not outside.exists():
+        return None
+    return f"sandbox ineffective: {report[-120:] or 'no report'}"
 
 
 def shipped_test_paths(files: dict[str, str]) -> list[str]:
@@ -115,11 +179,13 @@ def _from_junit(junit: Path, returncode: int, tail: str) -> dict:
 
 
 def run_shipped_tests(files: dict[str, str], timeout: int = TIMEOUT_S, *, trusted_root: Path | None = None,
-                      provenance: Path | None = None) -> dict | None:
+                      provenance: Path | None = None, allow_unsandboxed: bool = False) -> dict | None:
     """None when the case ships no test. ``skipped`` when the source is not
-    under a trusted root, or when a file cannot be placed safely — unknown,
-    never folded into a pass. Otherwise ``{"outcome": "fail" | "pass" |
-    "error" | "no-tests-ran", "tests": n}`` read from junit evidence."""
+    under a trusted root, when a file cannot be placed safely, or when no
+    effective OS sandbox exists and the operator has not allowed unsandboxed
+    execution — unknown, never folded into a pass. Otherwise ``{"outcome":
+    "fail" | "pass" | "error" | "no-tests-ran", "tests": n, "sandbox": ...}``
+    read from junit evidence."""
     tests = shipped_test_paths(files)
     if not tests:
         return None
@@ -139,14 +205,25 @@ def run_shipped_tests(files: dict[str, str], timeout: int = TIMEOUT_S, *, truste
             targets[rel] = target
         if not all(_write_case_file(targets[rel], code) for rel, code in files.items()):
             return {"outcome": "error", "tests": len(tests), "reason": "a case file could not be written in the scratch directory"}
+        wrapper = _sandbox_wrapper(root, root / "preflight.py")
+        reason = _preflight(wrapper, root, d, timeout)
+        if reason is not None:
+            if not allow_unsandboxed:
+                return {"outcome": "skipped", "tests": len(tests), "reason": f"test execution needs an effective OS sandbox: {reason}"}
+            wrapper = None
+            sandbox_note = "none (operator override)"
+        else:
+            sandbox_note = "seatbelt" if sys.platform == "darwin" else "bubblewrap"
         test_targets = [str(targets[t]) for t in tests]
         import_dirs = sorted({str(Path(t).parent) for t in test_targets} | {str(root)})
         junit = root / "junit.xml"
         cmd = [sys.executable, "-I", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-x", "--no-header", "-W", "ignore",
                f"--rootdir={root}", f"--confcutdir={root}", f"--basetemp={root / '.btmp'}", f"--junitxml={junit}",
                "-o", "addopts=", "-o", f"pythonpath={os.pathsep.join(import_dirs)}", *test_targets]
-        env = {"PATH": "/usr/bin:/bin", "HOME": d, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1",
-               "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+        env = {"PATH": "/usr/bin:/bin", "HOME": d, "TMPDIR": str(root), "PYTHONDONTWRITEBYTECODE": "1",
+               "PYTHONNOUSERSITE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+        if wrapper:
+            cmd = [*wrapper, *cmd]
         proc = subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 start_new_session=True, preexec_fn=lambda: _limits(timeout))  # noqa: PLW1509 — the group is killed below
         try:
@@ -163,9 +240,9 @@ def run_shipped_tests(files: dict[str, str], timeout: int = TIMEOUT_S, *, truste
                         stream.close()
                     except OSError:
                         pass
-            return {"outcome": "error", "tests": len(tests), "reason": f"timeout after {timeout}s"}
+            return {"outcome": "error", "tests": len(tests), "sandbox": sandbox_note, "reason": f"timeout after {timeout}s"}
         tail = ((out + err).strip().splitlines() or [""])[-1]
-        return {"tests": len(tests), **_from_junit(junit, proc.returncode, tail)}
+        return {"tests": len(tests), "sandbox": sandbox_note, **_from_junit(junit, proc.returncode, tail)}
 
 
 def verify_metrics(records: list[dict]) -> dict:
