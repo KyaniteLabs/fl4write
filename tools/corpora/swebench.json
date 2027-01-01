@@ -1,36 +1,50 @@
 {
  "builder": "tools/build-history-corpus.py --source swebench",
- "built_cases": 1684,
+ "built_cases": 1667,
  "by_language": {
-  "Python": 1684
+  "Python": 1667
  },
  "by_repo": {
-  "astropy/astropy": 73,
-  "django/django": 611,
-  "matplotlib/matplotlib": 121,
+  "astropy/astropy": 71,
+  "django/django": 608,
+  "matplotlib/matplotlib": 118,
   "mwaskom/seaborn": 13,
   "pallets/flask": 8,
   "psf/requests": 36,
   "pydata/xarray": 80,
   "pylint-dev/pylint": 45,
-  "pytest-dev/pytest": 87,
-  "scikit-learn/scikit-learn": 177,
-  "sphinx-doc/sphinx": 148,
-  "sympy/sympy": 285
+  "pytest-dev/pytest": 84,
+  "scikit-learn/scikit-learn": 174,
+  "sphinx-doc/sphinx": 146,
+  "sympy/sympy": 284
  },
- "digest": "73fff346922f6808bd0ef75869bc3d98c6a3170e74286d49cbfda1e480f7b694",
+ "digest": "1988be527d13c460a75c0ceb6b488d59056e0b99c4a17cc323fcff3e69a3485f",
  "excluded": {
   "FileNotFoundError": 2,
   "IndentationError": 168,
   "SyntaxError": 121,
-  "after body is a before body (same code labelled clean and defective)": 51,
+  "after body is a before body (same code labelled clean and defective)": 50,
   "changed lines outside window": 200,
-  "credential/host material": 5,
+  "credential/host material": 9,
   "fetch HTTPError": 21,
   "same code as django__django-14140 (collapsed)": 1,
   "same code as scikit-learn__scikit-learn-13910 (collapsed)": 1,
   "same code as sphinx-doc__sphinx-8620 (collapsed)": 1,
   "same code as sympy__sympy-12286 (collapsed)": 1,
+  "same issue as astropy__astropy-12842 (collapsed)": 1,
+  "same issue as astropy__astropy-13803 (collapsed)": 1,
+  "same issue as django__django-11141 (collapsed)": 1,
+  "same issue as django__django-13195 (collapsed)": 1,
+  "same issue as django__django-14313 (collapsed)": 1,
+  "same issue as django__django-15993 (collapsed)": 1,
+  "same issue as matplotlib__matplotlib-22926 (collapsed)": 1,
+  "same issue as pytest-dev__pytest-5809 (collapsed)": 1,
+  "same issue as pytest-dev__pytest-7236 (collapsed)": 1,
+  "same issue as pytest-dev__pytest-8447 (collapsed)": 1,
+  "same issue as scikit-learn__scikit-learn-11315 (collapsed)": 1,
+  "same issue as sphinx-doc__sphinx-7374 (collapsed)": 1,
+  "same issue as sphinx-doc__sphinx-8273 (collapsed)": 1,
+  "same issue as sympy__sympy-13185 (collapsed)": 1,
   "too large (>160 changed lines)": 38
  },
  "source": {
@@ -45,6 +59,6 @@
   "title": "problem_statement"
  },
  "unselected_extensions": {},
- "verified_in_built": 362,
- "windows_sha256": "c75d22d327faaabde5539f409db8c7e8929a54ee6d43b4a6bd62876e96e0e10f"
+ "verified_in_built": 361,
+ "windows_sha256": "b0bef73b4a94d87cbba4b26aef13c90642c4a2c57ef8e8a160e69e2b2b305732"
 }

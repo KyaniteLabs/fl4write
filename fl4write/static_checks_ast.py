@@ -117,7 +117,24 @@ def _is_pass_only(body: list[ast.stmt]) -> bool:
 
 
 def _has_raise(body: list[ast.stmt]) -> bool:
+    """Lexical: any nested raise. Kept for callers that only ask "is there a
+    raise at all"; MP1 uses `_re_raises`, which asks whether it is reached."""
     return any(isinstance(sub, ast.Raise) for stmt in body for sub in ast.walk(stmt))
+
+
+def _re_raises(body: list[ast.stmt]) -> bool:
+    """Whether a handler body re-raises UNCONDITIONALLY: a raise at the top
+    level of the body, or one in both branches of a top-level if/else. A raise
+    under an if (the wrong class, conditionally), a try (annullable by a nested
+    except), a with (suppressable), a loop (possibly dead) or a nested def
+    (never called) is not evidence (audit chunk 1: d1, c2, f1-f3 — each let a
+    failed write return True with MP1 silent)."""
+    for stmt in body:
+        if isinstance(stmt, ast.Raise):
+            return True
+        if isinstance(stmt, ast.If) and stmt.orelse and _re_raises(stmt.body) and _re_raises(stmt.orelse):
+            return True
+    return False
 
 
 def _safe_yaml_loaders(tree: ast.AST) -> set[str]:
@@ -134,25 +151,35 @@ def check_mp1(ctx: AstContext) -> list:
     for node in ast.walk(ctx.tree):
         if not isinstance(node, ast.Try):
             continue
-        # EVERY configured guard must be re-raised by a handler that names it; one
-        # re-raised guard is no evidence for the others (audit chunk 1: with
-        # ValueError and OSError configured, re-raising only ValueError silenced
-        # MP1 while a failed write returned True behind `except Exception`).
-        # Broad names are never guards: a repository cannot exempt itself.
+        # EVERY configured guard must be re-raised, unconditionally, by a
+        # handler that names it. Broad names are never guards: a repository
+        # cannot exempt itself from the rule.
         guards = tuple(g for g in ctx.guard_exceptions if g.split(".")[-1] not in _BROAD_EXC_NAMES)
-        re_raised = {g for h in node.handlers if _has_raise(h.body) for g in guards if _name_in_expr(h.type, (g,))}
+        re_raised = {g for h in node.handlers if _re_raises(h.body) for g in guards if _name_in_expr(h.type, (g,))}
         missing = tuple(g for g in guards if g not in re_raised)
         for h in node.handlers:
-            if not _is_broad_handler(h, ctx.aliases) or ctx.is_suppressed(ctx.lines, h.lineno, "MP1"):
+            broad = _is_broad_handler(h, ctx.aliases)
+            names = tuple(g for g in guards if _name_in_expr(h.type, (g,)))
+            if (not broad and not names) or ctx.is_suppressed(ctx.lines, h.lineno, "MP1"):
                 continue
             line_text = ctx.lines[h.lineno - 1] if 0 <= h.lineno - 1 < len(ctx.lines) else ""
-            if _is_pass_only(h.body):
+            re_raises = _re_raises(h.body)
+            if broad and _is_pass_only(h.body):
                 out.append(ctx.finding_cls(
                     "MP1", "Major", ctx.rel, h.lineno,
                     "broad/bare except swallows error silently with pass",
                     ctx.sym_map.get(h.lineno, ""),
                 ))
-            elif not _has_raise(h.body) and not _NOQA_BLE_RE.search(line_text):
+                continue
+            if names and not re_raises:
+                # a handler that names a configured guard and does not re-raise
+                # it swallows exactly what the law says must propagate
+                out.append(ctx.finding_cls(
+                    "MP1", "Major", ctx.rel, h.lineno,
+                    "handler for " + "/".join(names) + " swallows it (no unconditional re-raise)",
+                    ctx.sym_map.get(h.lineno, ""),
+                ))
+            if broad and not re_raises and not _NOQA_BLE_RE.search(line_text):
                 if missing:
                     out.append(ctx.finding_cls(
                         "MP1", "Major", ctx.rel, h.lineno,

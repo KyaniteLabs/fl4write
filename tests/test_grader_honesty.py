@@ -501,6 +501,36 @@ class TestUniversalNotOverfit:
         both = src.replace("    except ValueError:\n        raise\n", "    except (ValueError, OSError):\n        raise\n")
         assert [h for h in static_checks.scan_text(both, "m.py", guard_exceptions=("ValueError", "OSError")) if h.pattern_id == "MP1"] == []
 
+    def test_conditional_annulled_suppressed_dead_and_never_called_raises_are_not_evidence(self):
+        """Audit chunk 1 (Kimi K3): five shapes swallowed a configured guard with
+        MP1 silent because any nested `raise` counted. A handler re-raises only
+        when a raise is reached unconditionally."""
+        from fl4write import static_checks
+
+        law = ("ValueError", "OSError")
+        head = "def save(path, data):\n    try:\n        write(path, data)\n"
+        tail = "    return True\n"
+        shapes = {
+            "d1 conditional wrong-class re-raise in the broad handler":
+                "    except Exception as exc:\n        if isinstance(exc, KeyboardInterrupt):\n            raise\n        log.debug('%s', exc)\n",
+            "x1 a named handler swallows its own guard":
+                "    except ValueError:\n        return True\n    except Exception as exc:\n        log.debug('%s', exc)\n",
+            "c2 the re-raise is annulled by a nested named except":
+                "    except ValueError:\n        try:\n            raise\n        except ValueError:\n            return True\n    except Exception as exc:\n        log.debug('%s', exc)\n",
+            "f1 the raise sits in a dead loop":
+                "    except ValueError:\n        while False:\n            raise\n    except Exception as exc:\n        log.debug('%s', exc)\n",
+            "f3 the raise sits in a never-called nested def":
+                "    except ValueError:\n        def later():\n            raise\n    except Exception as exc:\n        log.debug('%s', exc)\n",
+        }
+        for label, body in shapes.items():
+            hits = [h for h in static_checks.scan_text(head + body + tail, "m.py", guard_exceptions=law) if h.pattern_id == "MP1"]
+            assert hits, label
+            assert all(h.severity == "Major" for h in hits), (label, [(h.severity, h.message) for h in hits])
+            assert any("ValueError" in h.message or "OSError" in h.message for h in hits), (label, [h.message for h in hits])
+        # both guards re-raised unconditionally by a naming handler: a deliberate fallback
+        good = head + "    except (ValueError, OSError):\n        raise\n    except Exception as exc:\n        log.debug('%s', exc)\n" + tail
+        assert [h for h in static_checks.scan_text(good, "m.py", guard_exceptions=law) if h.pattern_id == "MP1"] == []
+
     def test_a_repository_cannot_exempt_itself_with_a_broad_guard(self):
         from fl4write import config as cfg, static_checks
 

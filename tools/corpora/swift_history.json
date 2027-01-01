@@ -1,59 +1,48 @@
 {
  "builder": "tools/build-swift-corpus.py",
- "built_cases": 324,
+ "built_cases": 337,
  "by_language": {
-  "Swift": 324
+  "Swift": 337
  },
  "by_repo": {
   "Quick/Nimble": 25,
-  "apple/swift-algorithms": 4,
-  "apple/swift-argument-parser": 25,
+  "apple/swift-algorithms": 5,
+  "apple/swift-argument-parser": 26,
   "apple/swift-asn1": 3,
-  "apple/swift-async-algorithms": 7,
-  "apple/swift-collections": 30,
-  "apple/swift-format": 47,
-  "apple/swift-log": 5,
-  "apple/swift-markdown": 8,
-  "apple/swift-numerics": 5,
+  "apple/swift-async-algorithms": 6,
+  "apple/swift-collections": 39,
+  "apple/swift-format": 40,
+  "apple/swift-log": 6,
+  "apple/swift-markdown": 9,
+  "apple/swift-numerics": 4,
   "apple/swift-service-context": 1,
   "apple/swift-tools-support-core": 9,
   "jpsim/Yams": 19,
   "kylef/PathKit": 4,
   "mxcl/PromiseKit": 7,
   "pointfreeco/swift-parsing": 4,
-  "swiftlang/swift-syntax": 97,
-  "swiftlang/swift-testing": 24
+  "swiftlang/swift-syntax": 103,
+  "swiftlang/swift-testing": 27
  },
  "defect_lane": "unproven",
- "digest": "2d1acfe90c01b1d8f2372ef89327f63bf2219ab3acb9bc2813444f34e507beb0",
+ "digest": "938c1136862f4777a0d8e6b2fabcc117634299a2b92285a7454f55cf31f99217",
  "excluded": {
-  "after body is a before body": 4,
-  "changed lines outside window": 9,
+  "after body is a before body": 7,
+  "declaration larger than the window cap": 30,
   "fix without a test": 543,
   "same code as Quick__Nimble-54e39a4642 (collapsed)": 1,
   "same code as swiftlang__swift-syntax-afbe222e8d (collapsed)": 1,
   "same code as swiftlang__swift-syntax-cca4252a71 (collapsed)": 1,
   "too large (>80 changed lines across source)": 55,
-  "window unchanged": 51
+  "window unchanged": 14
  },
  "proof_sample": {
   "fail_before_pass_after": 0,
-  "note": "the fix's own test passes on the parent tree too: the fix+test mining signal is weak for Swift; excluded from the polyglot defect lane until test-proven",
-  "pass_on_parent_too": 10,
-  "size": 10
+  "note": "windows rebuilt (brace-matched); the earlier sample (10 pass->pass on the previous windows) is not carried; a fresh sample is pending",
+  "pass_on_parent_too": 0,
+  "sampled": 0
  },
- "proven": {
-  "apple__swift-algorithms-0aa3733a77": "pass->pass",
-  "apple__swift-algorithms-1a3c7061de": "pass->pass",
-  "apple__swift-algorithms-2beda36a49": "pass->pass",
-  "apple__swift-algorithms-fb69aacc5d": "pass->pass",
-  "apple__swift-collections-1735b98380": "pass->pass",
-  "apple__swift-collections-20d04c14ad": "pass->pass",
-  "apple__swift-collections-297ffa296b": "pass->pass",
-  "apple__swift-collections-b14ab924a5": "pass->pass",
-  "apple__swift-collections-c8cc9a7d4c": "pass->pass",
-  "apple__swift-collections-fc11462e69": "pass->pass"
- },
+ "proven": {},
  "source": {
   "kind": "git-mined",
   "repos": [

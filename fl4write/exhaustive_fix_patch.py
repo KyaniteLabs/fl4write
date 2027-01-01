@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import RepoConfig
+from .telemetry import TelemetryCustodyError
+from .writeguard import OutOfBoundsWrite
 
 _MAX_PATCH_FILE_BYTES = 1_000_000
 
@@ -286,6 +288,8 @@ def _verify_red_pin(test_command: list[str], pin_only: Path, red_path: Path,
                     watched: set[str], baseline_ids: set[str]) -> set[str]:
     try:
         _verify_unchanged(test_command, pin_only, red_path, test_timeout, verify_suite, watched)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise  # the law: these propagate as themselves, never wrapped into a FixError
     except Exception as exc:
         from .exhaustive_core import NonGreen, _junit
         from .junit_parse import read_safe_xml_root
