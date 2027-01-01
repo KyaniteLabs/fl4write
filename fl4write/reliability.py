@@ -109,6 +109,7 @@ from .reliability_serving import (  # noqa: F401  (re-export)
     gather_serving_state,
 )
 from .reliability_transport import TransportCollector
+import contextlib
 
 ACTIONABLE = ("Critical", "Major")
 
@@ -499,7 +500,8 @@ def run_measurement(config: RepoConfig, runs: int = 5,
             recall_records = [_guarded_run(c, config) for c in defect_cases]
             clean_records = [_guarded_run(c, config) for c in clean_cases]
         finally:
-            uninstall()
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                uninstall()
 
     report = {
         "measured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),

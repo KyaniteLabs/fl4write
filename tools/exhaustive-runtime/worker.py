@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import time
+import contextlib
 
 STATUS = Path("/control/status.json")
 REPORT = "/evidence/report.xml"
@@ -115,7 +116,8 @@ def _supervise(command, env, uid, gid, timeout):
                 except (ProcessLookupError, PermissionError):
                     pass
                 process.wait()
-            _kill_uid_stragglers(uid)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                _kill_uid_stragglers(uid)
     except OSError:
         result = {"kind": "deferred", "reason": "test process unavailable"}
     return result

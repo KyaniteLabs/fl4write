@@ -162,7 +162,8 @@ def scratch_environment(home: Path):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-        os.environ.update(removed)
+        with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+            os.environ.update(removed)
         telemetry._STREAM, telemetry._STREAM_ENV, tiers.STATE_DIR = saved_cache
         cfg_log.removeHandler(counter)
         cfg_log.setLevel(old_level)

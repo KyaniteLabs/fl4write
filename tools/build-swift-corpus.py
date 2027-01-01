@@ -25,6 +25,7 @@ import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import contextlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -233,8 +234,10 @@ def swift_test(repo_dir: Path, sha: str, tests: list[str] | None, scratch: Path)
                 return "error", tail[-160:]  # a build error is not a failing test
             return "fail", tail[-160:]
         finally:
-            subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt)], capture_output=True)
-            subprocess.run(["git", "-C", str(repo_dir), "worktree", "prune"], capture_output=True)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt)], capture_output=True)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                subprocess.run(["git", "-C", str(repo_dir), "worktree", "prune"], capture_output=True)
 
 
 def prove(case: dict, scratch: Path) -> dict:

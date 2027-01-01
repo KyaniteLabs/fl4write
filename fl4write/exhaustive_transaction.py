@@ -14,6 +14,7 @@ from .exhaustive_publication import PublicationError, inspect_owned, ledger_body
 from .forges import GitHubAdapter
 from .telemetry import TelemetryCustodyError
 from .writeguard import OutOfBoundsWrite
+import contextlib
 
 
 _SAFE_HEX_PREFIX = re.compile(r"^[0-9a-f]{12,64}$")
@@ -67,7 +68,8 @@ def _publication_adapter(adapter, config):
     try:
         yield bound
     finally:
-        bound.unbind()
+        with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+            bound.unbind()
 
 
 def _digest(value) -> str:

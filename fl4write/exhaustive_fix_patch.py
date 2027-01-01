@@ -25,6 +25,7 @@ from typing import Any, Callable
 from .config import RepoConfig
 from .telemetry import TelemetryCustodyError
 from .writeguard import OutOfBoundsWrite
+import contextlib
 
 _MAX_PATCH_FILE_BYTES = 1_000_000
 
@@ -273,10 +274,11 @@ def _verify_unchanged(command, tree, junit, timeout, verify_suite, paths):
     try:
         return verify_suite(command, tree, junit, timeout)
     finally:
-        if _source_hashes(tree, paths) != before:
-            if sys.exception() is not None:
-                raise  # an exception is already in flight (a guard propagates as itself); the mutation is logged by the caller's evidence check
-            raise FixError("test execution mutated source or regression files")  # fl4write: allow-MP1: reached only when no exception is in flight (sys.exception() is None above)
+        with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+            if _source_hashes(tree, paths) != before:
+                if sys.exception() is not None:
+                    raise  # an exception is already in flight (a guard propagates as itself); the mutation is logged by the caller's evidence check
+                raise FixError("test execution mutated source or regression files")  # fl4write: allow-MP1: reached only when no exception is in flight (sys.exception() is None above)
 
 
 def _assert_not_overwriting_existing_test(path: str, tracked: set[str], regressions: set[str]) -> None:

@@ -12,6 +12,7 @@ import uuid
 
 from .telemetry import TelemetryCustodyError
 from .writeguard import OutOfBoundsWrite
+import contextlib
 
 
 class SandboxUnavailable(RuntimeError):
@@ -215,7 +216,8 @@ def run_isolated(command: list[str], tree: Path, evidence: Path, timeout: int, i
     finally:
         original = sys.exception()
         try:
-            removed = _docker(["docker", "rm", "--force", name], 30)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                removed = _docker(["docker", "rm", "--force", name], 30)
             if removed.returncode:
                 raise SandboxUnavailable("container cleanup remains unresolved")  # fl4write: allow-MP1: caught by the except below, which re-raises an in-flight guard as itself
             recovery.unlink()

@@ -14,6 +14,7 @@ the public names below.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shlex
 import shutil
@@ -234,7 +235,8 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
         return None
     finally:
         for e in verify_askpass:  # MECE round-1 (luna F1-04): drop on every path
-            _ex._drop_askpass(e)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                _ex._drop_askpass(e)
         shutil.rmtree(workdir, ignore_errors=True)
         # F13-B001: the per-run disposable test HOME dies with the attempt
         if vhome is not None:

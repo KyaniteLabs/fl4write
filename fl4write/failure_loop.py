@@ -64,6 +64,7 @@ from typing import Any, Callable, Iterable
 from . import mergepolicy, scrub, telemetry, writeguard
 from .config import RepoConfig, load_config
 from .models import Finding, PullRequest
+import contextlib
 
 EVENT_KINDS = ("test_failure", "guard_refusal", "merge_blocked")
 OUTPUT_LINE_CAP = 40
@@ -283,7 +284,8 @@ def append_registry_row(event: FailureEvent, registry_path: Path | str | None = 
             fh.write(render_registry_row(event))
             fh.flush()
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     return path
 
 
@@ -608,7 +610,8 @@ def _commit_and_push(workdir: Path, paths: list[str], *, repo: str, branch: str,
                      f"HEAD:refs/heads/{branch}"],
                     cwd=workdir, timeout=120, env=push_env)
     finally:
-        _drop_askpass(push_env)
+        with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+            _drop_askpass(push_env)
     if push.returncode != 0:
         raise RuntimeError(f"git push failed: {push.stderr[-200:]}")
     return sha
@@ -744,7 +747,8 @@ def _cli(argv: list[str] | None = None) -> int:
                 fetch = _run(["git", "fetch", "-q", "--depth", "1", "--", fetch_url, args.head],
                              cwd=workdir, timeout=300, env=env)
             finally:
-                _drop_askpass(env)
+                with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                    _drop_askpass(env)
             if fetch.returncode != 0:
                 print(json.dumps({"ok": False, "error": f"fetch failed: {scrub.redact_credentials(fetch.stderr[-300:])}"}))
                 return 2
