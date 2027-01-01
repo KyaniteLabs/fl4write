@@ -13,6 +13,7 @@ Callers keep their own ``_run`` / ``_git`` wrappers, so monkeypatching
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -21,8 +22,6 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Mapping
 
-from .writeguard import OutOfBoundsWrite
-from .telemetry import TelemetryCustodyError
 from . import writeguard
 
 # Options allowed before the git subcommand (value-taking and boolean).
@@ -238,11 +237,10 @@ def run_subprocess(cmd: list[str], cwd: Path | None = None, timeout: int = 120,
                 _close_pipes(proc)
                 out, err = empty, empty
         raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
-    except (OutOfBoundsWrite, TelemetryCustodyError):
-        raise
-    except BaseException:
+    except BaseException:  # fl4write: allow-MP1: kills child process group (OSError suppressed) then bare re-raise preserves guard identity
         # SIGTERM/SystemExit/KeyboardInterrupt must still tear down the group.
-        kill_group(pgid)
+        with contextlib.suppress(OSError):
+            kill_group(pgid)
         try:
             proc.communicate(timeout=2)
         except (subprocess.TimeoutExpired, OSError):

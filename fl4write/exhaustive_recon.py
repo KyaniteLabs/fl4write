@@ -136,8 +136,6 @@ class ReconProgress:
             except (OutOfBoundsWrite, TelemetryCustodyError):
                 raise
             except Exception as exc:
-                if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
-                    raise
                 if isinstance(exc, _ModelTruncated):
                     # GH #53: the model ANSWERED and spent its budget on
                     # reasoning — not an outage. Name the actionable cause
@@ -264,8 +262,6 @@ def _await_leg(future: Future[dict[Any, Any]], *, keep_deferred: bool) -> dict[A
     except Exception as exc:
         if keep_deferred and isinstance(exc, Deferred):
             raise
-        if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
-            raise
         raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
 
 
@@ -325,8 +321,6 @@ class _ConcurrentPass:
                     self.request, one_shot, prompt, retry_call, _RECON_SYSTEM, "findings",
                 )
             if keep_deferred and isinstance(exc, Deferred):
-                raise
-            if isinstance(exc, (OutOfBoundsWrite, TelemetryCustodyError)):
                 raise
             raise Deferred(f"model unavailable or returned unusable output: {exc}") from exc
 
@@ -491,9 +485,7 @@ def _concurrent_pass(sources, request, route, screen_route, ledger, progress, ca
             else:
                 run.plain_window(window, admissible)
             window_start += admissible
-    except (OutOfBoundsWrite, TelemetryCustodyError):
-        raise
-    except BaseException:
+    except BaseException:  # fl4write: allow-MP1: shuts down worker pool then bare re-raise preserves guard identity
         pool.shutdown(wait=True, cancel_futures=True)
         raise
     else:

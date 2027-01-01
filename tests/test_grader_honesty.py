@@ -623,3 +623,50 @@ class TestUniversalNotOverfit:
         assert not re.search(r"OutOfBoundsWrite|TelemetryCustodyError", (pkg / "static_checks_ast.py").read_text())
         repo_yaml = (pkg.parent / "fl4write.fl4write.yaml").read_text()
         assert "static_guard_exceptions: [OutOfBoundsWrite, TelemetryCustodyError]" in repo_yaml
+
+    @pytest.mark.parametrize("guard_cls", ["OutOfBoundsWrite", "TelemetryCustodyError"])
+    def test_push_token_env_removes_askpass_dir_on_guard_exception(self, tmp_path, monkeypatch, guard_cls):
+        from fl4write import executor, telemetry, writeguard
+
+        created: list = []
+        real_mkdtemp = executor.tempfile.mkdtemp
+
+        def tracked_mkdtemp(**kw):
+            d = real_mkdtemp(**kw)
+            created.append(executor.Path(d))
+            return d
+
+        if guard_cls == "OutOfBoundsWrite":
+            exc: Exception = writeguard.OutOfBoundsWrite(
+                "guard", reason="guard", host="example.invalid", repo="o/r", method="POST", caller="test",
+            )
+            exc_type: type[Exception] = writeguard.OutOfBoundsWrite
+        else:
+            exc = telemetry.TelemetryCustodyError("guard")
+            exc_type = telemetry.TelemetryCustodyError
+
+        def fail_chmod(self, mode):
+            raise exc
+
+        monkeypatch.setattr(executor.tempfile, "mkdtemp", tracked_mkdtemp)
+        monkeypatch.setattr(executor.Path, "chmod", fail_chmod)
+        with pytest.raises(exc_type):
+            executor._push_token_env(tmp_path, "secret-token-value")
+        assert created and not created[0].exists()
+
+    def test_verify_unchanged_raises_fix_error_on_oserror_without_in_flight_exception(self, tmp_path, monkeypatch):
+        from fl4write import exhaustive_fix_patch as efp
+
+        src = tmp_path / "a.py"
+        src.write_text("x = 1\n", encoding="utf-8")
+        calls = iter([{"a.py": "abc"}, PermissionError("unreadable")])
+
+        def fake_hashes(tree, paths):
+            res = next(calls)
+            if isinstance(res, Exception):
+                raise res
+            return res
+
+        monkeypatch.setattr(efp, "_source_hashes", fake_hashes)
+        with pytest.raises(efp.FixError, match="source integrity check failed"):
+            efp._verify_unchanged(["true"], tmp_path, tmp_path / "j.xml", 5, lambda *a: None, {"a.py"})

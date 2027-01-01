@@ -582,3 +582,18 @@ def test_cached_call_wrapper_forwards_the_retry_opt_out(monkeypatch):
         assert len(sent) == 3  # the default still retries once at double budget
     finally:
         uninstall()
+
+
+def test_mixed_plane_down_and_truncated_vote_raises_model_truncated(monkeypatch):
+    calls = iter([
+        analyzer.ModelPlaneDown("transient outage"),
+        analyzer.ModelTruncated("cut off"),
+        analyzer.ModelTruncated("cut off again"),
+    ])
+
+    def fake_once(*_args, **_kwargs):
+        raise next(calls)
+
+    monkeypatch.setattr(analyzer, "_analyze_once", fake_once)
+    with pytest.raises(analyzer.ModelTruncated, match="2/3 signature-vote samples truncated"):
+        analyze(make_pr(), {"x.py"}, "diff", make_config(signature_vote_n=3))
