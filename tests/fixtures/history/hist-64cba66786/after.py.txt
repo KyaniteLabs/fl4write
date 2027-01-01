@@ -1,0 +1,36 @@
+def due(configs: list[tuple[str, str, bool]], now: float | None = None,
+        pushed_map: dict[str, float] | None = None) -> list[str]:
+    """configs = [(filename, repo, is_github_primary)]. Returns due filenames
+    (staggered colds across their cadence) + prints the plan line."""
+    # Zero-findings review: explicit None check — a falsy epoch (now=0,
+    # used in tests/backfill) silently substituted wall-clock and shifted
+    # every stagger slot and hot/cold boundary.
+    now = time.time() if now is None else now
+    by_repo: dict[str, str] = {}
+    for fname, repo, _ in configs:
+        if repo in by_repo:
+            print(f"ALERT: duplicate config for {repo}: {by_repo[repo]} and {fname} — "
+                  f"cycling {by_repo[repo]} only (dedupe ALERTS, never silent)")
+            continue
+        by_repo[repo] = fname
+    out = []
+    counts = {"hot": 0, "warm": 0, "cold": 0}
+    for repo, fname in by_repo.items():
+        forge_github = next(g for f, r, g in configs if r == repo)
+        pushed = (pushed_map or {}).get(repo) if forge_github else None
+        tier, reason = classify(repo, forge_github, pushed, now)
+        counts[tier] = counts.get(tier, 0) + 1
+        # stagger by a STABLE FULL-RANGE hash (Sol#5: additive ASCII sums
+        # cluster real repo names into the same hourly slot)
+        import hashlib
+
+        cadence = TIER_CADENCE_S[tier]
+        phase = int(hashlib.sha256(repo.encode()).hexdigest()[:8], 16) % cadence if tier != "hot" else 0
+        n = int(now)
+        due_now = ((n - phase) % cadence) < 3600
+        if tier == "hot" or due_now:
+            out.append(fname)
+        if "UNKNOWN" in reason:
+            print(f"ALERT: {repo} scheduled {tier}: {reason}")
+    print(f"tiers: {counts['hot']}h/{counts['warm']}w/{counts['cold']}c — {len(out)} due")
+    return out

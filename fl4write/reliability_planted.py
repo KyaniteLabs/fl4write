@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import re
 
+from .fidelity.metrics import wilson
 from .reliability_fp import ACTIONABLE
 
 # How far a finding's line may sit from the planted line and still be the
 # same location (a reviewer may anchor the statement, the call or the def).
 PLANTED_LINE_WINDOW = 5
+MIN_MECHANISM_WORDS = 2
 
 
 def _m(path: str, line: int, *groups: list[str]) -> dict:
@@ -213,8 +215,18 @@ PLANTED: dict[str, dict] = {
 
 
 def planted_label(case: dict) -> dict | None:
-    """The planted-defect label for a defect case, None for a clean case."""
-    return PLANTED.get(case["id"])
+    """The planted-defect label for a defect case, None for a clean case.
+    Inline labels (the history corpus, lines fixed by a real commit) win over
+    the hand-written table; both carry ``path`` and ``line``."""
+    return case.get("planted") or PLANTED.get(case["id"])
+
+
+def _words_hit(label: dict, text: str) -> bool:
+    """Secondary bar for history labels: enough of the fix subject's content
+    words appear in the finding's rule_id + message."""
+    words = label.get("mechanism_words") or []
+    need = min(MIN_MECHANISM_WORDS, len(words))
+    return need == 0 or sum(1 for w in words if w in text) >= need
 
 
 _COVERAGE_REQUEST_RE = re.compile(
@@ -243,13 +255,30 @@ def finding_hits_planted(finding: dict, case: dict) -> bool:
         return False
     path = finding.get("path")
     if path == label["path"]:
-        line = finding.get("line") or 0
-        if line and abs(int(line) - label["line"]) > PLANTED_LINE_WINDOW:
+        line = int(finding.get("line") or 0)
+        anchors = label.get("lines") or [label["line"]]
+        if line and min(abs(line - a) for a in anchors) > label.get("line_window", PLANTED_LINE_WINDOW):
             return False
     elif path not in case.get("files", {}):
         return False
     text = f"{finding.get('rule_id', '')} {finding.get('message', '')}".lower()
-    return all(any(alt.lower() in text for alt in group) for group in label["markers"])
+    if "markers" in label:
+        return all(any(alt.lower() in text for alt in group) for group in label["markers"])
+    return _words_hit(label, text)
+
+
+def finding_at_planted_location(finding: dict, case: dict) -> bool:
+    """The location bar alone: path matches and the line is within the window
+    of a line the fix changed (or the planted line). Mechanism not required."""
+    label = planted_label(case)
+    if label is None or _is_coverage_request(finding.get("message", "")):
+        return False
+    if finding.get("path") != label["path"]:
+        return False
+    line = int(finding.get("line") or 0)
+    anchors = label.get("lines") or [label["line"]]
+    window = label.get("line_window", PLANTED_LINE_WINDOW)
+    return not line or min(abs(line - a) for a in anchors) <= window
 
 
 _PLANTED_BARS = ("any", "actionable")
@@ -257,7 +286,8 @@ _PLANTED_SOURCES = ("model", "static")
 
 
 def _planted_fields(rows: list[dict]) -> dict:
-    """Record-level planted-hit flags from tagged finding rows."""
+    """Record-level planted-hit flags from tagged finding rows: the mechanism
+    bar (``hits_planted``) per source, and the location-only bar."""
     out: dict = {}
     for bar in _PLANTED_BARS:
         hits = [r for r in rows if r.get("hits_planted")
@@ -265,6 +295,9 @@ def _planted_fields(rows: list[dict]) -> dict:
         out[f"planted_hit_{bar}"] = bool(hits)
         for source in _PLANTED_SOURCES:
             out[f"planted_hit_{bar}_{source}"] = any(r.get("source") == source for r in hits)
+    out["planted_hit_location"] = any(r.get("hits_location") for r in rows)
+    out["planted_hit_location_actionable"] = any(
+        r.get("hits_location") and r.get("severity") in ACTIONABLE for r in rows)
     return out
 
 
@@ -297,9 +330,24 @@ def _planted_summary(defect_records: list[dict], by_class: dict[str, list[dict]]
                  "cases": labelled_total}
         for source in _PLANTED_SOURCES
     }
+    def _counts(suffix: str) -> dict:
+        caught, labelled = _planted_counts(all_by_case, suffix)
+        known = bool(labelled) and not unlabelled_cases
+        return {"caught": caught, "labelled": labelled,
+                "wilson95": wilson(caught, labelled) if known else None}
+
     return {
         "recall_planted_any": _rate("any"),
         "recall_planted_actionable": _rate("actionable"),
+        # the location-only bar: a finding anywhere on a line the fix changed
+        # (or the planted line). The honest minimum for history labels, whose
+        # mechanism words are a commit subject's vocabulary.
+        "recall_planted_location_actionable": _rate("location_actionable"),
+        # every rate with its fraction and 95 % Wilson interval: a rate
+        # without n is not a result
+        "planted_counts": {s: _counts(s) for s in
+                           ("any", "actionable", "location_actionable",
+                            *(f"{b}_{src}" for b in _PLANTED_BARS for src in _PLANTED_SOURCES))},
         "planted_by_source": by_source,
         "planted_unlabeled_cases": unlabelled_cases,
         "planted_unlabeled_records": sum(

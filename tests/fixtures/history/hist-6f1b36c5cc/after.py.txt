@@ -1,0 +1,83 @@
+for item in items:
+    try:
+        if not isinstance(item, dict):
+            raise ValueError("finding row not an object")
+        _ln = item.get("line")
+        if isinstance(_ln, bool) or (_ln is not None and not isinstance(_ln, int)):
+            # F10-A03: boolean anchors coerce to line 1 via pydantic and
+            # can fabricate a grounded finding
+            raise ValueError(f"finding line must be a real int, got {_ln!r}")
+        f = Finding.model_validate(item)
+        # F13-A5: canonicalize BEFORE the semantic gates — a zero-width
+        # char inside 'No iss\u200bues' used to dodge the contradiction
+        # scan while the posted text normalized to a self-refuting claim
+        f.message = scrub.controls(f.message)
+    except Exception:  # malformed findings are dropped, logged
+        # MECE round-6 (terra F6-003): redact BEFORE the length slice —
+        # slicing first leaked truncated credential prefixes into logs
+        dropped.append(f"malformed: {scrub.redact_credentials(str(item))[:80]}")
+        continue
+    if f.rule_id != "general" and f.rule_id not in config.review:
+        dropped.append(f"unknown rule {f.rule_id}")
+        continue
+    if f.severity not in config.severity_vocab:
+        dropped.append(f"unknown severity {f.severity} @ {f.path}:{f.line}")
+        continue
+    if f.path not in diff_files:
+        dropped.append(f"path not in diff {f.path}:{f.line}")
+        continue
+    if _diff_truncated and f.path not in _diff_path_texts(_seen_text):
+        # F14-A02: with a truncated diff, an absent hunk map means the
+        # finding's evidence is simply NOT HERE — never accept it
+        dropped.append(f"no hunks in truncated diff {f.path}:{f.line}")
+        continue
+    if f.line <= 0:
+        # unanchored (15% of live sweep findings were line-0): a finding
+        # the model could not anchor to a real line is not reviewable
+        dropped.append(f"unanchored line={f.line} {f.path} ({f.rule_id})")
+        continue
+    if mode == "file":
+        # F9-A04: whole-file mode has no hunks — anchor against the REAL
+        # source length (an impossible line was being accepted as 'inside')
+        _n_lines = diff_text.count("\n") + 1 if diff_text else 0
+        if _n_lines and f.line > _n_lines:
+            dropped.append(
+                f"line {f.line} beyond file length {_n_lines} {f.path} ({f.rule_id})")
+            continue
+    if _line_outside_diff(f.path, f.line, _seen_text):
+        # MECE round-1 (terra F1-03): the anchor must plausibly exist in
+        # the changed file (a probe posted line 999999 on a 50-line diff)
+        dropped.append(f"line {f.line} beyond diff spans {f.path} ({f.rule_id})")
+        continue
+    if _line_outside_diff(f.path, f.line, _seen_text, slack=10):
+        # Cycle-2 instrumentation (no behavior change): this finding
+        # survives only because of the wide 60-line slack. Counted for
+        # the future tighten-or-keep decision; nothing is dropped here.
+        from . import telemetry as _tel_gate
+        _tel_gate.emit("slack_reliance", rule_id=f.rule_id,
+                       path=f.path, line=f.line)
+    # L1-B4 severity-integrity gate (2026-09-03 adjudication sample, council
+    # consult CTO+CS): a finding whose own body concludes "passes / no issue /
+    # no failure / no change needed" refutes itself and may not post at any
+    # severity. The old guard scanned only message[:120] for 3 phrases — the
+    # liminal window's self-contradictory Criticals ("tests pass. No issue."
+    # -> Critical, "assertion is correct. No failure." -> Critical) all buried
+    # their contradiction past char 120 or used uncovered phrasing. A pass/no-
+    # failure phrase is contradictory only when it appears AFTER the message's
+    # last contrast marker (legit findings say "the suite passes, BUT this
+    # path is untested" — the clause after "but" is the finding).
+    if _self_contradicting(f.message):
+        dropped.append(f"self-contradicting {f.path}:{f.line} ({f.rule_id})")
+        continue
+    if _path_ignored(f.path, config):
+        dropped.append(f"path filtered by config {f.path}:{f.line}")
+        continue
+    # MECE round-6 (terra F6-002): redact at CONSTRUCTION — render-time
+    # redaction alone left model-quoted credentials verbatim in the
+    # gatekeeper prompt (f.message[:120]) and any other pre-render
+    # consumer. Redaction is idempotent for render; every downstream
+    # surface inherits the protection.
+    f.message = scrub.redact_credentials(scrub.scrub(f.message))
+    f.proposal = scrub.redact_credentials(scrub.scrub(f.proposal)) if f.proposal else ""
+    f.category = scrub.scrub(f.category)
+    findings.append(f)

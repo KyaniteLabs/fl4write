@@ -1,0 +1,24 @@
+def parse_finding_lines(body: str) -> list[tuple[str, str, int, str]]:
+    """Parse (severity, path, line, rule_id) tuples out of a rendered comment.
+    The inverse of render_finding's heading — kept here so the pair cannot drift."""
+    import json
+
+    findings = []
+    for match in FINDING_LINE_RE.finditer(body):
+        rule = match.group("rule")
+        if match.group("rule_v2"):
+            try:
+                rule = json.loads('"' + rule + '"')
+            except ValueError:
+                continue
+            if not rule or any(ord(ch) < 0x20 or ch.isspace() for ch in rule):
+                continue
+        try:
+            lineno = int(match.group("line"))
+        except (ValueError, OverflowError):
+            # Zero-findings review: absurd line magnitudes (e.g. 5000-digit
+            # integers, which CPython refuses to convert) must skip the row,
+            # not crash comment parsing — bodies come back from the forge.
+            continue
+        findings.append((match.group("sev"), match.group("path"), lineno, rule))
+    return findings

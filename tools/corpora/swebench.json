@@ -1,0 +1,35 @@
+{
+ "builder": "tools/build-history-corpus.py --source swebench",
+ "built_cases": 2007,
+ "by_repo": {
+  "astropy/astropy": 76,
+  "django/django": 810,
+  "matplotlib/matplotlib": 143,
+  "mwaskom/seaborn": 18,
+  "pallets/flask": 9,
+  "psf/requests": 43,
+  "pydata/xarray": 87,
+  "pylint-dev/pylint": 51,
+  "pytest-dev/pytest": 108,
+  "scikit-learn/scikit-learn": 181,
+  "sphinx-doc/sphinx": 163,
+  "sympy/sympy": 318
+ },
+ "digest": "2a55b800ee70ac301f5b733770c15fa51df2eb73f78e0aef26d0ad25bc7e144a",
+ "excluded": {
+  "FileNotFoundError": 1,
+  "IndentationError": 89,
+  "fetch HTTPError": 12,
+  "too large (>160 changed lines)": 184,
+  "window unchanged": 1
+ },
+ "source": {
+  "config": "default",
+  "dataset": "princeton-nlp/SWE-bench",
+  "rows": 2294,
+  "rows_sha256": "923499babfe44d59ae072f3fae35fb37d8f471550a115ba619f1a294b50870b2",
+  "rows_via": "datasets-server.huggingface.co/rows (length=100 pages)",
+  "split": "test"
+ },
+ "verified_in_built": 473
+}

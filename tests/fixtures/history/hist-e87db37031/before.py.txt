@@ -1,0 +1,176 @@
+class _Forge:
+    def __init__(self, binding: ForgeBinding, token: str):
+        self.binding, self.token = binding, token
+        self.base = binding.api_base.rstrip("/")
+        self.github = _is_github(binding)
+
+    def call(self, method: str, path: str, data: dict | None = None) -> Any:
+        headers = {"Accept": "application/vnd.github+json" if self.github else "application/json",
+                   "Authorization": ("Bearer " if self.github else "token ") + self.token,
+                   "Content-Type": "application/json", "User-Agent": "fl4write-exhaustive-fix/1"}
+        req = urllib.request.Request(self.base + path,
+            data=json.dumps(data).encode() if data is not None else None,
+            headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                body = response.read().decode()
+                return json.loads(body) if body else {}
+        except urllib.error.HTTPError as exc:
+            raise FixError(f"forge {method} {path}: HTTP {exc.code}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise FixError(f"forge {method} {path}: unavailable") from exc
+
+    def repo(self, repo: str) -> dict:
+        row = self.call("GET", f"/repos/{repo}")
+        if not isinstance(row, dict):
+            raise FixError("forge repository response is malformed")
+        return row
+
+    def user(self) -> str:
+        if self.github:
+            from .appauth import verified_app_login
+
+            return verified_app_login()
+        row = self.call("GET", "/user")
+        login = row.get("login") if isinstance(row, dict) else None
+        if not isinstance(login, str) or not login:
+            raise FixError("forge identity response is malformed")
+        return login
+
+    def head(self, repo: str, branch: str) -> str:
+        quoted = urllib.parse.quote(branch, safe="")
+        path = f"/repos/{repo}/commits/{quoted}"
+        row = self.call("GET", path)
+        sha = row.get("sha") if isinstance(row, dict) else None
+        if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+            raise FixError("forge branch head response is malformed")
+        return sha
+
+    def pages(self, path: str, field: str | None = None) -> list[dict]:
+        rows = []
+        for page in range(1, 101):
+            param = "per_page" if self.github else "limit"
+            value = self.call("GET", path + ("&" if "?" in path else "?")
+                              + f"{param}=100&page={page}")
+            batch = value.get(field) if field and isinstance(value, dict) else value
+            if not isinstance(batch, list) or any(not isinstance(row, dict) for row in batch):
+                raise FixError("forge paginated response is malformed")
+            rows.extend(batch)
+            if len(batch) < 100:
+                if field and value.get("total_count") != len(rows):
+                    raise FixError("forge paginated enumeration changed or is incomplete")
+                return rows
+        raise FixError("forge pagination cap reached; enumeration is incomplete")
+
+    def find_pr(self, repo: str, branch: str) -> dict | None:
+        owner = repo.split("/", 1)[0]
+        head = urllib.parse.quote(f"{owner}:{branch}" if self.github else branch, safe="")
+        rows = self.pages(f"/repos/{repo}/pulls?state=open&head={head}")
+        matches = [r for r in rows if isinstance(r, dict)
+                   and isinstance(r.get("head"), dict)
+                   and r["head"].get("ref") == branch]
+        if len(matches) > 1:
+            raise FixError("multiple open PRs exist for the stable bot branch")
+        return matches[0] if matches else None
+
+    def create_pr(self, repo: str, branch: str, base: str, title: str, body: str) -> dict:
+        row = self.call("POST", f"/repos/{repo}/pulls",
+                        {"head": branch, "base": base, "title": title, "body": body})
+        if not isinstance(row, dict):
+            raise FixError("forge PR creation response is malformed")
+        return row
+
+    def required_contexts(self, repo: str, branch: str) -> set[str]:
+        quoted = urllib.parse.quote(branch, safe="")
+        info = self.call("GET", f"/repos/{repo}/branches/{quoted}")
+        if not isinstance(info, dict) or info.get("name") != branch or type(info.get("protected")) is not bool:
+            raise FixError("branch protection policy is unqueryable")
+        if not info["protected"]:
+            return set()
+        if self.github:
+            policy = self.call("GET", f"/repos/{repo}/branches/{quoted}/protection/required_status_checks")
+            if not isinstance(policy, dict) or not isinstance(policy.get("contexts"), list):
+                raise FixError("required status-check policy is unqueryable")
+            if any(not isinstance(c, dict) or c.get("app_id") not in (None, -1)
+                   for c in policy.get("checks", [])):
+                raise FixError("required App-bound checks need independently queryable check-run identity")
+            rules = self.call("GET", f"/repos/{repo}/rules/branches/{quoted}")
+            if not isinstance(rules, list):
+                raise FixError("branch rules are unqueryable")
+            contexts = list(policy["contexts"])
+            for rule in rules:
+                if not isinstance(rule, dict):
+                    raise FixError("branch rule is malformed")
+                if rule.get("type") == "required_workflows":
+                    raise FixError("required workflow policy cannot be established from status contexts")
+                if rule.get("type") == "required_status_checks":
+                    required = (rule.get("parameters") or {}).get("required_status_checks")
+                    if not isinstance(required, list):
+                        raise FixError("required branch rule is malformed")
+                    for check in required:
+                        if not isinstance(check, dict) or check.get("integration_id") is not None:
+                            raise FixError("required integration-bound check identity is unqueryable")
+                        contexts.append(check.get("context"))
+        else:
+            if type(info.get("enable_status_check")) is not bool:
+                raise FixError("Forgejo status-check policy is unqueryable")
+            contexts = info.get("status_check_contexts") if info["enable_status_check"] else []
+        if not isinstance(contexts, list) or any(not isinstance(c, str) or not c for c in contexts):
+            raise FixError("required status contexts are malformed")
+        return set(contexts)
+
+    def checks_green(self, repo: str, sha: str, required: set[str] | None = None) -> bool | None:
+        required = required or set()
+        if self.github:
+            runs = self.pages(f"/repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs")
+            status = self.call("GET", f"/repos/{repo}/commits/{sha}/status?per_page=100")
+            contexts = status.get("statuses") if isinstance(status, dict) else None
+            if not isinstance(contexts, list) or status.get("total_count") != len(contexts):
+                return None
+            if not runs and not contexts:
+                return None
+            if any(r.get("head_sha") != sha or r.get("status") != "completed" for r in runs):
+                return None
+            if contexts and status.get("state") == "pending":
+                return None
+            successful = {row.get("context") for row in contexts if isinstance(row, dict) and row.get("state") == "success"}
+            if required - successful:
+                for run in runs:
+                    if type(run.get("id")) is not int:
+                        return None
+                    jobs = self.pages(f"/repos/{repo}/actions/runs/{run['id']}/jobs", "jobs")
+                    successful.update(job.get("name") for job in jobs
+                                      if job.get("status") == "completed" and job.get("conclusion") == "success")
+            if required - successful:
+                return None
+            return ((not contexts or status.get("state") == "success")
+                    and all(r.get("conclusion") == "success" for r in runs))
+        rows = self.pages(f"/repos/{repo}/commits/{sha}/statuses")
+        if not rows:
+            return None
+        latest = {}
+        for row in rows:
+            context, identifier = row.get("context"), row.get("id")
+            if not isinstance(context, str) or not context or type(identifier) is not int:
+                return None
+            if context not in latest or identifier > latest[context]["id"]:
+                latest[context] = row
+        states = [row.get("status") for row in latest.values()]
+        if required - latest.keys():
+            return None
+        if any(s in ("pending", None) for s in states):
+            return None
+        return all(s == "success" for s in states)
+
+    def merge(self, repo: str, number: int, sha: str) -> dict:
+        if self.github:
+            return self.call("PUT", f"/repos/{repo}/pulls/{number}/merge",
+                             {"merge_method": "squash", "sha": sha})
+        self.call("POST", f"/repos/{repo}/pulls/{number}/merge",
+                  {"Do": "squash", "head_commit_id": sha})
+        # Forgejo's successful merge response is empty. Prove it through the PR.
+        observed = self.call("GET", f"/repos/{repo}/pulls/{number}")
+        if (not isinstance(observed, dict) or observed.get("merged") is not True
+                or ((observed.get("head") or {}).get("sha") != sha)):
+            return {}
+        return {"merged": True, "sha": observed.get("merge_commit_sha")}

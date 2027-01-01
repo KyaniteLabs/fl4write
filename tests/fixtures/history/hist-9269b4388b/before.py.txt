@@ -1,0 +1,12 @@
+def urlopen(req: urllib.request.Request, timeout: float = 30,
+            module_urlopen: Callable[..., Any] | None = None):
+    """Open ``req`` without following redirects, staying monkeypatch-compatible.
+
+    ``module_urlopen`` is the stdlib ``urlopen`` the calling module captured at
+    import; when ``urllib.request.urlopen`` is no longer that object a test (or
+    the transport collector) replaced it and the replacement is called as-is.
+    """
+    original = module_urlopen if module_urlopen is not None else STDLIB_URLOPEN
+    if urllib.request.urlopen is original:
+        return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)

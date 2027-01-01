@@ -1,0 +1,152 @@
+def head_sha(self, repo: str) -> str | None:
+    """Default-branch HEAD commit sha (F11-C005): Forgejo has no
+    check-runs, but the omnisweep anchor needs SOME content identity or
+    same-size edits pass undetected and a multi-cycle sweep gets certified
+    unanchored. None when unqueryable (sweep defers, never guesses)."""
+    try:
+        from urllib.parse import quote
+        ri = self._call("GET", f"/repos/{repo}")
+        if not isinstance(ri, dict):
+            return None
+        b = ri.get("default_branch")
+        if not isinstance(b, str) or not b:
+            b = "main"
+        h = self._call("GET", f"/repos/{repo}/commits/{quote(b, safe='')}")
+        # Zero-findings review: non-string SHAs (int/bool from a
+        # shape-drifted forge) flowed into sweep anchors and URLs via
+        # f-string — the GitHub lane type-checks; so does this one now.
+        sha = h.get("sha") if isinstance(h, dict) else None
+        return sha if isinstance(sha, str) and sha else None
+    except ForgeError:
+        return None
+
+def list_tree_files(self, repo: str) -> tuple[list[tuple[str, int]], bool] | None:
+    """Forgejo variant: Gitea's ?recursive=true TRUNCATES at 1000 entries
+    (live-caught on KyaniteLabs/liminal: 862 of a much larger tree) and
+    Gitea accepts a branch NAME in the trees path — so walk manually:
+    root non-recursive, then per-subtree descent. Complete at any size."""
+    try:
+        from urllib.parse import quote
+
+        repo_info = self._call("GET", f"/repos/{repo}")
+        if not isinstance(repo_info, dict):
+            # F7-D003: the repo envelope is an intermediate contract too
+            return None
+        # F10-D004: typed default_branch (non-string truthy = main)
+        branch = repo_info.get("default_branch")
+        if not isinstance(branch, str) or not branch:
+            branch = "main"
+        # MECE round-4 (M3 F4-D07): a default branch containing '/' or
+        # other path chars must not corrupt the trees URL — quote the name
+        branch_q = quote(branch, safe="")
+        out: list[tuple[str, int]] = []
+        truncated = False
+        fetch_budget = 2000  # F6-311: bounded API walk
+
+        def add_blob(e: dict, prefix: str) -> None:
+            nonlocal truncated
+            # F7-D003: one coerce-or-drop helper for EVERY blob row (root
+            # and subtree) — nonnumeric sizes never ValueError a cycle.
+            # F11-001: rows are validated BEFORE coercion — a malformed
+            # row marks the listing truncated (completion-blocked), it
+            # never masquerades as a valid (path, size) pair.
+            path = e.get("path")
+            size = e.get("size")
+            if not isinstance(path, str) or not path \
+                    or isinstance(size, bool) or not isinstance(size, int) \
+                    or size < 0:
+                truncated = True
+                return
+            out.append((prefix + path, size))
+            if len(out) > 500_000:
+                truncated = True
+
+        root = self._call("GET", f"/repos/{repo}/git/trees/{branch_q}")
+        if not isinstance(root, dict) or not isinstance(root.get("tree"), list):
+            # F6-310: malformed/truncated ROOT response -> truncated,
+            # never a silent partial tree
+            return out, True
+        if root.get("truncated"):
+            truncated = True
+
+        # F7-D001: iterative worklist — deep acyclic trees used to hit
+        # Python's recursion limit before the old call guard fired.
+        # F7-D002: cycle detection is ANCESTRY-only (explicit frames keep
+        # every open ancestor on_stack) — a content-addressed subtree
+        # shared by two prefixes is legitimate and replays from the cache
+        # under every prefix; only an ancestor reference truncates.
+        tree_cache: dict[str, list] = {}
+        _push_budget = 200_000
+        on_stack: set[str] = set()
+        stack: list[tuple[str, str, list]] = []  # (sha, prefix, entries)
+
+        def entries_of(sha: str) -> list:
+            nonlocal truncated, fetch_budget
+            if sha in tree_cache:
+                return tree_cache[sha]
+            if fetch_budget <= 0:
+                truncated = True
+                return []
+            t = self._call("GET", f"/repos/{repo}/git/trees/{sha}")
+            fetch_budget -= 1
+            if not isinstance(t, dict) or not isinstance(t.get("tree"), list):
+                truncated = True
+                tree_cache[sha] = []
+                return []
+            if t.get("truncated"):
+                truncated = True
+            # F14-D009: keep RAW rows — a premature dict-filter here hid
+            # garbage from the row guards below (which mark truncated)
+            tree_cache[sha] = list(t.get("tree") or [])
+            return tree_cache[sha]
+
+        def push_task(sha: str, prefix: str) -> None:
+            nonlocal _push_budget, truncated
+            if sha in on_stack:
+                truncated = True  # ancestry cycle
+                return
+            if _push_budget <= 0:
+                truncated = True
+                return
+            _push_budget -= 1
+            stack.append((sha, prefix, entries_of(sha)))
+
+        for e in root.get("tree") or []:
+            if not isinstance(e, dict):
+                truncated = True  # F13-D002: garbage root rows
+                continue
+            if e.get("type") == "blob":
+                add_blob(e, "")
+            elif e.get("type") == "tree":
+                # F12-D001: a subtree row without a usable sha hides every
+                # file beneath it — drop it ONLY with a truncation mark
+                sha = e.get("sha")
+                if not isinstance(sha, str) or not sha:
+                    truncated = True
+                    continue
+                push_task(sha, str(e.get("path") or "") + "/")
+        while stack:
+            item = stack.pop()
+            if item[0] == "\x00exit":
+                # F8-002: ancestors stay on_stack until ALL descendants
+                # finished (EXIT marker below the children we pushed)
+                on_stack.discard(item[1])
+                continue
+            sha, prefix, entries = item
+            on_stack.add(sha)
+            stack.append(("\x00exit", sha))
+            for e in entries:
+                if not isinstance(e, dict):
+                    truncated = True  # F13-D002: garbage descendant rows
+                    continue
+                if e.get("type") == "blob":
+                    add_blob(e, prefix)
+                elif e.get("type") == "tree":
+                    sha = e.get("sha")
+                    if not isinstance(sha, str) or not sha:
+                        truncated = True  # F12-D001: subtree w/o a sha
+                        continue
+                    push_task(sha, prefix + str(e.get("path") or "") + "/")
+        return out, truncated
+    except ForgeError:
+        return None

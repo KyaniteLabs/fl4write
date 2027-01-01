@@ -1,0 +1,5 @@
+def _run(argv: list[str], cwd: Path, timeout: int, env: dict[str, str]):
+    try:
+        return subprocess.run(argv, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Deferred(f"process unavailable: {exc}") from exc

@@ -1,0 +1,46 @@
+def _diff_line_spans(diff_text: str) -> dict[str, list[tuple[int, int]]]:
+    """New-file line spans per path from the hunk headers (@@ -a,b +c,d @@).
+
+    Cycle-3: two hardenings. Zero-length new sides (pure deletions,
+    `+0,0`) contribute no spans — there are no new-file lines to cite.
+    And a span never extends past the added lines actually present: a
+    truncated mid-hunk header claims lines the model never saw, so the
+    end clips to what is on the page. Complete diffs are unaffected
+    (present == claimed there).
+    """
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for path, text in _diff_path_texts(diff_text).items():
+        spans[path] = []
+        cur: dict | None = None
+
+        def _flush() -> None:
+            if cur is None:
+                return
+            claimed = cur["start"] + max(cur["count"] - 1, 0)
+            if cur["count"] == 0:
+                return  # pure deletion: no new-file lines exist
+            # New-file lines present = added (+) plus context (" ") lines;
+            # removed (-) lines and the "+++" header are not new-file lines.
+            if 0 < cur["present"] < cur["count"]:
+                spans[path].append((cur["start"], cur["start"] + cur["present"] - 1))
+            else:
+                spans[path].append((cur["start"], claimed))
+
+        for line in text.splitlines():
+            if line.startswith("@@"):
+                _flush()
+                m = re.search(r"\+(\d+)(?:,(\d+))? @@", line)
+                if m:
+                    cur = {"start": int(m.group(1)), "count": int(m.group(2) or "1"),
+                           "present": 0}
+                else:
+                    cur = None
+            elif cur is not None and (line[:1] in (" ", "+") or not line) \
+                    and line[:3] != "+++":
+                # New-file lines present on the page: added (+) and context
+                # (" ", including blank context lines). Removed (-) lines,
+                # the "+++" header and "\ No newline" markers are not
+                # new-file lines.
+                cur["present"] += 1
+        _flush()
+    return spans

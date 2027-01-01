@@ -1,0 +1,135 @@
+def _md_escape_block(text: str) -> str:
+    """Finding text is MODEL output in a markdown context: collapse fence
+    runs so a fenced snippet in a proposal cannot break out of the collapsible
+    section and swallow the rest of the comment, and escape heading-shaped
+    lines so model text cannot mint fake finding sections or review headers
+    in the posted comment (UltraQA round 1, ADV-04: a scrubbed message still
+    rendered "### 🔴 Critical — fake.py:99 — general" as real structure)."""
+    out = re.sub(r"(`{3,})", "``", text)
+    return re.sub(r"(?m)^(#{1,6})(?=\s)", lambda m: "\\" + m.group(1), out)
+
+
+def parse_finding_lines(body: str) -> list[tuple[str, str, int, str]]:
+    """Parse (severity, path, line, rule_id) tuples out of a rendered comment.
+    The inverse of render_finding's heading — kept here so the pair cannot drift."""
+    return [
+        (m.group("sev"), m.group("path"), int(m.group("line")), m.group("rule"))
+        for m in FINDING_LINE_RE.finditer(body)
+    ]
+
+
+def path_display(path: str) -> str:
+    """Display form of a repo-controlled path in rendered comments: structure
+    and markdown-emphasis characters removed, credential-shaped runs redacted
+    (terra F1-08, luna F2-003; MECE round-3 M3: a filename like
+    `weird*name*.py` rendered as emphasis). Lifecycle comparisons MUST go
+    through this same transform on both sides (F2-004)."""
+    out = scrub.scrub(str(path))  # control/bidi chars first (sol F4-005)
+    for ch in ("`", "*", "_", "[", "]", "#"):
+        out = out.replace(ch, "")
+    return scrub.redact_credentials(out.replace("\n", " ").replace("\r", " "))
+
+
+def render_finding(f: Finding, tone: str, post_merge: bool = False) -> str:
+    """One finding as a section with emoji badge + collapsible fix proposal."""
+    emoji = _SEVERITY_EMOJI.get(f.severity, "⚪")
+    urgency = (_URGENCY_POST_MERGE if post_merge else _URGENCY).get(f.severity, "")
+    # MECE rounds 1-2: paths are repo-controlled untrusted text — display form
+    # strips structure chars and redacts credential-shaped runs
+    safe_path = path_display(f.path)
+    safe_rule = str(f.rule_id).replace("`", "")
+    parts: list[str] = [
+        FINDING_LINE_FMT.format(emoji=emoji, sev=f.severity, path=safe_path,
+                                line=f.line, rule=safe_rule),
+        "",
+    ]
+    parts.append(_md_escape_block(scrub.redact_credentials(f.message)))
+    if f.proposal:
+        parts += [
+            "",
+            "<details>",
+            "<summary>💡 How to fix</summary>",
+            "",
+            "````",
+            _md_escape_block(scrub.redact_credentials(f.proposal)),
+            "````",
+            "",
+            "</details>",
+        ]
+    if urgency:
+        parts += ["", urgency]
+    return "\n".join(parts)
+
+
+def _severity_table(findings: list[Finding]) -> str:
+    counts = _count_severities(findings)
+    rows = [
+        f"| 🔴 Critical | {counts.get('Critical', 0)} |",
+        f"| 🟠 Major | {counts.get('Major', 0)} |",
+        f"| 🟡 Minor | {counts.get('Minor', 0)} |",
+        f"| 🔵 Nit | {counts.get('Nit', 0)} |",
+    ]
+    return "| Severity | Count |\n|---|---|\n" + "\n".join(rows)
+
+
+def render_review(
+    pr: PullRequest,
+    findings: list[Finding],
+    config: RepoConfig,
+    review_hash: str,
+    previous_findings: list[Finding] | None = None,
+    gatekeeper_dropped: int = 0,
+    diff_truncated: bool = False,
+    post_merge: bool = False,
+) -> str:
+    """Full persistent-comment body with the design system applied."""
+    tone = _tone_for(pr, config)
+    # MECE round-2 (luna F2-004): identity comparisons use the DISPLAY path on
+    # both sides — previous findings parsed back from a comment already carry
+    # display forms; raw current paths are normalized to match
+    previous_keys = {(path_display(f.path), f.line, f.rule_id) for f in (previous_findings or [])}
+    current_keys = {(path_display(f.path), f.line, f.rule_id) for f in findings}
+    resolved = [f for f in (previous_findings or [])
+                if (path_display(f.path), f.line, f.rule_id) not in current_keys]
+
+    head = "## 🔍 FL4WRITE review (post-merge)\n\n" if post_merge else "## 🔍 FL4WRITE review\n\n"
+
+    if findings or resolved:
+        head += _severity_table(findings) + "\n\n"
+        head += f"`{pr.repo}#{pr.number}` @ `{pr.head_sha[:8]}` · {len(findings)} findings"
+        if gatekeeper_dropped:
+            head += f" · 🧹 {gatekeeper_dropped} nits filtered"
+        if diff_truncated:
+            head += " · ⚠️ **partial review — diff was truncated**"
+        head += "\n\n"
+        sections = []
+        if findings:
+            sections.append(
+                _TONES[tone]
+                + "\n---\n\n".join(
+                    ("🆕 " if (path_display(f.path), f.line, f.rule_id) not in previous_keys else "")
+                    + render_finding(f, tone, post_merge)
+                    for f in findings
+                )
+            )
+        if resolved:
+            lines = "\n".join(f"- ✅ `~{path_display(f.path)}:{f.line}` ({f.rule_id})"
+                           for f in resolved)
+            sections.append(f"### ✅ Resolved since last review\n\n{lines}")
+        body = "\n\n---\n\n".join(sections)
+    elif post_merge:
+        body = _TONES[tone] + "## ✨ Clean review — nothing to fix.\n\nMerged in good shape. ✅"
+    else:
+        body = _TONES[tone] + "## ✨ Clean review — nothing to fix.\n\nGo merge it. 🎉"
+
+    footer = (
+        f"\n\n---\n"
+        f"*Reviewed by **FL4WRITE** · tone: {tone} · "
+        f"[org law](https://github.com/KyaniteLabs/fl4write/blob/main/fl4write/law.py)*\n"
+        f"<!-- {MARKER.format(review_hash=review_hash)} -->\n"
+    )
+    out = head + body + footer
+
+
+    scrub.assert_clean(out.replace(MARKER.format(review_hash=review_hash), ""))
+    return out

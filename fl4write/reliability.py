@@ -69,6 +69,7 @@ from .reliability_planted import (  # noqa: F401  (planted scoring lives with th
     PLANTED_LINE_WINDOW,
     _planted_fields,
     _planted_summary,
+    finding_at_planted_location,
     finding_hits_planted,
     planted_label,
 )
@@ -135,6 +136,16 @@ def _corpus_sets(corpus_name: str) -> tuple[list[dict], list[dict], list[str]]:
         return (list(FROZEN_DEFECT_CASES_V2) + list(DEFECT_CASES_V3),
                 list(FROZEN_CLEAN_CASES_V2) + list(CLEAN_CASES_V3),
                 list(corpus.DETERMINISM_SAMPLE) + v3_det)
+    if corpus_name == "history":
+        from .reliability_history import history_cases  # noqa: PLC0415
+
+        defects, cleans = history_cases()
+        return defects, cleans, []  # no determinism sample: the lane is opt-in
+    if corpus_name == "swebench":
+        from .reliability_history import external_cases  # noqa: PLC0415
+
+        defects, cleans = external_cases("swebench")
+        return defects, cleans, []
     raise ValueError(f"unknown corpus: {corpus_name!r}")
 
 
@@ -186,6 +197,7 @@ def run_case(case: dict, config: RepoConfig) -> dict:
                "confidence": f.confidence, "source": source}
         if label is not None:
             row["hits_planted"] = finding_hits_planted(row, case)
+            row["hits_location"] = finding_at_planted_location(row, case)
         rows.append(row)
     rec = {
         "case_id": case["id"],
@@ -592,7 +604,7 @@ def run_measurement(config: RepoConfig, runs: int = 5,
     """
     defect_cases, clean_cases, default_det = _corpus_sets(corpus_name)
     by_id = {c["id"]: c for c in defect_cases + clean_cases}
-    sample_ids = determinism_ids or default_det
+    sample_ids = default_det if determinism_ids is None else determinism_ids
     vote_n = max(1, min(9, int(getattr(config, "signature_vote_n", 1) or 1)))
     cache = ResponseCache(cache_dir)
     collector = TransportCollector()
@@ -612,7 +624,9 @@ def run_measurement(config: RepoConfig, runs: int = 5,
             case = by_id[cid]
             for _ in range(runs):
                 det_records.append(_guarded_run(case, config))
-        det = determinism_metrics(det_records)
+        det = determinism_metrics(det_records) if sample_ids else {
+            "skipped": True, "mean_agreement": None, "min_agreement": None,
+            "total_runs": 0, "errors": 0, "per_case": {}}
 
         # --- recall + clean lanes: honest cache ---
         uninstall = install_cached_call(cache)
@@ -681,10 +695,14 @@ def format_summary(report: dict) -> str:
     lines.append(f"# fl4write reliability report ({r['model']} @ {r['endpoint']}, "
                  f"T={r['temperature']}, seed={r['seed']})")
     d = report["determinism"]
-    lines.append(f"\n## Determinism (verdict-signature agreement, N runs/case)\n"
-                 f"- mean agreement: {d['mean_agreement']:.1%}  "
-                 f"(min across cases: {d['min_agreement']:.1%}, "
-                 f"{d['total_runs']} runs, errors: {d['errors']})")
+    if d.get("skipped") or d.get("mean_agreement") is None:
+        lines.append("\n## Determinism (verdict-signature agreement)\n- SKIPPED (--no-determinism): "
+                     "no stability claim is made for this run")
+    else:
+        lines.append(f"\n## Determinism (verdict-signature agreement, N runs/case)\n"
+                     f"- mean agreement: {d['mean_agreement']:.1%}  "
+                     f"(min across cases: {d['min_agreement']:.1%}, "
+                     f"{d['total_runs']} runs, errors: {d['errors']})")
     for cid, c in d["per_case"].items():
         lines.append(f"  - {cid}: {c['agreement_rate']:.1%} agreement, "
                      f"{c['distinct_signatures']} distinct signatures, "
@@ -700,9 +718,21 @@ def format_summary(report: dict) -> str:
                      f"(a --min-recall gate cannot pass)")
     else:
         bs = rc.get("planted_by_source", {})
-        lines.append(f"- planted-defect actionable recall: {planted:.1%}  "
+        counts = rc.get("planted_counts", {})
+        act = counts.get("actionable") or {}
+        ci = act.get("wilson95")
+        lines.append(f"- planted-defect actionable recall: {planted:.1%} "
+                     f"({act.get('caught')}/{act.get('labelled')}"
+                     + (f", 95% Wilson {ci[0]:.1%}–{ci[1]:.1%}" if ci else "") + ")  "
                      f"any: {(rc.get('recall_planted_any') or 0.0):.1%}  "
                      f"(a catch names the planted location and mechanism)")
+        loc = rc.get("recall_planted_location_actionable")
+        loc_c = counts.get("location_actionable") or {}
+        if loc is not None:
+            lci = loc_c.get("wilson95")
+            lines.append(f"- location-only bar (any actionable finding on a line the fix changed): "
+                         f"{loc:.1%} ({loc_c.get('caught')}/{loc_c.get('labelled')}"
+                         + (f", 95% Wilson {lci[0]:.1%}–{lci[1]:.1%}" if lci else "") + ")")
         lines.append(f"  - model-only: {(bs.get('model', {}).get('recall_actionable') or 0.0):.1%}  "
                      f"static-only: {(bs.get('static', {}).get('recall_actionable') or 0.0):.1%}")
     for cls, c in rc["per_class"].items():
@@ -760,8 +790,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vote-n", type=int, default=None,
                     help="override config.signature_vote_n (posted-findings "
                     "best-of-N modal; 1 = single-shot)")
-    ap.add_argument("--corpus", choices=("v2", "v3", "all"), default="v2",
-                    help="corpus to evaluate (default: v2)")
+    ap.add_argument("--corpus", choices=("v2", "v3", "all", "history", "swebench"), default="v2",
+                    help="corpus to evaluate (default: v2; history = this repository's own fix commits; "
+                         "swebench = real fixes across 12 popular Python repositories, built by "
+                         "tools/build-history-corpus.py)")
+    ap.add_argument("--no-determinism", action="store_true",
+                    help="skip the determinism lane: it is a property of the model, not the corpus — "
+                         "measure it once; --min-determinism then fails closed")
     ap.add_argument("--static-checks", action=argparse.BooleanOptionalAction, default=None,
                     help="enable/disable deterministic MP1-MP9 static checks")
     ap.add_argument("--out", default=None, help="report output dir (default "
@@ -810,7 +845,11 @@ def _measurement_error_gates(report: dict) -> list[str]:
 def _threshold_gates(report: dict, args: argparse.Namespace) -> list[str]:
     """Optional regression gates set from a recorded baseline."""
     failed_gates: list[str] = []
+    if args.min_determinism is not None and report["determinism"].get("mean_agreement") is None:
+        failed_gates.append(f"determinism SKIPPED (--no-determinism) — "
+                            f"--min-determinism {args.min_determinism:.1%} cannot pass fail-closed")
     if args.min_determinism is not None \
+            and report["determinism"].get("mean_agreement") is not None \
             and report["determinism"]["mean_agreement"] < args.min_determinism:
         failed_gates.append(f"determinism {report['determinism']['mean_agreement']:.1%} "
                             f"< {args.min_determinism:.1%}")
@@ -853,7 +892,8 @@ def main(argv: list[str] | None = None) -> int:
     cache_dir = None if (args.cache_dir == "none") else (
         Path(args.cache_dir) if args.cache_dir else Path.home() / ".fl4write" / "rel-cache")
     report = run_measurement(config, runs=args.runs, cache_dir=cache_dir,
-                             out_dir=out_dir, corpus_name=args.corpus)
+                             out_dir=out_dir, corpus_name=args.corpus,
+                             determinism_ids=[] if args.no_determinism else None)
     print(format_summary(report))
     print(f"\nreport: {out_dir / 'reliability-report.json'}")
 

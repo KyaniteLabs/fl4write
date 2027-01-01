@@ -1,0 +1,147 @@
+def _post_merge_sweep(
+    config: RepoConfig,
+    primary: ForgeAdapter,
+    state_path: Path,
+    get_diff: Callable[[PullRequest], tuple[set[str], str] | None],
+    shadow_sink: ShadowSink | None,
+    st: dict[str, Any],
+    report: CycleReport,
+    run_fixes: bool,
+    deadline: float | None,
+) -> set[int]:
+    """Post-merge review mode (LEARNINGS #24): review PRs merged since the
+    watermark — this org's PRs open and merge in ~60s, invisible to the
+    open-PR poller. Findings land as post-merge comments; fixes ride follow-up
+    PRs off the PR head (an ancestor of main once merged).
+
+    Watermark law: it only advances past TERMINALLY-processed PRs (oldest
+    first), so deferred ones (diff/model unavailable) are retried next cycle.
+    At-most-once never depends on it: the head-SHA predicate + persistent-
+    comment marker hold even on a full rewind. Returns the PR numbers this
+    sweep considered — prune keeps their records one cycle so a rewind
+    re-list hits the head-SHA guard, not a fresh model call."""
+    from datetime import datetime, timedelta, timezone
+
+    since = state.merged_watermark(st)
+    if not since:
+        since = (
+            datetime.now(timezone.utc) - timedelta(hours=config.post_merge.initial_lookback_h)
+        ).isoformat()
+    try:
+        merged_prs = primary.list_merged_prs(config.repo, since)
+    except ForgeError as exc:
+        report.alerts.append(f"post-merge listing failed (skipped this cycle): {exc}")
+        log.warning("merged-PR listing failed for %s: %s", config.repo, exc)
+        return set()
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        # UltraQA round 3: shape drift degrades the lane, never crashes
+        report.alerts.append(f"post-merge listing degraded (skipped this cycle): {exc}")
+        return set()
+    if not isinstance(merged_prs, list):
+        # MECE round-6 (luna-max F6-C012): a truthy non-list envelope
+        # (dict/None) crashed the row filter below — degrade loudly
+        report.alerts.append(
+            f"post-merge listing wrong shape ({type(merged_prs).__name__}; skipped this cycle)")
+        return set()
+    _raw_rows = merged_prs
+    merged_prs = [p for p in merged_prs if isinstance(p, PullRequest)]
+    if len(merged_prs) != len(_raw_rows):
+        first_bad = next(i for i, r in enumerate(_raw_rows) if not isinstance(r, PullRequest))
+        report.alerts.append(
+            f"post-merge: {len(_raw_rows) - len(merged_prs)} malformed merged rows "
+            f"(first at position {first_bad}) — watermark will NOT advance past them")
+        _row_gap = first_bad  # terminal may never cross the gap
+    else:
+        _row_gap = -1
+
+    # The cap bounds MODEL WORK (reviews), not list position: PRs already
+    # terminal at this SHA (reviewed while open, dependency-skipped) pass
+    # through free — otherwise a free-to-skip PR could starve a same-second
+    # sibling behind it (caught by the same-second cap-split regression).
+    terminal = 0  # watermark position: PRs terminally processed, oldest first
+    reviewed_budget = 0
+    considered: set[int] = set()
+    # MECE round-5 (sol F5-001): shadow runs keep their own dedupe belt and
+    # never advance the live watermark — a shadow-reviewed merged PR must be
+    # re-reviewed (posted) after the live cutover
+    pm_shadow: dict[str, str] = {}
+    if config.shadow:
+        sb = st.get("pm_shadow_seen")
+        if isinstance(sb, dict):
+            pm_shadow = {str(k): v for k, v in sb.items() if isinstance(v, str)}
+    for pr in merged_prs:
+        considered.add(pr.number)
+        _belt = pm_shadow.get(str(pr.number))
+        if _belt == pr.head_sha or (_belt or "").startswith(pr.head_sha + ":dep"):
+            # F13-C007: dependency skips are recorded as '<sha>:dep' — the
+            # bare compare re-considered the same shadow dependency every cycle
+            continue  # already shadow-reviewed at this SHA — belt, not terminal
+        if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+            report.alerts.append("post-merge sweep deferred — cycle deadline reached")
+            break
+        bot_authored = bool(pr.is_bot_author)
+        if bot_authored and fixlane.dependency_depth(pr, pr.title, config) in ("skip",):
+            report.skipped_dependency += 1
+            if config.shadow:
+                # F11-C002 (reopened F5-201): shadow NEVER writes live
+                # per-PR terminal state nor advances the live watermark —
+                # the old dependency-skip branch did both, so a live cutover
+                # could miss a shadow-processed PR entirely
+                pm_shadow[str(pr.number)] = pr.head_sha + ":dep"
+                continue
+            state.mark_reviewed(st, pr.number, pr.head_sha, "dependency-skip")
+            terminal += 1
+            continue
+        if not state.needs_review(st, pr.number, pr.head_sha):
+            terminal += 1  # already reviewed at this SHA (e.g. while open)
+            continue
+        if reviewed_budget >= config.post_merge.max_per_cycle:
+            report.alerts.append(
+                f"post-merge backlog: merged PRs pending beyond this cycle's cap "
+                f"({config.post_merge.max_per_cycle}) — resuming next cycle"
+            )
+            break  # watermark stops BEFORE this unprocessed PR
+        try:
+            outcome = _review_pr(
+                pr, config, primary, get_diff, shadow_sink, st, report, run_fixes,
+                post_merge=True, deadline=deadline,
+            )
+        except ForgeError as exc:
+            report.alerts.append(f"#{pr.number}: forge error contained: {exc}")
+            break  # do not advance the watermark past unprocessed PRs
+        state.save_state(state_path, st)  # checkpoint after each merged PR
+        reviewed_budget += 1
+        if outcome == "shadow":
+            pm_shadow[str(pr.number)] = pr.head_sha
+            report.postmerge_reviewed += 1
+            continue  # NOT terminal — the live cutover re-reviews and posts
+        if outcome in ("reviewed", "model-failed-cap"):
+            if outcome == "reviewed":
+                report.postmerge_reviewed += 1
+            terminal += 1
+        else:
+            break  # deferred (diff/model): watermark stops before this PR
+
+    if config.shadow and pm_shadow:
+        if len(pm_shadow) > 200:
+            # F11-C016: the shadow belt is bounded — a long shadow soak must
+            # not grow state without limit (entries beyond the newest 200 are
+            # stale merges the live cutover has long passed)
+            pm_shadow = dict(list(pm_shadow.items())[-200:])
+        st["pm_shadow_seen"] = pm_shadow
+    elif not config.shadow and isinstance(st.get("pm_shadow_seen"), dict):
+        st.pop("pm_shadow_seen", None)
+    # Shadow uses pm_shadow_seen as its private dedupe belt. Advancing the live
+    # cursor here can bury earlier shadow-only rows when later rows are already
+    # terminal in live state: `terminal` counts those later rows, while the
+    # prefix slice still contains the shadow rows. A shadow sweep therefore
+    # never owns the live watermark.
+    if terminal and not config.shadow:
+        if _row_gap >= 0 and terminal > _row_gap:
+            # MECE round-6 (luna-max F6-C013): never advance past a malformed
+            # row — the sweep re-lists it next cycle and the alert persists
+            terminal = _row_gap
+        terminal_prs = [p for p in merged_prs[:terminal]]
+        if terminal_prs:
+            state.advance_merged_watermark(st, terminal_prs[-1].merged_at)
+    return considered

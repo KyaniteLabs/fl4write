@@ -1,0 +1,131 @@
+def filter_findings(findings: list[Finding], config: RepoConfig) -> tuple[list[Finding], int, bool]:
+    """Gatekeeper pass: returns (kept_findings, dropped_count, failed_open).
+
+    On ANY model/parse failure, returns all findings unfiltered with
+    failed_open=True (never block posting because the filter is down — but
+    the caller COUNTS it: an always-failing filter is a silent no-op, the
+    850x/sweep lesson). An empty keep-set against a non-empty findings list
+    is treated as a parse failure, not as "drop everything".
+    """
+    if not findings:
+        return findings, 0, False
+
+    # F12-A8: paths/messages are repo-controlled — every surface that leaves
+    # the process (prompt, logs) is single-line scrubbed so a control-bearing
+    # path cannot forge prompt structure or log lines
+    from . import scrub as _scrub
+    # F20-001: presentation scrubbing is lossy. Use collision-free prompt
+    # identities when it changes a path; retain the original Finding objects.
+    reserved_paths = {f.path for f in findings}
+    prompt_paths = {}
+    for f in findings:
+        if f.path in prompt_paths:
+            continue
+        key = f.path
+        if _scrub.inline(key, 200) != key:
+            key = f"__fl4write_path_{len(prompt_paths)}__"
+            while key in reserved_paths:
+                key = "_" + key
+        prompt_paths[f.path] = key
+        reserved_paths.add(key)
+    finding_list = "\n".join(
+        f"- [{f.severity}] {prompt_paths[f.path]}:{f.line} ({_scrub.inline(f.rule_id, 60)}): "
+        f"{_scrub.inline(f.message, 120)}" for f in findings
+    )
+    path_display = "\n".join(
+        f"{key} => {_scrub.inline(path, 200)}" for path, key in prompt_paths.items()
+        if path != key)
+    prompt = (f"REPO SEVERITY VOCAB: {config.severity_vocab}\n"
+              f"PATH DISPLAY ONLY (copy finding identities, not these display names):\n{path_display}\n"
+              f"FINDINGS TO FILTER:\n{finding_list}\nJSON keep list:")
+
+    from .law import SYSTEM_PROMPT_ADDENDUM
+
+    try:
+        # The gatekeeper MUST send ITS OWN contract — routing through the
+        # analyzer's default system prompt made the model reply {"findings":
+        # [...]} to a keep-list ask, unusable, fail-open, 850x/sweep: the nit
+        # filter had never filtered anything (live-caught 2026-09-01).
+        response = _call_model(
+            config.model, prompt,
+            system=_GATEKEEPER_SYSTEM + "\n\n" + SYSTEM_PROMPT_ADDENDUM,
+        )
+        from .analyzer import extract_json
+
+        parsed = extract_json(response, envelope_key="keep")
+        keep_sets = _keep_sets(parsed)
+        if keep_sets is None:
+            raise ValueError(f"keep-list unusable: {str(parsed)[:120]}")
+        line_only, by_rule = keep_sets
+        # MECE round-5 (glm F5-A02): rule-keyed rows disambiguate same-line
+        # findings; a (path,line) row keeps the whole line; when every row at
+        # a line carries a rule that matches NO finding, the single finding on
+        # that line is kept (mirror of the demote-side ambiguity fallback)
+        at_line: dict[tuple[str, int], list[Finding]] = {}
+        for f in findings:
+            at_line.setdefault((prompt_paths[f.path], f.line), []).append(f)
+
+        def _kept(f: Finding) -> bool:
+            pl = (prompt_paths[f.path], f.line)
+            if pl in line_only:
+                return True
+            rules = by_rule.get(pl)
+            if rules is None:
+                return False
+            if f.rule_id in rules:
+                return True
+            same_line = at_line.get(pl, [])
+            # single finding at the line but the model's rule copy doesn't
+            # match it: ambiguous, treat as a keep (no sibling to protect)
+            return len(same_line) == 1
+
+        kept = [f for f in findings if _kept(f)]
+        if not kept:
+            # "Model says drop ALL" and "model returned garbage" are
+            # indistinguishable — refuse the destructive read, fail open.
+            raise ValueError("keep-list matched zero findings; refusing drop-all as parse failure")
+        # L2: demotions apply ONLY to kept findings and only DOWNWARD
+        demote = _demotions(parsed, config.severity_vocab)
+        demoted_ids = []
+        # MECE round-1 (terra F1-021): the applied set is keyed by
+        # (path, line, rule_id) — two findings on one line under different
+        # rules must each get their own requested demotion
+        applied: set = set()
+        for f in kept:
+            prompt_path = prompt_paths[f.path]
+            key3 = (prompt_path, f.line, f.rule_id)
+            target = demote.get(key3)
+            if target is None:
+                # (path,line) match WITHOUT rule match is ambiguous (Sol#3):
+                # only apply when exactly one finding holds that line
+                same_line = [g for g in kept if (g.path, g.line) == (f.path, f.line)]
+                if len(same_line) == 1 and (prompt_path, f.line) not in {(p, ln0) for p, ln0, _ in applied}:
+                    target = next((v for (p, ln, r), v in demote.items()
+                                   if (p, ln) == (prompt_path, f.line)), None)
+            if key3 in applied:
+                continue
+            if target and config.severity_vocab.index(target) > config.severity_vocab.index(f.severity):
+                log.info("gatekeeper demoted %s:%s (%s) %s->%s",
+                         _scrub.inline(f.path, 200), f.line, _scrub.inline(f.rule_id, 60),
+                         f.severity, target)
+                demoted_ids.append(f"{_scrub.inline(f.path, 200)}:{f.line} "
+                                  f"({_scrub.inline(f.rule_id, 60)}) "
+                                  f"{f.severity}->{target}")
+                f.severity = target
+                applied.add(key3)
+        from . import telemetry as _tel
+        _tel.emit("gatekeeper", repo=config.repo, kept=len(kept),
+                  dropped=len(findings) - len(kept), demoted=demoted_ids)
+        kept_ids = {id(f) for f in kept}
+        for f in findings:
+            if id(f) not in kept_ids:
+                log.info("gatekeeper dropped: %s:%s (%s) %s", _scrub.inline(f.path, 200),
+                         f.line, _scrub.inline(f.rule_id, 60), _scrub.inline(f.message, 60))
+        dropped = len(findings) - len(kept)
+        if dropped:
+            log.info("gatekeeper dropped %d/%d findings (nit filter)", dropped, len(findings))
+        return kept, dropped, False
+    except Exception as exc:  # fail-open is the contract, for ALL failure classes
+
+        log.warning("gatekeeper unavailable (fail-open, posting all): %s", exc)
+        return findings, 0, True

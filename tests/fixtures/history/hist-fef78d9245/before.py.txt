@@ -1,0 +1,25 @@
+def _validated(value: Any, path: str, start: int, end: int, source: str):
+    if not isinstance(value, dict) or set(value) != {"findings"} or not isinstance(value["findings"], list):
+        raise Deferred("model returned malformed recon JSON")
+    lines, out = source.splitlines(), []
+    for row in value["findings"]:
+        line, evidence = (
+            row.get("line") if isinstance(row, dict) else None,
+            row.get("evidence") if isinstance(row, dict) else None,
+        )
+        if (
+            not isinstance(row, dict)
+            or row.get("path") != path
+            or isinstance(line, bool)
+            or not isinstance(line, int)
+            or line < start
+            or line > end
+            or not isinstance(evidence, str)
+            or not evidence
+            or evidence not in lines[line - 1]
+        ):
+            raise Deferred("model finding is not grounded at its claimed archived line")
+        clean = {str(k): scrub.redact_credentials(scrub.scrub(str(v))) for k, v in row.items()}
+        clean["line"] = line
+        out.append(clean)
+    return out

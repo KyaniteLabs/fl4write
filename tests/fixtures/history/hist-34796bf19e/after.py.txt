@@ -1,0 +1,499 @@
+def _retro_sweep(
+    config: RepoConfig,
+    primary: ForgeAdapter,
+    state_path: Path,
+    get_diff: Callable[[PullRequest], tuple[set[str], str] | None],
+    shadow_sink: ShadowSink | None,
+    st: dict[str, Any],
+    report: CycleReport,
+    deadline: float | None,
+) -> set[int]:
+    """Retro audit (CEO ask: catch any OLD mistakes): walk merged PRs OLDER
+    than the forward post-merge watermark — newest-first, capped per cycle,
+    cursor-resumable (`retro_cursor` = oldest merged_at processed; everything
+    above it is pending until done). Freshness gate drops findings whose path
+    no longer exists on HEAD (zombies on fixed code); an all-zombie PR posts
+    NOTHING. Guards: cursor (primary), retro_seen set (same-second belt),
+    head-SHA records (suspenders). Returns considered numbers for prune."""
+    from datetime import datetime, timedelta, timezone
+
+    if st.get("retro_complete"):
+        return set()
+    boundary = (
+        datetime.now(timezone.utc) - timedelta(days=config.retro_audit.lookback_days)
+    ).isoformat()
+    upper = state.merged_watermark(st) or datetime.now(timezone.utc).isoformat()
+    cursor = st.get("retro_cursor") or upper
+
+    try:
+        listed = primary.list_merged_prs(config.repo, boundary)
+    except ForgeError as exc:
+        report.alerts.append(f"retro listing failed (skipped this cycle): {exc}")
+        return set()
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        # UltraQA round 2: API shape drift degrades the lane, never crashes
+        report.alerts.append(f"retro listing degraded (skipped this cycle): {exc}")
+        return set()
+
+    # row-shape guard (UltraQA round 2): one malformed merged row must not
+    # abort the sweep
+    listed = [p for p in listed if isinstance(p, PullRequest)]
+
+    # MECE round-2 (terra F2-002): JSON persistence turns int keys into
+    # strings — the seen-set belt was comparing int numbers against str keys
+    # and NEVER excluded (masked by the strict '<' cursor). Normalize here.
+    _rs = st.get("retro_seen")
+    if not isinstance(_rs, dict):
+        _rs = {}  # MECE round-4 (luna F4-003): null/wrong-shape state degrades
+    seen: set[int] = {int(k) for k in _rs if str(k).isdigit()}
+    pending = sorted(
+        (p for p in listed
+         if p.merged_at <= cursor and p.number not in seen),
+        key=lambda p: p.merged_at,
+        reverse=True,  # newest unprocessed first: recent mistakes matter most
+    )[: config.retro_audit.max_per_cycle]
+
+    considered: set[int] = set()
+    oldest_processed: str | None = None
+    for pr in pending:
+        considered.add(pr.number)
+        if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+            report.alerts.append("retro sweep deferred — cycle deadline reached")
+            break
+        seen.add(pr.number)
+        st["retro_seen"] = {int(n): True for n in seen}
+        if not state.needs_review(st, pr.number, pr.head_sha):
+            oldest_processed = pr.merged_at
+            continue  # already reviewed at this SHA while it was open — nothing to catch
+        try:
+            outcome = _retro_review_pr(
+                pr, config, primary, get_diff, shadow_sink, st, report,
+            )
+        except ForgeError as exc:
+            # MECE round-3 (glm F3-1): per-PR containment like post-merge —
+            # a forge hiccup defers THIS PR, never crashes the cycle
+            report.alerts.append(f"retro #{pr.number}: forge error contained: {exc}")
+            seen.discard(pr.number)
+            st["retro_seen"] = {int(n): True for n in seen}
+            state.save_state(state_path, st)
+            break
+        state.save_state(state_path, st)
+        if outcome == "deferred":
+            seen.discard(pr.number)  # retry next cycle
+            st["retro_seen"] = {n: True for n in seen}
+            # MECE round-4 (luna F4-004): consecutive deferrals on one PR burn
+            # the lane every cycle while the model/env is down — park after a
+            # bounded retry count, surfaced by the alert
+            key = f"retro_defer:{pr.number}:{pr.head_sha[:10]}"
+            tries = int(st.get(key, 0)) + 1
+            st[key] = tries
+            if tries >= 3:
+                report.alerts.append(
+                    f"retro #{pr.number}: deferred {tries}x (model/env) — parked; "
+                    "re-arms on the next repo commit or state reset")
+                st.pop(key, None)
+                st.setdefault("retro_seen", {})[int(pr.number)] = True
+            break
+        oldest_processed = pr.merged_at
+
+    if oldest_processed:
+        st["retro_cursor"] = oldest_processed
+    if oldest_processed is None and not pending:
+        # window exhausted between boundary and cursor — nothing left to audit
+        # (also fires for repos with no merges in the window: stop re-listing)
+        st["retro_complete"] = True
+        report.alerts.append(
+            f"retro audit complete: {len(seen)} merged PRs within "
+            f"{config.retro_audit.lookback_days}d swept"
+        )
+    return considered
+
+
+def _retro_review_pr(
+    pr: PullRequest,
+    config: RepoConfig,
+    primary: ForgeAdapter,
+    get_diff: Callable[[PullRequest], tuple[set[str], str] | None],
+    shadow_sink: ShadowSink | None,
+    st: dict[str, Any],
+    report: CycleReport,
+) -> str:
+    """One retro review: same pipeline as post-merge, plus the freshness gate.
+    Returns 'reviewed' | 'shadow' | 'deferred' (deferred = retried later)."""
+    from .analyzer import ModelUnavailable, analyze
+    from . import gatekeeper
+
+    diff = get_diff(pr)
+    if diff is None:
+        report.skipped_diff_unavailable += 1
+        return "deferred"
+    diff_files, diff_text = diff
+
+    try:
+        doc = analyze(pr, diff_files, diff_text, config)
+    except ModelUnavailable:
+        report.model_unavailable += 1
+        return "deferred"  # retro never caps: the cursor already passed it; retry is free
+
+    findings = doc.findings
+    if findings and config.gatekeeper:
+        findings, dropped, _fo = gatekeeper.filter_findings(findings, config)
+        report.gatekeeper_dropped += dropped
+
+    if findings and config.retro_audit.freshness_gate:
+        fresh: list = []
+        for f in findings:
+            exists = primary.path_exists(config.repo, f.path)
+            if exists is False:
+                report.retro_zombies += 1  # path gone from HEAD: fixed/moved code
+                continue
+            fresh.append(f)  # True or None (unqueryable → fail open, keep)
+        findings = fresh
+
+    if not findings and not _has_prior_findings(primary, config, pr.number):
+        # all-zombie or clean: post NOTHING on the old PR (zero-noise law);
+        # the state record is the audit trail.
+        state.mark_reviewed(st, pr.number, pr.head_sha, "retro:0")
+        return "reviewed"
+
+    rh = f"{pr.head_sha[:12]}{len(findings):04x}"
+    previous: list[Finding] = []
+    existing = primary.get_persistent_comment(config.repo, pr.number)
+    if existing:
+        previous = _prior_findings(existing[1])
+    body = renderer.render_review(
+        pr, findings, config, rh, previous, post_merge=True,
+        gatekeeper_dropped=report.gatekeeper_dropped or 0,
+        diff_truncated=bool(doc.digest.get("_diff_truncated")),
+    )
+    if config.shadow:
+        if shadow_sink:
+            shadow_sink(config.repo, pr.number, body)
+        report.shadow_only = True
+        state.mark_reviewed(st, pr.number, pr.head_sha, f"shadow:{len(findings)}")
+        report.retro_reviewed += 1
+        return "shadow"
+    if existing:
+        primary.update_comment(config.repo, pr.number, existing[0], body)
+    else:
+        primary.create_comment(config.repo, pr.number, body)
+    state.mark_reviewed(st, pr.number, pr.head_sha, f"retro:{len(findings)}")
+    report.retro_reviewed += 1
+    return "reviewed"
+
+
+def _has_prior_findings(primary: ForgeAdapter, config: RepoConfig, number: int) -> bool:
+    """Does our own persistent comment on this PR already carry findings?
+    (Edit-in-place continues the thread; clean/zombie results stay silent.)"""
+    existing = primary.get_persistent_comment(config.repo, number)
+    return bool(existing and renderer.parse_finding_lines(existing[1]))
+
+
+def _ci_watch_step(
+    config: RepoConfig,
+    primary: ForgeAdapter,
+    st: dict[str, Any],
+    report: CycleReport,
+    run_fixes: bool,
+) -> None:
+    """CEO directive 2026-09-01: a red default-branch HEAD on an OWN repo
+    summons review + fix. SHA-keyed (state['ci_acted:{sha}']) — no timestamp
+    watermark, self-healing on the next commit, same law as the head-SHA
+    predicate. Findings come from the failing checks' annotations (a
+    deterministic signal — the model is never asked to invent them); the fix
+    lane attempts one patch per finding; no fix landing escalates to an issue.
+    Contained: any failure logs and returns."""
+    from . import executor
+    from .models import Finding
+
+    queried = primary.head_check_runs(config.repo)
+    if queried is None:
+        log.info("ci_watch: head check-runs unqueryable for %s (degraded this cycle)", config.repo)
+        return
+    if not isinstance(queried, (tuple, list)) or len(queried) != 2:
+        report.alerts.append("ci_watch: head_check_runs wrong shape (degraded this cycle)")
+        return
+    head, runs = queried
+    if not isinstance(head, str) or not head:
+        report.alerts.append("ci_watch: head value unusable (degraded this cycle)")
+        return
+    if not isinstance(runs, list):
+        report.alerts.append("ci_watch: check-runs wrong shape (degraded this cycle)")
+        return
+    # UltraQA round 3 (P2): check-run fields are forge-external — coerce types
+    # so a numeric name or dict conclusion degrades instead of crashing
+    # (a dict is unhashable against the benign set).
+    failing = []
+    for r in runs:
+        if not isinstance(r, dict):
+            continue
+        if r.get("status") != "completed":
+            continue
+        conclusion = r.get("conclusion")
+        if not isinstance(conclusion, str):
+            conclusion = "?"
+        name = r.get("name")
+        if not isinstance(name, str):
+            name = "unnamed check"
+        run_id = r.get("id")
+        if not isinstance(run_id, (str, int)):
+            continue  # unusable run identity: skip, never crash (UltraQA P2)
+        if conclusion not in _CI_BENIGN:
+            failing.append(dict(r, conclusion=conclusion, name=name, id=run_id))
+    failing = failing[: config.ci_watch.max_checks]
+    if not failing:
+        st.pop("ci_red_sha", None)
+        return
+    report.ci_red_heads += 1
+    if st.get(f"ci_acted:{head}"):
+        return  # already acted at this SHA — a new commit re-arms the watch
+    # MECE round-2 (terra F2-004): acted is set only after a SUCCESSFUL
+    # action below; an escalation failure stays un-acted and retries.
+
+    findings: list[Finding] = []
+    summaries: list[str] = []
+    for run in failing:
+        name = run.get("name")
+        if not isinstance(name, str):
+            name = "unnamed check"
+        conclusion = run.get("conclusion") or "?"
+        if not isinstance(conclusion, str):
+            conclusion = "?"
+        out = run.get("output")
+        summary = out.get("summary") if isinstance(out, dict) else None
+        summary = summary.strip() if isinstance(summary, str) else ""
+        # CI check text is forge-external: single-line it before it lands in an
+        # escalation body (UltraQA round 2, P2 — annotations/summaries bypass
+        # the analyzer, so the scrub that protects posted findings doesn't run)
+        summaries.append(f"- **{scrub.inline(name, 60)}** — {scrub.inline(conclusion, 20)}"
+                         + (f": {scrub.inline(summary, 300)}" if summary else ""))
+        anns = primary.check_annotations(config.repo, run.get("id")) or []
+        for a in anns[: config.ci_watch.max_annotations]:
+            if not isinstance(a, dict):  # MECE round-4 (luna F4-005): null rows
+                continue
+            if not a.get("path") or not a.get("message"):
+                continue
+            try:
+                # annotation line is forge-external: non-numeric values must not
+                # crash the watch (UltraQA round 2)
+                ann_line = int(a.get("start_line") or a.get("line") or 0) or 1
+            except (TypeError, ValueError):
+                ann_line = 1
+            findings.append(
+                Finding(
+                    rule_id="ci",
+                    severity="Major",
+                    path=scrub.inline(str(a["path"]), 200),
+                    line=ann_line,
+                    category="CI",
+                    message=scrub.scrub(f"[{scrub.inline(name, 60)}] {a['message'][:400]}"),
+                )
+            )
+
+    if findings:
+        # GH Actions emits RUN-LEVEL auto-annotations anchored at the workflow
+        # dir (path ".github", workflow line numbers — deprecation warnings,
+        # step failures). Those are not code findings: the fix lane fetches
+        # the anchored path and a directory is unfetchable (live 2026-09-03:
+        # every red head burned a fix attempt on ".github"). Mint findings
+        # only for paths that are FILES at the red head; None (unqueryable)
+        # keeps the finding — fail-open.
+        kept: list[Finding] = []
+        for f in findings:
+            is_file = primary.path_is_file(config.repo, f.path, ref=head)
+            if is_file is False:
+                log.info("ci_watch: dropped annotation at non-file path %s (run-level meta?)", f.path)
+            else:
+                kept.append(f)
+        findings = kept
+
+    if findings and run_fixes and config.fix.enabled and not config.shadow:
+        # Synthetic PR anchored at the red head: the fix lane fetches the file
+        # at this SHA, patches, tests sandboxed, opens a follow-up PR. A
+        # sha-derived number keeps branch names unique per red head.
+        synth = PullRequest(
+            forge=primary.name,
+            number=int(head[:6], 16),
+            repo=config.repo,
+            title=f"CI fix @ {head[:8]}",
+            head_sha=head,
+        )
+        for f in findings[: config.ci_watch.max_annotations]:
+            if not _fix_freshness_gate(primary, config, f):
+                continue
+            report.fix_attempts += 1
+            result = executor.attempt_fix(synth, f, config)
+            status = result.get("status")
+            if status == "pr_opened":
+                report.ci_fix_prs_opened += 1
+            elif status in ("error", "testfail", "nofix"):
+                report.fix_failures += 1
+                report._fix_failure_notes.append(f"ci@{head[:8]} {status}: {str(result.get('reason'))[:80]}")
+                if status == "error":
+                    break  # environmental failure: stop burning attempts this cycle
+        opened = report.ci_fix_prs_opened
+    else:
+        opened = 0
+
+    if not opened and config.ci_watch.escalate_issues and not config.shadow:
+        try:
+            executor.open_issue(
+                config.repo,
+                title=f"CI red on main @ {head[:8]} — {', '.join(r.get('name') or '?' for r in failing)}",
+                body=(
+                    "## FL4WRITE CI watch — human action required\n\n"
+                    f"Default-branch HEAD `{head}` is red; no automated fix landed.\n\n"
+                    f"Failing checks:\n" + "\n".join(summaries) +
+                    "\n\n_Findings from annotations:_\n"
+                    + ("\n".join(f"- `{f.path}:{f.line}` — {scrub.inline(f.message, 120)}" for f in findings) or "(no file-level annotation findings — run-level/meta annotations only, or none)")
+                ),
+            )
+            report.ci_escalations += 1
+            st[f"ci_acted:{head}"] = True
+        except Exception as exc:  # noqa: BLE001 — escalation must not kill the cycle
+            report.alerts.append(f"ci_watch escalation failed for {config.repo}: {exc}")
+    elif opened:
+        st[f"ci_acted:{head}"] = True
+    else:
+        # no fix opened and no escalation channel (or shadow): acting again
+        # next cycle changes nothing — mark acted to keep the red-head count
+        # honest (one summon per SHA)
+        st[f"ci_acted:{head}"] = True
+
+
+def run_cycle(
+    config: RepoConfig,
+    state_path: Path,
+    get_diff: Callable[[PullRequest], tuple[set[str], str] | None],
+    trigger_reason: str = "cron",
+    shadow_sink: ShadowSink | None = None,
+    run_issues: bool = False,
+    run_fixes: bool = False,
+    deadline: float | None = None,
+) -> CycleReport:
+    """One poll-invariant cycle. `reason` is annotation only — the predicate
+    in state.needs_review decides; nothing bypasses it. `get_diff` is
+    REQUIRED and may return None on fetch failure (skip, don't fake)."""
+    report = CycleReport(repo=config.repo, shadow_only=config.shadow)
+    primary_name = next(k for k, b in config.forges.items() if b.role == "primary")
+    primary: ForgeAdapter = adapter_for(config.forges[primary_name])
+    primary.bot_login = config.bot_login
+    mirrors = [adapter_for(b) for b in config.forges.values() if b.role == "mirror"]
+    for m in mirrors:
+        m.bot_login = config.bot_login
+
+    try:
+        with CycleLock(state_path.with_suffix(".lock")):
+            st = state.load_state(state_path)
+            mirror_shas = _mirror_shas(mirrors, config.repo, report)
+
+            listing_failed = False
+            try:
+                prs = primary.list_open_prs(config.repo)
+            except ForgeError as exc:
+                listing_failed = True
+                report.alerts.append(f"primary unreachable: {exc}")
+                log.warning("primary unreachable for %s: %s", config.repo, exc)
+                prs = []
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                # UltraQA round 2: a forge API SHAPE change (rows missing
+                # fields, unexpected types) is an external-surface failure,
+                # not a bug in the cycle — degrade this lane, never crash it.
+                listing_failed = True
+                report.alerts.append(f"primary list_open_prs degraded: {exc}")
+                log.warning("list_open_prs shape failure for %s (degraded): %s", config.repo, exc)
+                prs = []
+
+            # Adapter contract guard: garbage rows (None, dicts, strings from a
+            # half-parsed API) are dropped with an alert — one bad row must not
+            # crash the cycle (UltraQA round 2, ENG-garbage-rows).
+            if not all(isinstance(p, PullRequest) for p in prs):
+                dropped_rows = sum(1 for p in prs if not isinstance(p, PullRequest))
+                report.alerts.append(f"primary returned {dropped_rows} malformed PR rows (dropped)")
+                log.warning("dropped %d malformed PR rows for %s", dropped_rows, config.repo)
+                prs = [p for p in prs if isinstance(p, PullRequest)]
+
+            open_numbers = set()
+            truncated_by_deadline = False
+            for pr in prs:
+                open_numbers.add(pr.number)
+                report.scanned += 1
+                if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+                    truncated_by_deadline = True
+                    report.alerts.append("cycle deadline reached — remaining PRs deferred to next cycle")
+                    break
+                mirror_seen = pr.head_sha in mirror_shas
+                if mirror_seen and trigger_reason == "mirror":
+                    continue  # mirrored PRs are never reviewed twice
+                bot_authored = bool(pr.is_bot_author)
+                if bot_authored and fixlane.dependency_depth(pr, pr.title, config) in ("skip",):
+                    state.mark_reviewed(st, pr.number, pr.head_sha, "dependency-skip")
+                    report.skipped_dependency += 1
+                    continue
+                if not state.needs_review(st, pr.number, pr.head_sha):
+                    continue
+                try:
+                    _review_pr(pr, config, primary, get_diff, shadow_sink, st, report, run_fixes,
+                               deadline=deadline)
+                except ForgeError as exc:
+                    # Per-PR containment (audit C7): a throttled/broken call
+                    # must not abort the cycle or lose already-reviewed state.
+                    report.alerts.append(f"#{pr.number}: forge error contained: {exc}")
+                    log.warning("forge error on %s#%s (contained): %s", config.repo, pr.number, exc)
+                state.save_state(state_path, st)  # checkpoint after each PR
+
+            merged_keep: set[int] = set()
+            if config.post_merge.enabled:
+                # BEFORE prune_closed: the sweep's head-SHA guard must see this
+                # cycle's merged records before prune could drop them.
+                merged_keep = _post_merge_sweep(
+                    config, primary, state_path, get_diff, shadow_sink, st,
+                    report, run_fixes, deadline,
+                )
+
+            if config.ci_watch.enabled:
+                _ci_watch_step(config, primary, st, report, run_fixes)
+
+            if config.retro_audit.enabled:
+                merged_keep |= _retro_sweep(
+                    config, primary, state_path, get_diff, shadow_sink, st,
+                    report, deadline,
+                )
+
+            if config.omnisweep.enabled:
+                _omnisweep_step(
+                    config, primary, state_path, shadow_sink, st, report, deadline,
+                )
+
+            # MECE round-4 (luna F4-002): never prune on a listing FAILURE or
+            # deadline truncation — empty open_numbers would delete every
+            # per-PR record as if the PRs had closed (re-review storms + lost
+            # fix-depth/model-failure state on the next healthy cycle)
+            if not listing_failed and not truncated_by_deadline:
+                state.prune_closed(st, open_numbers | merged_keep)
+
+            if run_issues and config.issues_enabled:
+                from . import issues as issues_lane
+
+                issue_summary = issues_lane.run_issues_cycle(config, st, primary)
+                report.issues_triaged = issue_summary.get("triaged", 0)
+
+            if not config.shadow:
+                from . import metrics
+
+                report.acceptance = metrics.acceptance_snapshot(primary, config)
+
+            if report.fix_failures:
+                # ONE summarizing alert per cycle (V2) — alert fatigue is a
+                # named org incident class; never one line per finding
+                report.alerts.append(
+                    f"fix failures: {report.fix_failures} — " + "; ".join(getattr(report, "_fix_failure_notes", [])[:5])
+                )
+            state.save_state(state_path, st)
+    except CycleLockHeld as exc:
+        log.warning("cycle lock held — skipping this cycle (never double-post): %s", exc)
+        report.alerts.append(f"LOCK HELD: {exc}")
+        report.scanned = 0
+    except state.StateIOError as exc:
+        report.alerts.append(str(exc))
+    return report

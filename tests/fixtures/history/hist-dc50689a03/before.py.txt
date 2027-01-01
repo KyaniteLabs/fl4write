@@ -1,0 +1,27 @@
+_fence = "`" * (1 + max((len(run) for run in re.findall(r"`+", content)),
+                        default=0))
+prompt = (
+    f"FINDING: [{finding.severity}] {path_display(finding.path)}:{finding.line} — {finding.message}\n"
+    f"PROPOSAL: {finding.proposal}\n"
+    f"REPO LAW: {json.dumps(config.review, indent=1)}\n"
+    f"FILE CONTENT ({path_display(finding.path)}):\n{_fence}\n{content}\n{_fence}"
+)
+try:
+    from .law import SYSTEM_PROMPT_ADDENDUM
+
+    response = _call_model(
+        config.model, prompt,
+        system=PATCH_SYSTEM + "\n\n" + SYSTEM_PROMPT_ADDENDUM,
+    )
+    from .analyzer import extract_json
+
+    parsed = extract_json(response, envelope_key="fixed_content")
+    fixed = parsed.get("fixed_content")
+except ValueError as exc:  # parse-level (UltraQA round 2): ambiguous or
+    # unparseable model output is NOT a transport failure — label it so ops
+    # triage doesn't chase the model route for a parse problem
+    return _finish("error", f"model output unparseable: {str(exc)[:120]}")
+except Exception as exc:  # audit A6: network/HTTP/RuntimeError classes
+    # crashed whole cycles through the narrow tuple — fail-open means
+    # except Exception or it isn't (LEARNINGS #25c)
+    return _finish("error", f"model unavailable: {str(exc)[:120]}")

@@ -1,0 +1,205 @@
+try:
+    with CycleLock(state_path.with_suffix(".lock")):
+        st = state.load_state(state_path)
+        mirror_shas = _mirror_shas(mirrors, config.repo, report)
+
+        listing_failed = False
+        try:
+            prs = primary.list_open_prs(config.repo)
+        except ForgeError as exc:
+            listing_failed = True
+            report.alerts.append(f"primary unreachable: {exc}")
+            log.warning("primary unreachable for %s: %s", config.repo, exc)
+            prs = []
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            # UltraQA round 2: a forge API SHAPE change (rows missing
+            # fields, unexpected types) is an external-surface failure,
+            # not a bug in the cycle — degrade this lane, never crash it.
+            listing_failed = True
+            report.alerts.append(f"primary list_open_prs degraded: {exc}")
+            log.warning("list_open_prs shape failure for %s (degraded): %s", config.repo, exc)
+            prs = []
+
+        # F9-C002: the listing ENVELOPE must be a list — a truthy dict
+        # iterates its keys as 'rows' and used to pass the row guard while
+        # listing_failed stayed False (prune then deleted live state)
+        if not isinstance(prs, list):
+            listing_failed = True
+            report.alerts.append(
+                f"primary list_open_prs wrong envelope ({type(prs).__name__}; "
+                "degraded this cycle)")
+            prs = []
+
+        # Adapter contract guard: garbage rows (None, dicts, strings from a
+        # half-parsed API) are dropped with an alert — one bad row must not
+        # crash the cycle (UltraQA round 2, ENG-garbage-rows). F11-C001:
+        # a listing with dropped rows is INCOMPLETE — it must never
+        # authorize destructive pruning or an open_ids replacement (the
+        # drop used to leave listing_failed False and delete reviewed-PR
+        # memory)
+        if not all(isinstance(p, PullRequest) for p in prs):
+            dropped_rows = sum(1 for p in prs if not isinstance(p, PullRequest))
+            report.alerts.append(f"primary returned {dropped_rows} malformed PR rows (dropped)")
+            log.warning("dropped %d malformed PR rows for %s", dropped_rows, config.repo)
+            prs = [p for p in prs if isinstance(p, PullRequest)]
+            listing_failed = True
+
+        open_numbers = set()
+        truncated_by_deadline = False
+        for pr in prs:
+            open_numbers.add(pr.number)
+            report.scanned += 1
+            if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+                truncated_by_deadline = True
+                report.alerts.append("cycle deadline reached — remaining PRs deferred to next cycle")
+                break
+            mirror_seen = pr.head_sha in mirror_shas
+            if mirror_seen and trigger_reason == "mirror":
+                report.mirror_dedup += 1  # SHA-dedup skip: counted, never silent
+                continue  # mirrored PRs are never reviewed twice
+            bot_authored = bool(pr.is_bot_author)
+            if bot_authored and fixlane.dependency_depth(pr, pr.title, config) in ("skip",):
+                report.skipped_dependency += 1
+                if config.shadow:
+                    # F14-C001 (reopened F5-201): shadow never writes the
+                    # live reviewed marker — a later LIVE run must still
+                    # see this PR as unreviewed
+                    continue
+                state.mark_reviewed(st, pr.number, pr.head_sha, "dependency-skip")
+                continue
+            if not state.needs_review(st, pr.number, pr.head_sha):
+                report.already_done += 1  # poll-invariant no-op: counted, never silent
+                _resume_fix_lane(pr, config, primary, st, report, run_fixes, deadline)
+                state.save_state(state_path, st)
+                continue
+            try:
+                _review_pr(pr, config, primary, get_diff, shadow_sink, st, report, run_fixes,
+                           deadline=deadline)
+            except ForgeError as exc:
+                # Per-PR containment (audit C7): a throttled/broken call
+                # must not abort the cycle or lose already-reviewed state.
+                report.alerts.append(f"#{pr.number}: forge error contained: {exc}")
+                log.warning("forge error on %s#%s (contained): %s", config.repo, pr.number, exc)
+            state.save_state(state_path, st)  # checkpoint after each PR
+
+        merged_keep: set[int] = set()
+        merged_lane_failed = False  # F13-C002: prune barrier
+        # F11-C011 (reopened F6-C016/C017): every post-review lane checks
+        # the remaining budget BEFORE starting — the deadline used to stop
+        # review work but the issues/metrics lanes still ran model/forge
+        # calls past expiry, defeating the inner budget (outer kill risk)
+        if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+            report.alerts.append("cycle deadline reached — post-review lanes deferred to next cycle")
+            state.save_state(state_path, st)
+            return report
+        if config.post_merge.enabled:
+            # BEFORE prune_closed: the sweep's head-SHA guard must see this
+            # cycle's merged records before prune could drop them.
+            if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+                report.alerts.append("cycle deadline reached — post-merge deferred")
+                report._merged_listing_incomplete = True
+            else:
+                try:
+                    merged_keep = _post_merge_sweep(
+                        config, primary, state_path, get_diff, shadow_sink, st,
+                        report, run_fixes, deadline,
+                    )
+                except ForgeError as exc:
+                    # F13-C002: a failed merged listing must not authorize
+                    # destructive pruning (empty keep set = closed!)
+                    report.alerts.append(f"post-merge degraded ({exc}) — prune barred")
+                    merged_lane_failed = True
+
+        if config.ci_watch.enabled:
+            if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+                report.alerts.append("cycle deadline reached — ci_watch deferred")
+            else:
+                _ci_watch_step(config, primary, st, report, run_fixes, deadline)
+
+        if config.retro_audit.enabled:
+            if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+                report.alerts.append("cycle deadline reached — retro deferred")
+                report._merged_listing_incomplete = True
+            else:
+                try:
+                    merged_keep |= _retro_sweep(
+                        config, primary, state_path, get_diff, shadow_sink, st,
+                        report, deadline,
+                    )
+                except ForgeError as exc:
+                    report.alerts.append(f"retro degraded ({exc}) — prune barred")
+                    merged_lane_failed = True
+
+        if config.omnisweep.enabled:
+            if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+                report.alerts.append("cycle deadline reached — omnisweep deferred")
+            else:
+                _omnisweep_step(
+                    config, primary, state_path, shadow_sink, st, report, deadline,
+                )
+
+        # MECE round-4 (luna F4-002): never prune on a listing FAILURE or
+        # deadline truncation — empty open_numbers would delete every
+        # per-PR record as if the PRs had closed (re-review storms + lost
+        # fix-depth/model-failure state on the next healthy cycle)
+        # MECE round-6 (luna-max F6-C003): never prune under shadow either
+        # — a dry-run must not delete live records
+        if (not listing_failed and not truncated_by_deadline
+                and not config.shadow and not merged_lane_failed
+                and not report._merged_listing_incomplete):
+            st["open_ids"] = sorted(open_numbers)  # F8-C002: for tiers
+            state.prune_closed(st, open_numbers | merged_keep)
+
+        if run_issues and config.issues_enabled:
+            from . import issues as issues_lane
+
+            # F12-C004 (reopened F11-C011): re-check the budget BEFORE the
+            # lane — earlier lanes may have consumed it (model/forge calls).
+            # F13-C001: the summary must exist even when the lane is
+            # deferred (UnboundLocalError used to abort the whole cycle)
+            issue_summary: dict = {}
+            if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+                report.alerts.append("cycle deadline reached — issues lane deferred")
+            else:
+                issue_summary = issues_lane.run_issues_cycle(
+                    config, st, primary, deadline=deadline)
+            report.issues_triaged = issue_summary.get("triaged", 0)
+            # F10-B003: a foreign-marker quarantine is a STRUCTURED cycle
+            # alert — the lane claims per-cycle visibility; the claim must
+            # land where operators actually look
+            qn = issue_summary.get("quarantined", 0)
+            if qn:
+                report.alerts.append(
+                    f"issues lane: {qn} foreign triage marker(s) quarantined "
+                    "(no duplicate posted, watermark held) — remove the "
+                    "marker or triage the issue manually")
+
+        if not config.shadow:
+            from . import metrics
+
+            if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+                report.alerts.append("cycle deadline reached — acceptance metrics skipped")
+            else:
+                report.acceptance = metrics.acceptance_snapshot(primary, config)
+
+        if (run_fixes and primary.name == "github"
+                and config.fix.enabled and config.fix.merge_own_prs
+                and not config.shadow):
+            if deadline is not None and (deadline - time.monotonic()) < REVIEW_BUDGET_S:
+                report.alerts.append("cycle deadline reached — owned fix merges deferred")
+            else:
+                _poll_fix_merges(config, primary, report, deadline=deadline)
+
+        if report.fix_failures:
+            # ONE summarizing alert per cycle (V2) — alert fatigue is a
+            # named org incident class; never one line per finding
+            report.alerts.append(
+                f"fix failures: {report.fix_failures} — " + "; ".join(getattr(report, "_fix_failure_notes", [])[:5])
+            )
+        state.save_state(state_path, st)
+except CycleLockHeld as exc:
+    log.warning("cycle lock held — skipping this cycle (never double-post): %s", exc)
+    report.alerts.append(f"LOCK HELD: {exc}")
+    report.scanned = 0
+except state.StateIOError as exc:
+    report.alerts.append(str(exc))

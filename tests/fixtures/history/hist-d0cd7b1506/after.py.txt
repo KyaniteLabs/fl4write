@@ -1,0 +1,52 @@
+def run_measurement(config: RepoConfig, runs: int = 5,
+                    determinism_ids: list[str] | None = None,
+                    cache_dir: Path | None = None,
+                    out_dir: Path | None = None) -> dict:
+    """Full measurement. Determinism lane: N FRESH calls per sample case,
+    completely outside the cache (repeats must be independent samples —
+    a cached repeat would fabricate stability). Recall/clean lanes: one
+    cached call per case (parse + gates always re-run in-process)."""
+    sample_ids = determinism_ids or corpus.DETERMINISM_SAMPLE
+    cache = ResponseCache(cache_dir)
+
+    # --- determinism lane: bare calls, no wrapper installed at all ---
+    det_records: list[dict] = []
+    for cid in sample_ids:
+        case = corpus.case_by_id(cid)
+        for _ in range(runs):
+            det_records.append(_guarded_run(case, config))
+    det = determinism_metrics(det_records)
+
+    # --- recall + clean lanes: honest cache ---
+    uninstall = install_cached_call(cache)
+    try:
+        recall_records = [_guarded_run(c, config) for c in corpus.DEFECT_CASES]
+        clean_records = [_guarded_run(c, config) for c in corpus.CLEAN_CASES]
+    finally:
+        uninstall()
+
+    report = {
+        "measured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "route": {"endpoint": config.model.endpoint, "model": config.model.model,
+                  "temperature": config.model.temperature,
+                  "seed": config.model.seed, "max_tokens": config.model.max_tokens},
+        "determinism": det,
+        "recall": recall_metrics(recall_records),
+        "false_positives": fp_metrics(clean_records),
+        "calibration": severity_calibration(
+            [r for r in recall_records + clean_records if not r.get("error")]),
+        # Cycle-1: real_calls counts attempted model calls (failed attempts
+        # still cost sockets/time); failed_calls breaks out the error share
+        # so a dead route no longer reads as full-measure spend.
+        "call_budget": {"real_calls": cache.real_calls + runs * len(sample_ids),
+                        "failed_calls": det["errors"] + sum(
+                            1 for r in recall_records + clean_records if r.get("error")),
+                        "cache_hits": cache.hits, "cache_misses": cache.misses},
+        "records": {"determinism": det_records, "recall": recall_records,
+                    "clean": clean_records},
+    }
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "reliability-report.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8")
+    return report

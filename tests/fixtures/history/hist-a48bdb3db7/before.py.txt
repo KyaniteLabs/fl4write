@@ -1,0 +1,59 @@
+"""Protected-merge policy — guard/auth/merge changes never auto-merge.
+
+Product decision (card t_5a7e1b77, 2026-11-11): a pull request that touches
+FL4WRITE's guard, auth or merge code may NEVER be merged by FL4WRITE's own
+auto-merge scan, even with every check completed green. Such a change needs
+the second key (``kyanite-factory``) plus a Security exact-head review,
+performed by the external merge gate — never by this process.
+
+Authority is deliberately OUTSIDE this repository: the platform-owned JSON
+file named by ``FL4WRITE_PROTECTED_PATHS``. FL4WRITE only READS that file and
+never writes it, so a PR cannot widen its own protection. If the variable is
+unset, the file is missing / unreadable / malformed, EVERY merge is refused
+(fail closed). A policy with an empty or non-list ``protected_paths`` is
+malformed for the same reason: an empty list would silently protect nothing.
+
+Policy document (JSON):
+
+    {"protected_paths": [
+        "fl4write/appauth.py",
+        "fl4write/forges.py",
+        "fl4write/executor.py",
+        "fl4write/gatekeeper.py",
+        "fl4write/telemetry.py",
+        "fl4write/scrub.py",
+        "fl4write/writeguard.py",           # E1's outbound guard
+        ".github/workflows/**",
+        ".forgejo/workflows/**",            # the CI Forgejo actually runs
+        "fl4write/mergepolicy.py",          # this classifier
+        "fl4write/fixlane.py",              # merge_own_pr, THE gate
+        "fl4write/exhaustive_fix.py",       # second merge client (SEC-E2-1)
+        ".fl4write.yaml"                    # the root gate config, wholesale
+    ]}
+
+This 13-entry set is the agreed final set (2026-11-18, cards t_f54af277 +
+t_065203bc): the 11 D5/E2 entries plus `.forgejo/workflows/**` (probe PR #77
+proved the live hole — the CI file Forgejo executes could be changed through
+the auto lane with a self-serving green check) and `.fl4write.yaml` (any edit
+to the root gate config refuses; a gate-section-only edit with no ``repo:``
+hunk was previously un-matched).
+
+``protected_paths`` is a non-empty list of POSIX glob patterns matched against
+each changed file name with case-sensitive ``fnmatch`` semantics. A changed
+``*.fl4write.yaml`` (the per-repo configs — the wholesale rule above covers
+only the root file) is protected when its diff adds or removes a GATE-KEY
+binding: ``repo`` (the original target-repo rule), the forge/fix/merge lane
+sections (``forges``, ``fix``, ``post_merge`` and their arming keys), or a
+credential/routing binding at any depth (``token_env``, ``key_env``,
+``api_base``). ``enabled`` is deliberately over-broad — it also matches
+``ci_watch``/``issues`` toggles — because a patch-only predicate cannot know
+the enclosing section, and refusing a harmless toggle costs one manual merge
+while allowing a ``fix.enabled`` flip arms the auto-merge lane. Other edits in
+a per-repo config (model parameters, review prompts) are unaffected. Adding,
+deleting or renaming the config file itself is always protected (conservative:
+the set of target repos can change without a visible binding diff).
+
+The classifier decides ONLY from the PR's changed-file list — never from the
+title, the commit message or the author (card AC, "not from the title, the
+commit message or the author").
+"""

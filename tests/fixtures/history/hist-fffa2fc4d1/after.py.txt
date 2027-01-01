@@ -1,0 +1,71 @@
+def _omni_fix_phase(
+    config: RepoConfig, primary: ForgeAdapter, st: dict[str, Any], report: CycleReport
+) -> None:
+    """Post-completion fix drain. SEPARATELY gated (omnisweep.fix) — cold-code
+    findings lack the reviewed-diff premise the fix lane was built on.
+    Rails asserted HERE, not only in config: severity floor, GitHub-only,
+    stable hash-salted branch numbers (blake2b(head:id) — no positional
+    arithmetic, no wrap, ever)."""
+    import hashlib
+
+    from . import executor
+
+    if config.omnisweep.fix_min_severity not in config.severity_vocab:  # rail, in code
+        report.alerts.append("omnisweep.fix_min_severity invalid — fix phase skipped")
+        return
+    if primary.name != "github":
+        report.alerts.append("omnisweep fix phase: GitHub-only in v1 — findings stay in the audit issue")
+        return
+    sev_floor = config.severity_vocab.index(config.omnisweep.fix_min_severity)
+    head = st.get("omni_head", "")
+    if not head:
+        return
+    attempts = 0
+    for f in st.get("omni_findings", []):
+        if attempts >= _OMNI_FIX_ATTEMPTS_PER_CYCLE:
+            break
+        sev = f.get("sev")
+        if sev not in config.severity_vocab:
+            continue  # MECE round-3 (glm F3-2): vocab-drifted persisted rows
+        if f.get("fix_attempted") or f.get("fix_stale") or config.severity_vocab.index(sev) > sev_floor:
+            continue
+        from .models import Finding as _Finding
+
+        if not _fix_freshness_gate(primary, config, _Finding(
+                rule_id=f["rule"], severity=f["sev"], path=f["path"], line=f["line"],
+                category="omnisweep", message=f["msg"])):
+            f["fix_stale"] = True  # short-circuits eligibility forever (V3)
+            continue
+        f["fix_attempted"] = True
+        attempts += 1
+        report.fix_attempts += 1
+        synth = PullRequest(
+            forge=primary.name,
+            number=int(hashlib.blake2b(f"{head}:{f['id']}".encode(), digest_size=8).hexdigest()[:12], 16),
+            repo=config.repo,
+            title=f"omnisweep fix: {f['path']}:{f['line']}",
+            head_sha=head,
+        )
+        from .models import Finding as _F
+
+        finding = _F(
+            rule_id=f["rule"], severity=f["sev"], path=f["path"], line=f["line"],
+            category="omnisweep", message=f["msg"],
+        )
+        result = executor.attempt_fix(synth, finding, config)
+        status = result.get("status")
+        if status == "error":
+            # MECE round-6 (M3 stream candidate, desk-verified): a transient
+            # error (network/model) marked the finding attempted BEFORE the
+            # call, so it was never retried on a later cycle — un-mark it:
+            # terminal outcomes (pr_opened/testfail/nofix) stay attempted,
+            # transient errors retry (per-cycle cap still bounds the burn)
+            f["fix_attempted"] = False
+        if status == "pr_opened":
+            report.fix_prs_opened += 1
+        elif status in ("error", "testfail", "nofix"):
+            report.fix_failures += 1
+            report._fix_failure_notes.append(f"omni {f['path']}:{f['line']} {status}: {str(result.get('reason'))[:60]}")
+        else:
+            report.fix_failures += 1
+            report._fix_failure_notes.append(f"omni {f['path']}:{f['line']} unknown-status {status!r}")
