@@ -80,7 +80,7 @@ def download(repo: str, sha: str, dst: Path) -> bool:
                     tf.extract(m, dst, filter="data")
         os.unlink(tmp.name)
         return True
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001  # fl4write: allow-MP1: a measurement probe records every failure instead of dying
         print(f"download failed {repo}@{sha[:8]}: {type(exc).__name__} {exc}", file=sys.stderr)
         return False
 

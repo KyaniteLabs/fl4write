@@ -95,7 +95,7 @@ def one(spec: dict) -> dict:
         gone = sorted(r for r in hb if r not in ha_rules_at_fix)
         return {"id": spec["id"], "repo": spec["repo"], "before_at_fix": dict(hb), "fix_consistent": gone,
                 "all_before": len(eb), "all_after": len(ea)}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001  # fl4write: allow-MP1: a measurement probe records every failure instead of dying
         return {"id": spec["id"], "error": f"{type(exc).__name__}: {str(exc)[:60]}"}
 
 

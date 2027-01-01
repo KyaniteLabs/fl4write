@@ -69,7 +69,7 @@ def one(spec: dict) -> dict | None:
         ha = {code for ln, code in ea if any(abs(ln - x) <= 2 for x in new)}
         return {"id": spec["id"], "before": dict(hb), "fix_consistent": sorted(c for c in hb if c not in ha),
                 "all_before": len(eb), "all_after": len(ea)}
-    except Exception as exc:  # noqa: BLE001 — a probe records its failures
+    except Exception as exc:  # noqa: BLE001 — a probe records its failures  # fl4write: allow-MP1: a measurement probe records every failure instead of dying
         return {"id": spec["id"], "error": f"{type(exc).__name__}"}
 
 
