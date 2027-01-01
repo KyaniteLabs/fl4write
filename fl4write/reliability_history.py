@@ -49,6 +49,23 @@ def external_available(source: str) -> bool:
     return (EXTERNAL_ROOT / source / "cases.json").exists()
 
 
+_PIN_DIR = Path(__file__).resolve().parent.parent / "tools" / "corpora"
+
+
+def source_pin(source: str) -> dict:
+    pin = _PIN_DIR / f"{source}.json"
+    return json.loads(pin.read_text(encoding="utf-8")) if pin.exists() else {}
+
+
+def defect_lane_proven(source: str) -> bool:
+    """A mined source (no curated validation behind it) joins the defect lane
+    only once its labels are proven by the fix's own tests. The pin says so;
+    an unproven source's recall numbers would be fiction (Swift: 9 of the
+    first 10 sampled fixes had tests that pass on the parent too)."""
+    pin = source_pin(source)
+    return pin.get("defect_lane", "proven") == "proven"
+
+
 def history_digest() -> str:
     return str(_load()["digest"])
 
@@ -108,7 +125,7 @@ def polyglot_cases() -> tuple[list[dict], list[dict]]:
     after: list[dict] = []
     seen: set[tuple] = set()
     for source in EXTERNAL_SOURCES:
-        if not external_available(source):
+        if not external_available(source) or not defect_lane_proven(source):
             continue
         b, a = external_cases(source)
         import hashlib  # noqa: PLC0415

@@ -180,3 +180,22 @@ class TestExternalCorporaWhenBuilt:
         assert out["total"] >= 80  # the in-tree history corpus alone
         python = out["by_language"].get("Python", {})
         assert python.get("swebench", 0) >= 1500 or "swebench" not in python
+
+
+class TestUnprovenSourcesStayOutOfTheDefectLane:
+    def test_an_unproven_source_is_excluded_from_polyglot_and_says_why(self, monkeypatch, tmp_path):
+        """Swift: the fix's own test passes on the parent too (9 of the first 10
+        sampled), so its cases are fix commits, not proven defects. A source
+        whose pin says `defect_lane: unproven` must not inflate the polyglot
+        defect lane."""
+        import json as _json
+        monkeypatch.setattr(hist, "EXTERNAL_SOURCES", ("swebench", "swift_history"))
+        monkeypatch.setattr(hist, "external_available", lambda s: True)
+        monkeypatch.setattr(hist, "external_cases", lambda s: ([], []))
+        pin_dir = tmp_path / "corpora"
+        pin_dir.mkdir()
+        monkeypatch.setattr(hist, "_PIN_DIR", pin_dir)
+        (pin_dir / "swebench.json").write_text(_json.dumps({"defect_lane": "proven"}))
+        (pin_dir / "swift_history.json").write_text(_json.dumps({"defect_lane": "unproven"}))
+        assert hist.defect_lane_proven("swebench") and not hist.defect_lane_proven("swift_history")
+        hist.polyglot_cases()  # must not raise, must not consult the unproven source

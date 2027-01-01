@@ -24,6 +24,7 @@
   "swiftlang/swift-syntax": 97,
   "swiftlang/swift-testing": 24
  },
+ "defect_lane": "unproven",
  "digest": "2d1acfe90c01b1d8f2372ef89327f63bf2219ab3acb9bc2813444f34e507beb0",
  "excluded": {
   "after body is a before body": 4,
@@ -35,7 +36,24 @@
   "too large (>80 changed lines across source)": 55,
   "window unchanged": 51
  },
- "proven": {},
+ "proof_sample": {
+  "fail_before_pass_after": 0,
+  "note": "the fix's own test passes on the parent tree too: the fix+test mining signal is weak for Swift; excluded from the polyglot defect lane until test-proven",
+  "pass_on_parent_too": 10,
+  "size": 10
+ },
+ "proven": {
+  "apple__swift-algorithms-0aa3733a77": "pass->pass",
+  "apple__swift-algorithms-1a3c7061de": "pass->pass",
+  "apple__swift-algorithms-2beda36a49": "pass->pass",
+  "apple__swift-algorithms-fb69aacc5d": "pass->pass",
+  "apple__swift-collections-1735b98380": "pass->pass",
+  "apple__swift-collections-20d04c14ad": "pass->pass",
+  "apple__swift-collections-297ffa296b": "pass->pass",
+  "apple__swift-collections-b14ab924a5": "pass->pass",
+  "apple__swift-collections-c8cc9a7d4c": "pass->pass",
+  "apple__swift-collections-fc11462e69": "pass->pass"
+ },
  "source": {
   "kind": "git-mined",
   "repos": [
