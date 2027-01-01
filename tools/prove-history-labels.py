@@ -21,7 +21,10 @@ PY = sys.executable
 def run_tests(tree: Path, tests: list[str]) -> tuple[str, int]:
     res = subprocess.run([PY, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-x", "--no-header", "-W", "ignore",
                           *tests], cwd=tree, capture_output=True, text=True, timeout=600,
-                         env={"PATH": "/usr/bin:/bin", "HOME": str(tree), "PYTHONDONTWRITEBYTECODE": "1"})
+                         env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tree),
+                              "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_NOSYSTEM": "1",
+                              "GIT_AUTHOR_NAME": "proof", "GIT_AUTHOR_EMAIL": "proof@invalid",
+                              "GIT_COMMITTER_NAME": "proof", "GIT_COMMITTER_EMAIL": "proof@invalid"})
     tail = (res.stdout + res.stderr).strip().splitlines()[-1:] or [""]
     summary = tail[0]
     if "no tests ran" in summary or res.returncode == 5:
