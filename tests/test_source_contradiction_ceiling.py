@@ -198,6 +198,23 @@ KEPT = [
     # the thing the finding calls absent IS the backticked word: an absence is not a content claim
     ("worker.py", "def run(url):\n    return urllib.request.urlopen(url).read()\n",
      "`urlopen` never sets a `timeout`, so a stalled server blocks the worker.", "absent-guard-named"),
+    # compound absences sharing one absence keyword must abstain
+    ("http.py", "def get(url):\n    return requests.get(url, timeout=10)\n",
+     "requests.get fails without timeout or auth.", "compound-or-absence"),
+    ("http.py", "def get(url):\n    return requests.get(url, timeout=10)\n",
+     "requests.get fails without timeout and retries.", "compound-and-absence"),
+    ("http.py", "def get(url):\n    return requests.get(url, timeout=10)\n",
+     "requests.get fails without timeout, retries, or backoff.", "compound-list-absence"),
+    # decoupled unbounded check must not fire on an unrelated missing check
+    ("drain.py", "def drain(resp):\n    return resp.read(65536)\n",
+     "resp.read() reads the entire response body with no auth check.", "unbounded-unrelated-absence"),
+    ("drain.py", "def drain(resp):\n    return resp.read(65536)\n",
+     "resp.read() reads the entire response body with no size limit or rate limit.", "unbounded-compound-absence"),
+    # non-timeout time-limit guards reject boolean True
+    ("http.py", "def get(url):\n    return requests.get(url, read_timeout=True)\n",
+     "requests.get is invoked without read_timeout.", "read-timeout-bool"),
+    ("http.py", "def get(url):\n    return requests.get(url, deadline=True)\n",
+     "requests.get is invoked without deadline.", "deadline-bool"),
 ]
 
 

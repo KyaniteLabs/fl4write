@@ -146,6 +146,29 @@ class TestRecallNamesTheDefect:
                         severity="Minor", rule_id="tests")
         assert not reliability.finding_hits_planted(note, MP1)
 
+    def test_planted_scoring_closes_law_note_line_zero_and_rule_id_asymmetry(self):
+        from fl4write.reliability_fp import _is_law_note
+
+        defect_under_tests = _finding("guard_probe.py", 4, "Bare except Exception: pass swallows every exception silently.",
+                                      severity="Major", rule_id="tests")
+        assert _is_law_note(defect_under_tests) is False
+        assert reliability.finding_hits_planted(defect_under_tests, MP1)
+
+        coverage_note = _finding("guard_probe.py", 4, "No tests exercise the except Exception: pass path.",
+                                 severity="Major", rule_id="tests")
+        assert _is_law_note(coverage_note) is True
+        assert not reliability.finding_hits_planted(coverage_note, MP1)
+        assert not reliability.finding_at_planted_location(coverage_note, MP1)
+
+        line_zero = _finding("guard_probe.py", 0, "Bare except Exception: pass swallows every exception silently.")
+        assert not reliability.finding_hits_planted(line_zero, MP1)
+        assert not reliability.finding_at_planted_location(line_zero, MP1)
+
+        token_case = next(c for c in ALL_DEFECTS if c["id"] == "hardcoded-token")
+        rule_spoof = _finding("deploy_notify.py", 3, "Formatting looks slightly inconsistent here.",
+                              rule_id="secrets-config")
+        assert not reliability.finding_hits_planted(rule_spoof, token_case)
+
     def test_unlabelled_defect_records_fail_closed(self):
         records = [_defect_record(MP1, [PLANTED_HIT])]  # no planted_hit_* keys: an old report
         rm = recall_metrics(records)

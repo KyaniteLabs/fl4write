@@ -295,6 +295,16 @@ _NOT_A_HEAD_RE = re.compile(r"\s+(?:in|on|at|of|for|to|from|by|with|before|after
                             r"is|are|was|were|be|and|or|but|so|that|which|as|into|onto|per|via|than|then)\b")
 # The claim that a call is unbounded: the form a dropped bound takes.
 _UNBOUNDED_RE = re.compile(r"\b(?:entire|whole|unbounded|unlimited)\b")
+_BOUND_WORD_RE = re.compile(r"\b(?:size|cap|limit|bound|max|chunk|bytes?)\b")
+# A single absence keyword shared across a compound list ("without timeout or
+# auth", "without timeout, retries, or backoff", "no size limit or rate limit")
+# asserts multiple absences — abstain instead of refuting one.
+_COMPOUND_TAIL_RE = re.compile(
+    r"^(?:\s*,\s*(?:(?:an?|the|any)\s+)?"
+    r"(?!(?:so|which|that|because|leaving|causing|making|allowing|resulting|preventing|breaking|exposing|turning|"
+    r"and|or|but|then|when|where|while|since|thus|therefore|hence|meaning|otherwise)\b)[a-z_][a-z0-9_]*"
+    r"|\s+(?:and|or)\s+(?:(?:an?|the|any)\s+)?[a-z_][a-z0-9_]*)"
+)
 _CODE_NAME_RE = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 _BACKTICKED_RE = re.compile(rf"`({_CODE_NAME_RE})`")
 _BACKTICK_SPAN_RE = re.compile(r"`[^`]*`")
@@ -409,10 +419,18 @@ def _claim(message: str) -> _Claim | None:
     subjects = _subjects(sent, head)
     if len(subjects) != 1:
         return None
+    tail = (low[mark.end(1):] if head is not None else low[mark.end():]).lstrip("`")
+    if _COMPOUND_TAIL_RE.match(tail):
+        return None
     subject = subjects[0]
     written_empty = any(m.group(1) == subject for m in _EMPTY_CALL_RE.finditer(sent))
-    return _Claim("call", sent, subject, guard=head,
-                  unbounded=written_empty and bool(_UNBOUNDED_RE.search(low)))
+    unbounded = (
+        written_empty
+        and head is None
+        and bool(_UNBOUNDED_RE.search(low))
+        and bool(_BOUND_WORD_RE.search(mark.group(0)))
+    )
+    return _Claim("call", sent, subject, guard=head, unbounded=unbounded)
 
 
 def _dotted(node: ast.AST) -> str | None:
@@ -538,7 +556,7 @@ def _sites(proof: _FileProof, subject: str) -> list[tuple[ast.Call, bool]] | Non
 
 
 # A guard that names a time limit is on only as a literal finite positive number
-_TIME_LIMIT_GUARDS = frozenset({"timeout"})
+_TIME_LIMIT_GUARDS = frozenset({"timeout", "read_timeout", "connect_timeout", "deadline"})
 
 
 def _guard_on(call: ast.Call, guard: str) -> bool:
@@ -619,8 +637,8 @@ def _prove(claim: _Claim, proof: _FileProof) -> str | None:
         return None
     # every call of that name carries the guard: beside an unguarded twin, the
     # claim is true of the twin, and mixed evidence proves nothing
-    if claim.guard and all(_guard_on(call, claim.guard) for call, _ in sites):
-        return f"guard present: {claim.guard}"
+    if claim.guard is not None:
+        return f"guard present: {claim.guard}" if all(_guard_on(call, claim.guard) for call, _ in sites) else None
     # no call sits inside a loop: a bound per call does not bound what a loop accumulates
     if claim.unbounded and all(not in_loop and _bounded(call) for call, in_loop in sites):
         return f"bound dropped: {claim.subject}()"
