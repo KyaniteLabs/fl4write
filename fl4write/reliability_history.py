@@ -93,7 +93,7 @@ def history_cases() -> tuple[list[dict], list[dict]]:
     return _pairs(ROOT, _load()["cases"])
 
 
-EXTERNAL_SOURCES = ("swebench", "swebench_multilingual", "swebench_polybench", "multi_swe_bench")
+EXTERNAL_SOURCES = ("swebench", "swebench_multilingual", "swebench_polybench", "multi_swe_bench", "swift_history")
 
 
 def polyglot_cases() -> tuple[list[dict], list[dict]]:

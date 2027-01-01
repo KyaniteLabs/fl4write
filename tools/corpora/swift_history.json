@@ -1,0 +1,65 @@
+{
+ "builder": "tools/build-swift-corpus.py",
+ "built_cases": 324,
+ "by_language": {
+  "Swift": 324
+ },
+ "by_repo": {
+  "Quick/Nimble": 25,
+  "apple/swift-algorithms": 4,
+  "apple/swift-argument-parser": 25,
+  "apple/swift-asn1": 3,
+  "apple/swift-async-algorithms": 7,
+  "apple/swift-collections": 30,
+  "apple/swift-format": 47,
+  "apple/swift-log": 5,
+  "apple/swift-markdown": 8,
+  "apple/swift-numerics": 5,
+  "apple/swift-service-context": 1,
+  "apple/swift-tools-support-core": 9,
+  "jpsim/Yams": 19,
+  "kylef/PathKit": 4,
+  "mxcl/PromiseKit": 7,
+  "pointfreeco/swift-parsing": 4,
+  "swiftlang/swift-syntax": 97,
+  "swiftlang/swift-testing": 24
+ },
+ "digest": "2d1acfe90c01b1d8f2372ef89327f63bf2219ab3acb9bc2813444f34e507beb0",
+ "excluded": {
+  "after body is a before body": 4,
+  "changed lines outside window": 9,
+  "fix without a test": 543,
+  "same code as Quick__Nimble-54e39a4642 (collapsed)": 1,
+  "same code as swiftlang__swift-syntax-afbe222e8d (collapsed)": 1,
+  "same code as swiftlang__swift-syntax-cca4252a71 (collapsed)": 1,
+  "too large (>80 changed lines across source)": 55,
+  "window unchanged": 51
+ },
+ "proven": {},
+ "source": {
+  "kind": "git-mined",
+  "repos": [
+   "apple/swift-algorithms",
+   "apple/swift-collections",
+   "apple/swift-atomics",
+   "apple/swift-numerics",
+   "apple/swift-argument-parser",
+   "apple/swift-log",
+   "apple/swift-async-algorithms",
+   "apple/swift-asn1",
+   "apple/swift-http-types",
+   "apple/swift-service-context",
+   "kylef/PathKit",
+   "jpsim/Yams",
+   "apple/swift-format",
+   "apple/swift-tools-support-core",
+   "Quick/Nimble",
+   "mxcl/PromiseKit",
+   "swiftlang/swift-syntax",
+   "swiftlang/swift-testing",
+   "apple/swift-markdown",
+   "pointfreeco/swift-parsing"
+  ],
+  "selection": "fix-subject commits that change a non-test .swift file and a test, <= 80 changed lines"
+ }
+}

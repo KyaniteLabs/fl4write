@@ -651,7 +651,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vote-n", type=int, default=None,
                     help="override config.signature_vote_n (posted-findings "
                     "best-of-N modal; 1 = single-shot)")
-    ap.add_argument("--corpus", choices=("v2", "v3", "all", "history", "swebench", "swebench_multilingual", "swebench_polybench", "multi_swe_bench", "polyglot"), default="v2",
+    ap.add_argument("--corpus", choices=("v2", "v3", "all", "history", "swebench", "swebench_multilingual", "swebench_polybench", "multi_swe_bench", "swift_history", "polyglot"), default="v2",
                     help="corpus to evaluate (default: v2; history = this repository's own fix commits; "
                          "swebench = real fixes across 12 popular Python repositories, built by "
                          "tools/build-history-corpus.py)")
