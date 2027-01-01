@@ -31,7 +31,7 @@ Every number carries one label.
 | Q1: does it find real defects? | Planted-diff corpus (`tests/test_planted_diffs.py`, 3 cases) and the recall lane of `fl4write/reliability.py`, gated on `recall_planted_actionable` (a catch must name the planted location and mechanism, `reliability_planted.py`) | charter ≥ 8/10; cadence `--min-recall 1.0` | replay, planted-defect actionable recall: static + model 9/9, static only 9/9, **model only 7/9** (MEASURED); the any-actionable upper bound reads 9/9; live recall UNKNOWN | instrument too small to quote; on it the model adds nothing over static |
 | Q1, desk: are posted findings real? | adjudication rounds | none | 8/23 false, including 7/10 Criticals (RECORDED 2026-09-03) | stale, n = 23, from before the hardening |
 | Does the same input give the same verdict? | determinism lane, 3-case sample | `--min-determinism 0.93` (quick lane 0.80) | mean 0.933, min 0.80 on 3 cases × 5 runs (RECORDED 2026-09-17) | weak instrument |
-| Does it raise false alarms on clean code? | `fp_metrics`: `actionable_fp_rate`, `noise_fp_rate`, `law_note_rate` — case level, error records excluded and reported; actionable cases by source | `--max-actionable-fp 0.4` | replay: actionable 2/9 = 0.222 after the severity ceilings, 5/9 before them (model 2, static 0), noise 9/9 (MEASURED 2026-12-31); 2/5 (RECORDED 2026-09-17) | met on the replay, which is a spot check at n = 9 (§4.2) |
+| Does it raise false alarms on clean code? | `fp_metrics`: `actionable_fp_rate`, `noise_fp_rate`, `law_note_rate` — case level, error records excluded and reported; actionable cases by source | `--max-actionable-fp 0.4` | replay: actionable 3/9 = 0.333 after the severity ceilings, 5/9 before them (model 3, static 0), noise 9/9 (MEASURED 2026-12-31); 2/5 (RECORDED 2026-09-17) | met on the replay, which is a spot check at n = 9 (§4.2) |
 | Does it say how sure it is? | severity precision; confidence ECE, fail-closed | none set | confidence not emitted in the 2026-09-17 run | no data |
 | Offline regression in CI | `tools/ci-replay-ratchet.py` | bidirectional against `tools/ci-replay-baseline.json` | equals baseline (MEASURED) | a pin, not a target (§2) |
 | Does the PR do what was asked? (#64) | `fl4write.fidelity`, an offline core ([FIDELITY-WAYFINDER.md](FIDELITY-WAYFINDER.md)); not wired into the review lane | none | 13 synthetic pairs, a regression instrument: miss 1/6, false call 0/10 (MEASURED on the synthetic set); accuracy on real pull requests UNKNOWN | open: no real labelled set |
@@ -53,8 +53,8 @@ own code re-scores them offline.
 | Planted-defect actionable recall, model only | 7/9 = 0.778 — mp8 and mp9 are found but rated Minor | MEASURED, same transcripts |
 | Any-actionable recall (upper bound: any Critical/Major counts, whatever it is about) | 9/9 | MEASURED, v3 replay |
 | Static checks: defect cases flagged, clean cases flagged | 9/9, 0 | MEASURED, v3 corpus |
-| Actionable false positives, product path | 2/9 = 0.222 after the severity ceilings (95 % Wilson 0.06–0.55); 5/9 before them | MEASURED, v3 replay, 2026-12-31 |
-| Actionable false positives, model only | 5/9 = 0.556 before the ceilings, 2/9 after; static 0/9 | MEASURED, same transcripts |
+| Actionable false positives, product path | 3/9 = 0.333 after the severity ceilings (95 % Wilson 0.12–0.65); 5/9 before them | MEASURED, v3 replay, 2026-12-31 |
+| Actionable false positives, model only | 5/9 = 0.556 before the ceilings, 3/9 after; static 0/9 | MEASURED, same transcripts |
 | Critical findings on clean fixtures | 0 (2 Major) | MEASURED, v3 replay |
 | Clean cases with any finding (noise) | 9/9 | MEASURED, v3 replay |
 | Clean cases with a coverage-only law note | 6/9 | MEASURED, v3 replay |
@@ -70,7 +70,7 @@ The replay ratchet pins the clean-lane case rate in both directions:
 `replay_recall_planted_actionable` (1.0) and its model-only split
 `replay_recall_planted_actionable_model` (0.7778), with the any-actionable
 upper bound `replay_recall_actionable` (1.0) — and the two earlier counters. It also prints the absolute bar on its own line —
-2/9 = 0.222 against ≤ 0.40, met — and stays green while the rate holds.
+3/9 = 0.333 against ≤ 0.40, met — and stays green while the rate holds.
 A pinned rate is not a met target; replacing the 0.4 is the staged bar in
 §4.3, and ratifying it is decision 1 in §8.
 
@@ -81,13 +81,26 @@ beside `resp.read(65536)`, "without a timeout" beside `timeout=30`,
 finding points and never what it says. The source-contradiction ceiling in
 `fl4write/analyzer_gates.py` answers three claim forms from the hunk itself
 and demotes them to Minor; nothing is dropped. Recall on the defect cases is
-unchanged at 9/9, and no recall-lane record changed severity. Two clean cases
-still draw a Major and are the residual: a claim attributing a call to a
+unchanged at 9/9, and no recall-lane record changed severity. The regex
+ceiling that did this also demoted seven TRUE findings (a timeout passed as a
+string, a keyword nested inside an argument, mixed `read(65536)`/`read(-1)`,
+a partial fragment demoting an unrelated claim, a call inside a loop, a
+truncated hunk); it now proves one claim against the file's syntax tree and
+abstains where it cannot. Recall stays 9/9. Three clean cases now draw an
+actionable claim and are the residual: a claim attributing a call to a
 misnamed identifier (`build_opener` where the code has `_build_safe_opener`),
 which no mechanical rule separates from a legitimate loose reference to a
-helper, and a hardening claim against a library primitive that shares no word
-with the guard in the code. The ceiling was designed on the v3 clean cases, so
-for it too they are spent (§4.3); the holdout is where the rate is quoted.
+helper; a hardening claim against a library primitive that shares no word
+with the guard in the code; and two false claims the regex demoted by pattern
+that the proof keeps because it abstains — `pager.py:5` quotes `range(1, 10)`
+where the file has `range(1, max_pages + 1)` (the file's bound is not a
+literal, so the proof cannot compare), and `fetch.py:7` claims "no size cap
+and no deadline" where the file has `read(65536)` and `timeout=10` (two
+absences in one sentence: one refuted claim would not answer the other).
+Refuting a quoted call that is absent from the file, and a sentence whose
+every absence the file refutes, is the proof's next precision target. The
+ceiling was designed on the v3 clean cases, so for it too they are spent
+(§4.3); the holdout is where the rate is quoted.
 
 ## 3. PR fidelity (#64)
 

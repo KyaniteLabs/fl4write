@@ -1,8 +1,8 @@
 {
-  "overall_pct": 87.27,
+  "overall_pct": 87.42,
   "security_min_pct": 76.34,
   "security_modules": {
-    "fl4write/analyzer_gates.py": 96.38,
+    "fl4write/analyzer_gates.py": 98.96,
     "fl4write/comorbidity.py": 90.4,
     "fl4write/config_trust.py": 76.34,
     "fl4write/gatekeeper.py": 100.0,
