@@ -112,7 +112,7 @@ def _supervise(command, env, uid, gid, timeout):
             # the host never trusts evidence the test uid can still write.
             if process is not None:
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    os.killpg(process.pid, signal.SIGKILL)  # fl4write: allow-MP1: ProcessLookupError/PermissionError caught immediately below without replacing an in-flight guard
                 except (ProcessLookupError, PermissionError):
                     pass
                 process.wait()

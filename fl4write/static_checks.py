@@ -23,7 +23,10 @@ from .static_checks_ast import (
 
 # Require an explicit reason after the pattern id: a separator, then text that
 # contains a letter (no bare, empty, digit- or punctuation-only suppressions).
-_ALLOW_RE = re.compile(r"#\s*fl4write:\s*allow-(MP[1-9])(?:\s*[:—-]\s*|\s+\()(\S*[^\W\d_].*)", re.IGNORECASE)
+_ALLOW_RE = re.compile(
+    r"#\s*fl4write:\s*allow-(MP[1-9])(?:\s*[:—-]\s*(?=.*[^\W\d_])\S.*|\s+\(\s*(?=[^)]*[^\W\d_])[^)]+\))",
+    re.IGNORECASE,
+)
 _TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
 _IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 _OP_USER = "si" + "mon"
@@ -34,7 +37,7 @@ _PEM_HEADER = "-----BEGIN " + "(?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
 _LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ssh-user", re.compile(r"\bssh\s+" + _OP_USER + r"@", re.IGNORECASE)),
     ("private-host", re.compile(r"\b(?:" + _PRIVATE_HOST + r"|" + _MAC_HOST + r"(?:book-air|-mini)?|Mac\.lan)\b", re.IGNORECASE)),
-    ("home-path", re.compile(r"/(?:home|Users)/" + _OP_USER + r"(?:/|\b)")),
+    ("home-path", re.compile(r"/(?:home|Users)/" + _OP_USER + r"[A-Za-z0-9._-]*(?:/|\b)")),
     ("legacy-secret-store", re.compile(re.escape(_SINTER_DIR))),
     ("raw-pem", re.compile(_PEM_HEADER)),
 )

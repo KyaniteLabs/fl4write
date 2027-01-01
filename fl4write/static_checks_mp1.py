@@ -19,9 +19,12 @@ checked against every later handler (an uncertain match never ends dispatch).
 
 Accepted forms of a handler:
   1. ``raise``                                   — re-raises the active exception
-  2. ``raise <binding>`` / ``raise <binding> from None`` where <binding> is the
-     handler's own ``as`` binding and nothing else — a computed cause can
-     replace the guard and is not accepted
+  2. ``raise <binding>`` / ``raise <binding> from <safe cause>`` where
+     <binding> is the handler's own ``as`` binding and ``<safe cause>`` is
+     ``None``, an unshadowed builtin exception class, or a single-arg call of
+     a simple builtin exception class with a primitive constant argument —
+     anything else (kwargs, multi-arg constructors, arbitrary calls, rebound
+     names) can raise or replace the guard and is not accepted
   3. ``if isinstance(<binding>, <every guard that reaches this handler, or a
      configured base>): raise`` as the FIRST statement, with the built-in
      ``isinstance`` unshadowed in the enclosing scope — the guards take the
@@ -33,41 +36,51 @@ guard in an ExceptionGroup, so the guard never leaves as itself.
 Structural overrides, flagged wherever they appear: a ``finally`` that
 returns, breaks, continues or raises a new exception discards the in-flight
 one — and so does a cleanup that RAISES, so any call — or division, subscript,
-await, assert — inside a ``finally`` is unproved (waivable with a reason); ``contextlib.suppress(<guard, base,
-broad, unknown or *args>)`` around the protected body, through an alias or a
-pre-built context manager bound in the scope or at module level; an empty
-``suppress()`` catches nothing.
+await, assert — inside a ``finally`` is unproved (waivable with a reason);
+calls inside a real ``with contextlib.suppress(OSError | <broad>):`` block are
+contained (implicit operations like ``1 / 0`` or ``assert`` are not);
+``contextlib.suppress(<guard, base, broad, unknown or *args>)`` around the
+protected body, through an alias or a pre-built context manager bound in the
+scope or at module level; an empty ``suppress()`` catches nothing.
 Waivers live in COMMENT tokens only (``# fl4write: allow-MP1: <reason>``,
 the reason must contain a letter) — string content never waives.
 
 Documented boundary — visible, never silent: a helper that re-raises, a
 saved alias raised later, a cleanup-then-raise, a loop or branch around the
 raise, a call inside a nested try in a finally (its handlers may not catch
-what it raises), an explicit non-None cause (computing it can replace the
-guard). Each is reported as unproved and may be waived with a reason; the
-waiver count is reported separately from proved propagation.
+what it raises), a non-trivial explicit cause (arbitrary calls, keyword args,
+multi-arg exception constructors, or rebound names). Each is reported as
+unproved and may be waived with a reason; the waiver count is reported
+separately from proved propagation.
 """
 from __future__ import annotations
 
 import ast
+import builtins
 
-BROAD = frozenset({"Exception", "BaseException"})
-import builtins  # noqa: E402
+BROAD = frozenset({"Exception", "BaseException", "ExceptionGroup", "BaseExceptionGroup"})
 
 _EXITS = (ast.Return, ast.Break, ast.Continue)
 _BUILTINS = frozenset(dir(builtins))
+_SAFE_CAUSE_BUILTINS = frozenset({
+    "Exception", "RuntimeError", "ValueError", "TypeError", "KeyError",
+    "LookupError", "IndexError", "AttributeError", "OSError", "AssertionError",
+    "NotImplementedError", "EOFError", "StopIteration", "ZeroDivisionError",
+    "ArithmeticError", "NameError", "ImportError", "ModuleNotFoundError",
+    "MemoryError", "BufferError", "ReferenceError", "SystemError",
+})
 _RAISING_OPS = (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)
 # calls a finally may make without being suspected of replacing the in-flight
 # exception: lock/slot release, handle close, logging. Anything else is reported.
 _SAFE_CLEANUP = frozenset({"release", "acquire", "close", "aclose", "join", "wait", "notify", "notify_all", "flush",
                            "debug", "info", "warning", "warn", "error", "exception", "log", "critical", "print", "discard",
-                           "shutdown", "server_close", "current_thread", "pop", "fileno",
+                           "shutdown", "server_close", "current_thread", "fileno",
                            "exists", "is_dir", "is_file", "clear", "now", "utcnow", "monotonic", "time", "perf_counter",
                            "items", "keys", "values", "get", "copy", "name", "pid", "startswith", "endswith", "lower", "upper",
                            "suppress", "update", "setdefault", "removeHandler", "addHandler", "setLevel",
-                           "append", "round", "isoformat", "extend", "format"})
+                           "append", "round", "isoformat", "extend"})
 # calls safe by construction: the standard library promises these do not raise
-_SAFE_KWARGS = {"rmtree": ("ignore_errors",), "unlink": ("missing_ok",), "rmdir": (), "kill": (), "terminate": ()}
+_SAFE_KWARGS = {"rmtree": ("ignore_errors",), "unlink": ("missing_ok",)}
 
 
 def _safe_cleanup_call(call: ast.Call) -> bool:
@@ -189,16 +202,27 @@ def _shadowed_scopes(tree: ast.AST, names: tuple[str, ...]) -> bool:
 
 
 def _own_statements(body: list[ast.stmt]) -> list[ast.AST]:
-    """Every node of one scope's own statements, never entering a nested def,
-    class or lambda."""
+    """Every node of one scope's own statements in source order, never entering
+    a nested def, class or lambda."""
     out: list[ast.AST] = []
-    stack: list[ast.AST] = list(body)
+    stack: list[ast.AST] = list(reversed(body))
     while stack:
         node = stack.pop()
         out.append(node)
         if not isinstance(node, _FUNC + (ast.ClassDef, ast.Lambda)):
-            stack.extend(ast.iter_child_nodes(node))
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
     return out
+
+
+def _module_bindings(tree: ast.AST) -> set[str]:
+    """Names bound at module level (defs, classes, imports, assignments)."""
+    bound: set[str] = set()
+    for node in _own_statements(list(getattr(tree, "body", []))):
+        if isinstance(node, _FUNC + (ast.ClassDef,)):
+            bound.add(node.name)
+        else:
+            bound |= _binding_of(node, include_imports=True)
+    return bound
 
 
 def _scope_imports(body: list[ast.stmt]) -> tuple[dict[str, str], set[str]]:
@@ -233,12 +257,23 @@ class _Resolver:
 
     def __init__(self, tree: ast.AST, aliases: dict[str, str], guards: tuple[str, ...], bases: tuple[str, ...]) -> None:
         self.tree, self.aliases, self.guards, self.bases = tree, aliases, guards, bases
-        self.classes = {n.name for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+        self.classes = {n.name for n in getattr(tree, "body", []) if isinstance(n, ast.ClassDef)}
+        self.module_bound = _module_bindings(tree)
         self.isinstance_trusted_module = not _shadowed_scopes(tree, ("isinstance",))
         # import aliases per scope: the module's own statements, overridden by a
         # function's own imports — a local import in another function never leaks
         self.module_aliases, self.module_imported = _scope_imports(list(getattr(tree, "body", [])))
         self._scoped: dict[int, tuple[dict[str, str], set[str]]] = {}
+        self._local_classes: dict[int, set[str]] = {}
+
+    def _classes_in(self, scope: ast.AST | None) -> set[str]:
+        if scope is None or not hasattr(scope, "body"):
+            return set()
+        if id(scope) not in self._local_classes:
+            self._local_classes[id(scope)] = {
+                n.name for n in _own_statements(scope.body) if isinstance(n, ast.ClassDef)
+            }
+        return self._local_classes[id(scope)]
 
     def _imports_in(self, scope: ast.AST | None) -> tuple[dict[str, str], set[str]]:
         if scope is None or not hasattr(scope, "body"):
@@ -274,6 +309,9 @@ class _Resolver:
             return self.guards, True
         if head and head in _local_bindings(scope, include_imports=False, plain_params=False):
             return (), True  # an assignment/loop/with rebinding or a defaulted parameter shadows the name: unknown class
+        args = getattr(scope, "args", None) if scope is not None else None
+        if head and isinstance(args, ast.arguments) and head in _argument_names(args) and head in _BUILTINS:
+            return (), True  # a plain parameter shadowing a builtin exception proves nothing about what it catches
         if "." in chain and head not in self.imported_in(scope):
             return (), True  # X.Name: the holder is not an imported module/alias, so the leaf proves nothing
         if leaf in BROAD or leaf == "*":
@@ -283,7 +321,8 @@ class _Resolver:
         if leaf in self.bases:
             return self.guards, False
         imported = self.imported_in(scope)
-        known = leaf in _BUILTINS or leaf in self.classes or leaf in imported or head in self.aliases_in(scope) or head in imported
+        known = (leaf in _BUILTINS or leaf in self.classes or leaf in self._classes_in(scope)
+                 or leaf in imported or head in self.aliases_in(scope) or head in imported)
         return ((), not known)
 
     def isinstance_trusted(self, scope: ast.AST | None) -> bool:
@@ -306,16 +345,22 @@ class _Resolver:
                 unknown |= unk
         return tuple(dict.fromkeys(hit)) or (self.guards if unknown else ()), unknown
 
-    def _is_suppress(self, func: ast.AST, scope: ast.AST | None) -> bool:
+    def _is_suppress(self, func: ast.AST, scope: ast.AST | None, seen: frozenset[str] = frozenset()) -> bool:
         if isinstance(func, ast.Attribute) and func.attr == "suppress":
-            return self.aliases.get(func.value.id if isinstance(func.value, ast.Name) else "", func.value.id if isinstance(func.value, ast.Name) else "") in ("contextlib", "contextlib.suppress") or (isinstance(func.value, ast.Name) and func.value.id == "contextlib")
+            holder = func.value.id if isinstance(func.value, ast.Name) else ""
+            return self.aliases_in(scope).get(holder, holder) in ("contextlib", "contextlib.suppress") or holder == "contextlib"
         if isinstance(func, ast.Name):
-            if self.aliases_in(scope).get(func.id) in ("contextlib.suppress",):
+            if self.aliases_in(scope).get(func.id) == "contextlib.suppress":
                 return True
+            if func.id in seen:
+                return False
             # an alias bound in this scope or at module level: sup = contextlib.suppress / cm = suppress(...)
             value = self._assigned(func.id, scope)
+            next_seen = seen | {func.id}
             if value is not None:
-                return self._is_suppress(value, scope) or (isinstance(value, ast.Call) and self._is_suppress(value.func, scope))
+                return self._is_suppress(value, scope, next_seen) or (
+                    isinstance(value, ast.Call) and self._is_suppress(value.func, scope, next_seen)
+                )
         return False
 
     def _assigned(self, name: str, scope: ast.AST | None) -> ast.expr | None:
@@ -334,27 +379,36 @@ class _Resolver:
         return None
 
 
-def _cause_ok(cause: ast.AST | None, scope: ast.AST | None) -> bool:
+def _cause_ok(cause: ast.AST | None, resolver: _Resolver, scope: ast.AST | None) -> bool:
     """An explicit cause is accepted only when evaluating it cannot raise or
-    replace the guard: None, a builtin exception class, or a call of one with
-    constant arguments (N13). Anything else — an int, a rebound name, an
-    arbitrary call — is unproved (N11, N12)."""
+    replace the guard: None, an unshadowed builtin exception class, or a
+    keyword-free single-primitive-arg call of a simple builtin exception class
+    (N13). Anything else — kwargs, multi-arg constructors, arbitrary calls, or
+    rebound/imported/parameterized names — is unproved (N11, N12)."""
     if cause is None or (isinstance(cause, ast.Constant) and cause.value is None):
         return True
     cls = cause.func if isinstance(cause, ast.Call) else cause
     if not (isinstance(cls, ast.Name) and cls.id in _BUILTINS):
         return False
-    if scope is not None and cls.id in _local_bindings(scope, include_imports=False, plain_params=False):
-        return False  # the builtin's name is rebound in this scope: not that class
+    if cls.id in resolver.module_bound or cls.id in resolver.classes or cls.id in resolver.module_imported:
+        return False
+    if scope is not None and cls.id in _local_bindings(scope, include_imports=True, plain_params=True):
+        return False
     target = getattr(builtins, cls.id, None)
     if not (isinstance(target, type) and issubclass(target, BaseException)):
         return False
     if isinstance(cause, ast.Call):
-        return all(isinstance(a, ast.Constant) for a in cause.args) and all(isinstance(k.value, ast.Constant) for k in cause.keywords)
+        return (
+            cls.id in _SAFE_CAUSE_BUILTINS
+            and not cause.keywords
+            and len(cause.args) <= 1
+            and all(isinstance(a, ast.Constant) and isinstance(a.value, (str, int, float, bool, bytes, type(None)))
+                    for a in cause.args)
+        )
     return True
 
 
-def _raise_form(handler: ast.ExceptHandler, scope: ast.AST | None) -> str | None:
+def _raise_form(handler: ast.ExceptHandler, resolver: _Resolver, scope: ast.AST | None) -> str | None:
     """The body's only statement is a raise of the caught exception as itself."""
     body, name = handler.body, handler.name
     if not (len(body) == 1 and isinstance(body[0], ast.Raise)):
@@ -362,7 +416,7 @@ def _raise_form(handler: ast.ExceptHandler, scope: ast.AST | None) -> str | None
     r = body[0]
     if r.exc is None and r.cause is None:
         return "raise"
-    if name and isinstance(r.exc, ast.Name) and r.exc.id == name and _cause_ok(r.cause, scope):
+    if name and isinstance(r.exc, ast.Name) and r.exc.id == name and _cause_ok(r.cause, resolver, scope):
         return "raise <caught>"
     return None  # a new exception object, a computed cause, a call: not identity
 
@@ -397,7 +451,7 @@ def _form(handler: ast.ExceptHandler, resolver: _Resolver, scope: ast.AST | None
     """The accepted form of a handler, or None when it is not one of them."""
     if is_star:
         return None  # a raise inside except* wraps the guard in an ExceptionGroup
-    return _raise_form(handler, scope) or _isinstance_form(handler, resolver, scope, reached)
+    return _raise_form(handler, resolver, scope) or _isinstance_form(handler, resolver, scope, reached)
 
 
 def _is_pass_only(body: list[ast.stmt]) -> bool:
@@ -414,12 +468,25 @@ def _raises_implicitly(node: ast.AST) -> bool:
     return isinstance(node, (ast.Await, ast.Assert))
 
 
-def _suppressing_with(node: ast.AST) -> bool:
-    """A `with` whose context expressions include contextlib.suppress(...):
-    everything under it is contained by construction."""
+def _suppressing_with(node: ast.AST, resolver: _Resolver, scope: ast.AST | None) -> bool:
+    """A `with` whose context expression resolves to contextlib.suppress(...)
+    covering OSError or a broad exception class — never empty suppress(), a
+    fake method, or an unrelated exception like ValueError."""
     if not isinstance(node, (ast.With, ast.AsyncWith)):
         return False
-    return any(isinstance(i.context_expr, ast.Call) and _leaf(i.context_expr.func, {}).split(".")[-1] == "suppress" for i in node.items)
+    for item in node.items:
+        ctx_expr = item.context_expr
+        call = ctx_expr if isinstance(ctx_expr, ast.Call) else resolver.stored_context(ctx_expr, scope)
+        if not isinstance(call, ast.Call) or not call.args or not resolver._is_suppress(call.func, scope):
+            continue
+        for arg in call.args:
+            if isinstance(arg, ast.Starred):
+                continue
+            for type_node in _type_nodes(arg):
+                _, unk = resolver.resolve(type_node, scope)
+                if not unk and resolver.leaf(type_node, scope) in (BROAD | {"OSError"}):
+                    return True
+    return False
 
 
 def _exit_reason(node: ast.AST, in_loop: bool, contained: bool) -> str | None:
@@ -430,16 +497,14 @@ def _exit_reason(node: ast.AST, in_loop: bool, contained: bool) -> str | None:
         return None if in_loop else "finally breaks/continues"  # a loop in the finally holds its own break/continue
     if isinstance(node, ast.Raise) and node.exc is not None:
         return "finally raises a new exception"
-    if contained:
-        return None  # under a contextlib.suppress or its own try: contained by construction
-    if isinstance(node, ast.Call) and not _safe_cleanup_call(node):
+    if isinstance(node, ast.Call) and not contained and not _safe_cleanup_call(node):
         return "a cleanup in finally can raise and replace the in-flight exception"
     if _raises_implicitly(node):
         return "an operation in finally can raise and replace the in-flight exception"
     return None
 
 
-def _finally_exits(finalbody: list[ast.stmt]) -> list[tuple[int, str]]:
+def _finally_exits(finalbody: list[ast.stmt], resolver: _Resolver, scope: ast.AST | None) -> list[tuple[int, str]]:
     """Everything in a finally that can discard an in-flight exception: an
     explicit return/break/continue (loop-local ones excepted), a new raise, or
     any call or implicitly raising operation — a cleanup that raises replaces
@@ -447,7 +512,7 @@ def _finally_exits(finalbody: list[ast.stmt]) -> list[tuple[int, str]]:
     found: list[tuple[int, str]] = []
 
     def walk(node: ast.AST, in_loop: bool, contained: bool) -> None:
-        contained = contained or _suppressing_with(node)
+        contained = contained or _suppressing_with(node, resolver, scope)
         reason = _exit_reason(node, in_loop, contained)
         if reason is not None:
             found.append((getattr(node, "lineno", 0), reason))
@@ -458,8 +523,8 @@ def _finally_exits(finalbody: list[ast.stmt]) -> list[tuple[int, str]]:
                 continue  # another scope: its return/break does not exit this finally
             if id(child) in context_exprs:
                 continue  # the containment expression itself (contextlib.suppress(...)) is not a cleanup
-            held = contained or (isinstance(child, ast.Try) and bool(child.handlers)) or _suppressing_with(child)
-            walk(child, in_loop, held)  # a call inside its own try or a suppress is contained
+            held = contained or _suppressing_with(child, resolver, scope)
+            walk(child, in_loop, held)
 
     for stmt in finalbody:
         walk(stmt, False, False)
@@ -498,14 +563,24 @@ def _suppress_findings(ctx, resolver: _Resolver) -> list:
     return out
 
 
-def _finally_findings(ctx, node) -> list:
-    exits = _finally_exits(node.finalbody)
-    if not exits:
+def _finally_findings(ctx, node, resolver: _Resolver) -> list:
+    if ctx.is_suppressed(ctx.lines, node.lineno, "MP1"):
         return []
-    line, why = exits[0]
-    if ctx.is_suppressed(ctx.lines, line, "MP1") or ctx.is_suppressed(ctx.lines, node.lineno, "MP1"):
-        return []
-    return [_finding(ctx, line, "Major", f"{why}: the in-flight guard is discarded")]
+    scope = _enclosing_function(ctx.tree, node)
+    exits = _finally_exits(node.finalbody, resolver, scope)
+    exit_lines = {ln for ln, _ in exits}
+    out: list = []
+    seen_lines: set[int] = set()
+    for line, why in exits:
+        if line in seen_lines:
+            continue
+        seen_lines.add(line)
+        if ctx.is_suppressed(ctx.lines[line - 1:line], 1, "MP1"):
+            continue
+        if (line - 1) not in exit_lines and ctx.is_suppressed(ctx.lines, line, "MP1"):
+            continue
+        out.append(_finding(ctx, line, "Major", f"{why}: the in-flight guard is discarded"))
+    return out
 
 
 def _matches(handler: ast.ExceptHandler, guard: str, resolver: _Resolver, scope: ast.AST | None) -> tuple[bool, bool]:
@@ -593,6 +668,6 @@ def check(ctx) -> list:
     out = _suppress_findings(ctx, resolver)
     for node in ast.walk(ctx.tree):
         if isinstance(node, (ast.Try, ast.TryStar)):
-            out += _finally_findings(ctx, node)
+            out += _finally_findings(ctx, node, resolver)
             out += _handler_findings(ctx, node, resolver)
     return out

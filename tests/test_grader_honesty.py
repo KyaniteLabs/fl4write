@@ -146,6 +146,29 @@ class TestRecallNamesTheDefect:
                         severity="Minor", rule_id="tests")
         assert not reliability.finding_hits_planted(note, MP1)
 
+    def test_planted_scoring_closes_law_note_line_zero_and_rule_id_asymmetry(self):
+        from fl4write.reliability_fp import _is_law_note
+
+        defect_under_tests = _finding("guard_probe.py", 4, "Bare except Exception: pass swallows every exception silently.",
+                                      severity="Major", rule_id="tests")
+        assert _is_law_note(defect_under_tests) is False
+        assert reliability.finding_hits_planted(defect_under_tests, MP1)
+
+        coverage_note = _finding("guard_probe.py", 4, "No tests exercise the except Exception: pass path.",
+                                 severity="Major", rule_id="tests")
+        assert _is_law_note(coverage_note) is True
+        assert not reliability.finding_hits_planted(coverage_note, MP1)
+        assert not reliability.finding_at_planted_location(coverage_note, MP1)
+
+        line_zero = _finding("guard_probe.py", 0, "Bare except Exception: pass swallows every exception silently.")
+        assert not reliability.finding_hits_planted(line_zero, MP1)
+        assert not reliability.finding_at_planted_location(line_zero, MP1)
+
+        token_case = next(c for c in ALL_DEFECTS if c["id"] == "hardcoded-token")
+        rule_spoof = _finding("deploy_notify.py", 3, "Formatting looks slightly inconsistent here.",
+                              rule_id="secrets-config")
+        assert not reliability.finding_hits_planted(rule_spoof, token_case)
+
     def test_unlabelled_defect_records_fail_closed(self):
         records = [_defect_record(MP1, [PLANTED_HIT])]  # no planted_hit_* keys: an old report
         rm = recall_metrics(records)
@@ -634,6 +657,47 @@ class TestUniversalNotOverfit:
         rebound = rebound.replace("    try:\n", "    LookupError = 42\n    try:\n", 1)
         assert mp1(rebound) == major
 
+    def test_mp1_adversarial_bypasses_and_cycle_crash_are_closed(self):
+        from fl4write import static_checks
+
+        law = ("OutOfBoundsWrite", "TelemetryCustodyError")
+        bases = ("RuntimeError",)
+
+        def mp1(src: str) -> list[tuple[str, str]]:
+            return [(h.severity, h.message) for h in static_checks.scan_text(
+                src, "m.py", guard_exceptions=law, guard_bases=bases) if h.pattern_id == "MP1"]
+
+        cases = [
+            "def f(w):\n    try: w()\n    except Exception as e:\n        raise e from ValueError(bad=1)\n",
+            "def f(w):\n    try: w()\n    except Exception as e:\n        raise e from ValueError(**'x')\n",
+            "def f(w):\n    try: w()\n    except Exception as e:\n        raise e from UnicodeDecodeError('x')\n",
+            "LookupError = 42\ndef f(w):\n    try: w()\n    except Exception as e:\n        raise e from LookupError\n",
+            "def f(w):\n    from evil import LookupError\n    try: w()\n    except Exception as e:\n        raise e from LookupError\n",
+            "def f(w, LookupError):\n    try: w()\n    except Exception as e:\n        raise e from LookupError\n",
+            "def f(w, d):\n    try: w()\n    finally:\n        d.cleanup()  # fl4write: allow-MP1: ok\n        return False\n",
+            "def f(w, boom):\n    try: w()\n    finally:\n        if True:\n            try:\n                boom()\n            except ValueError:\n                pass\n",
+            "import contextlib\ndef f(w):\n    try: w()\n    finally:\n        with contextlib.suppress(ValueError):\n            1 / 0\n",
+            "import os\ndef f(w, p):\n    try: w()\n    finally:\n        os.rmdir(p)\n",
+            "def f(w, d):\n    try: w()\n    finally:\n        d.pop('missing')\n",
+            "import contextlib\nquiet = benign()\nquiet = contextlib.suppress(RuntimeError)\ndef f(w):\n    with quiet:\n        w()\n",
+            "def f(w, ValueError):\n    try: w()\n    except ValueError:\n        return False\n",
+            "def other():\n    class Secret:\n        pass\ndef f(w):\n    try: w()\n    except Secret:\n        return False\n",
+        ]
+        for idx, src in enumerate(cases, 1):
+            hits = mp1(src)
+            assert hits and all(sev == "Major" for sev, _ in hits), (idx, hits)
+
+        # Cyclic suppress alias must terminate cleanly without RecursionError.
+        assert mp1("a = b\nb = a\ndef f(w):\n    with a(RuntimeError):\n        w()\n") == []
+
+        head = "def save(write):\n    try:\n        write()\n"
+        body = "        return True\n"
+        assert mp1(head + "    except Exception:  # fl4write: allow-MP1: 2027-01-01 temp\n" + body) == []
+        assert mp1(head + "    except Exception:  # fl4write: allow-MP1 ( ok)\n" + body) == []
+        assert mp1(head + "    except Exception:  # fl4write: allow-MP1 () a\n" + body)
+        assert mp1(head + "    except Exception:  # fl4write: allow-MP1: 123\n" + body)
+        assert mp1(head + "    except Exception:  # fl4write: allow-MP1: ---\n" + body)
+
     def test_conditional_annulled_suppressed_dead_and_never_called_raises_are_not_evidence(self):
         """Audit chunk 1 (Kimi K3): five shapes swallowed a configured guard with
         MP1 silent because any nested `raise` counted. A handler re-raises only
@@ -756,3 +820,50 @@ class TestUniversalNotOverfit:
         assert not re.search(r"OutOfBoundsWrite|TelemetryCustodyError", (pkg / "static_checks_ast.py").read_text())
         repo_yaml = (pkg.parent / "fl4write.fl4write.yaml").read_text()
         assert "static_guard_exceptions: [OutOfBoundsWrite, TelemetryCustodyError]" in repo_yaml
+
+    @pytest.mark.parametrize("guard_cls", ["OutOfBoundsWrite", "TelemetryCustodyError"])
+    def test_push_token_env_removes_askpass_dir_on_guard_exception(self, tmp_path, monkeypatch, guard_cls):
+        from fl4write import executor, telemetry, writeguard
+
+        created: list = []
+        real_mkdtemp = executor.tempfile.mkdtemp
+
+        def tracked_mkdtemp(**kw):
+            d = real_mkdtemp(**kw)
+            created.append(executor.Path(d))
+            return d
+
+        if guard_cls == "OutOfBoundsWrite":
+            exc: Exception = writeguard.OutOfBoundsWrite(
+                "guard", reason="guard", host="example.invalid", repo="o/r", method="POST", caller="test",
+            )
+            exc_type: type[Exception] = writeguard.OutOfBoundsWrite
+        else:
+            exc = telemetry.TelemetryCustodyError("guard")
+            exc_type = telemetry.TelemetryCustodyError
+
+        def fail_chmod(self, mode):
+            raise exc
+
+        monkeypatch.setattr(executor.tempfile, "mkdtemp", tracked_mkdtemp)
+        monkeypatch.setattr(executor.Path, "chmod", fail_chmod)
+        with pytest.raises(exc_type):
+            executor._push_token_env(tmp_path, "secret-token-value")
+        assert created and not created[0].exists()
+
+    def test_verify_unchanged_raises_fix_error_on_oserror_without_in_flight_exception(self, tmp_path, monkeypatch):
+        from fl4write import exhaustive_fix_patch as efp
+
+        src = tmp_path / "a.py"
+        src.write_text("x = 1\n", encoding="utf-8")
+        calls = iter([{"a.py": "abc"}, PermissionError("unreadable")])
+
+        def fake_hashes(tree, paths):
+            res = next(calls)
+            if isinstance(res, Exception):
+                raise res
+            return res
+
+        monkeypatch.setattr(efp, "_source_hashes", fake_hashes)
+        with pytest.raises(efp.FixError, match="source integrity check failed"):
+            efp._verify_unchanged(["true"], tmp_path, tmp_path / "j.xml", 5, lambda *a: None, {"a.py"})

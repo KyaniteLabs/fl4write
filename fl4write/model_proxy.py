@@ -237,6 +237,22 @@ class ModelProxy:
                 self.children.discard(child)
 
     @staticmethod
+    def _json_strict_equal(got, expected, *, allow_int_float: bool = False) -> bool:
+        if type(got) is not type(expected):
+            if allow_int_float and type(got) in (int, float) and type(expected) in (int, float):
+                return got == expected
+            return False
+        if isinstance(expected, dict):
+            return set(got) == set(expected) and all(
+                ModelProxy._json_strict_equal(got[k], v) for k, v in expected.items()
+            )
+        if isinstance(expected, list):
+            return len(got) == len(expected) and all(
+                ModelProxy._json_strict_equal(g, e) for g, e in zip(got, expected, strict=True)
+            )
+        return got == expected
+
+    @staticmethod
     def _matches_chat_payload(route, payload) -> bool:
         expected = {"model": route.model, "temperature": route.temperature,
                     "max_tokens": route.max_tokens}
@@ -258,10 +274,7 @@ class ModelProxy:
         return (isinstance(payload, dict)
                 and set(payload) == set(expected) | {"messages"}
                 and all(
-                    (payload[k] == v and (
-                        type(payload[k]) is type(v)
-                        or (k == "temperature" and type(payload[k]) in (int, float) and type(v) in (int, float))
-                    ))
+                    ModelProxy._json_strict_equal(payload[k], v, allow_int_float=(k == "temperature"))
                     for k, v in expected.items()
                 ))
 

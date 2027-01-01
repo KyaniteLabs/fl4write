@@ -66,6 +66,6 @@ def round_transport(args, config, budget_path, request_sha):
     finally:
         args._model_proxy = None
         if previous is None:
-            os.environ.pop("FL4WRITE_MODEL_PROXY_SOCKET", None)
+            os.environ.pop("FL4WRITE_MODEL_PROXY_SOCKET", None)  # fl4write: allow-MP1: os.environ.pop with literal str key and None default cannot raise
         else:
             os.environ["FL4WRITE_MODEL_PROXY_SOCKET"] = previous

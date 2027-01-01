@@ -22,6 +22,14 @@ ROOT = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "history"
 # large externally built corpora (tools/build-history-corpus.py) live outside the
 # repository; the repository pins their identity in tools/corpora/<source>.json
 EXTERNAL_ROOT = Path(os.environ.get("FL4WRITE_HISTORY_CORPUS_DIR", str(Path.home() / ".local" / "share" / "fl4write" / "corpora")))
+_DEFAULT_EXTERNAL_ROOT = EXTERNAL_ROOT
+
+
+def _external_root() -> Path:
+    """Resolve the external corpus root dynamically unless tests monkeypatched EXTERNAL_ROOT."""
+    if EXTERNAL_ROOT != _DEFAULT_EXTERNAL_ROOT:
+        return EXTERNAL_ROOT
+    return Path(os.environ.get("FL4WRITE_HISTORY_CORPUS_DIR", str(Path.home() / ".local" / "share" / "fl4write" / "corpora")))
 SCHEMA = "fl4write.reliability-corpus-history/v1"
 # A finding counts at the location bar when it sits within this many lines of a
 # line the fix changed (the fix often touches the statement above or below the
@@ -46,7 +54,7 @@ def _load() -> dict:
 
 
 def external_available(source: str) -> bool:
-    return (EXTERNAL_ROOT / source / "cases.json").exists()
+    return (_external_root() / source / "cases.json").exists()
 
 
 _PIN_DIR = Path(__file__).resolve().parent.parent / "tools" / "corpora"
@@ -165,10 +173,14 @@ def polyglot_cases() -> tuple[list[dict], list[dict]]:
     return before, after
 
 
-@lru_cache(maxsize=4)
 def external_cases(source: str) -> tuple[list[dict], list[dict]]:
     """An externally built corpus (e.g. SWE-bench) from FL4WRITE_HISTORY_CORPUS_DIR."""
-    root = EXTERNAL_ROOT / source
+    return _external_cases_at(source, _external_root())
+
+
+@lru_cache(maxsize=4)
+def _external_cases_at(source: str, base_root: Path) -> tuple[list[dict], list[dict]]:
+    root = base_root / source
     if not (root / "cases.json").exists():
         raise RuntimeError(f"external corpus {source!r} not built: {root}/cases.json "
                            f"(tools/build-history-corpus.py --source {source} --out {root.parent})")

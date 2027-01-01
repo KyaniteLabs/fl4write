@@ -136,7 +136,7 @@ CREDENTIAL_RE = re.compile(
     r"|\bxox[baprs]-[A-Za-z0-9-]{10,}\b"         # Slack tokens
     r"|\bsk_live_[0-9A-Za-z]{16,}\b"             # Stripe live keys
     r"|\bAIza[0-9A-Za-z_-]{35}\b"                # Google API keys
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|-----BEGIN\ [A-Z\ ]*PRIVATE\ KEY-----"
     r"|\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"  # RFC1918
     r"|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b",    # CGNAT (Tailscale)
     re.X)
@@ -281,7 +281,9 @@ def fetch(url: str, retries: int = 4) -> str:
             if exc.code in (429, 502, 503) and attempt < retries - 1:
                 time.sleep(15 * (attempt + 1))
                 continue
-            if exc.code in (301, 302, 303, 307, 308) and "huggingface.co" in url:
+            cur_host = urllib.parse.urlsplit(url).hostname or ""
+            is_hf = cur_host == "huggingface.co" or cur_host.endswith(".huggingface.co") or cur_host.endswith(".hf.co")
+            if exc.code in (301, 302, 303, 307, 308) and is_hf:
                 hop = urllib.parse.urljoin(url, exc.headers.get("Location", ""))
                 host = urllib.parse.urlparse(hop).hostname or ""
                 if hop.startswith("https://") and (host == "huggingface.co" or host.endswith(".huggingface.co") or host.endswith(".hf.co")):
@@ -292,17 +294,25 @@ def fetch(url: str, retries: int = 4) -> str:
 
 
 def apply_patch(path: str, before: str, sub_patch: str) -> str:
+    rel = Path(path)
+    if not path or rel.is_absolute() or ".." in rel.parts or "\x00" in path:
+        raise ValueError(f"unsafe patch path: {path!r}")
     with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
-        (root / path).parent.mkdir(parents=True, exist_ok=True)
-        (root / path).write_text(before)
+        root = Path(d).resolve()
+        target = (root / rel).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"patch path escapes scratch root: {path!r}") from exc
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(before)
         pf = root / "p.diff"
         pf.write_text(sub_patch)
         r = subprocess.run(["git", "init", "-q", "."], cwd=root, capture_output=True)
         r = subprocess.run(["git", "apply", "--whitespace=nowarn", "p.diff"], cwd=root, capture_output=True, text=True)
         if r.returncode != 0:
             raise ValueError(f"patch does not apply: {r.stderr.strip()[:80]}")
-        return (root / path).read_text()
+        return target.read_text()
 
 
 def build_case(spec: dict) -> tuple[dict | None, str | None]:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -19,8 +20,6 @@ from fl4write import analyzer_gates, comorbidity, config, reliability  # noqa: E
 from fl4write.diff_texts import _diff_path_texts  # noqa: E402
 from fl4write.models import Finding  # noqa: E402
 from fl4write.reliability_corpus_v3 import CLEAN_CASES_V3, DEFECT_CASES_V3  # noqa: E402
-from fl4write.telemetry import TelemetryCustodyError  # noqa: E402
-from fl4write.writeguard import OutOfBoundsWrite  # noqa: E402
 
 
 def _eval_config() -> config.RepoConfig:
@@ -206,10 +205,9 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
-    except (OutOfBoundsWrite, TelemetryCustodyError):
-        raise
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
+    except BaseException:  # fl4write: allow-MP1: unlinks temp file (OSError suppressed) then bare re-raise preserves guard identity
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
 
 

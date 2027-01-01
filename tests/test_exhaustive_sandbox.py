@@ -242,6 +242,26 @@ def test_green_suite_with_unresolved_cleanup_defers_without_certifying(tmp_path,
         ex._test(["pytest", "{junit}"], tmp_path, evidence, 30, isolation="docker", image=IMAGE)
 
 
+def test_docker_rm_oserror_never_masks_in_flight_guard(tmp_path, monkeypatch):
+    from fl4write.writeguard import OutOfBoundsWrite
+
+    evidence = tmp_path / "suite.xml"
+    guard = OutOfBoundsWrite("guard", reason="guard", host="example.invalid", repo="o/r", method="POST", caller="test")
+
+    def docker(argv, timeout, binary=False):
+        if argv[1:3] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, IMAGE + " 1\n", "")
+        if argv[1:3] == ["rm", "--force"]:
+            raise OSError("docker daemon gone")
+        if "wait" in argv:
+            raise guard
+        return subprocess.CompletedProcess(argv, 0, "container\n", "")
+
+    monkeypatch.setattr(sandbox, "_docker", docker)
+    with pytest.raises(OutOfBoundsWrite, match="guard"):
+        sandbox.run_isolated(["pytest", "{junit}"], tmp_path, evidence, 30, IMAGE)
+
+
 # ---- 2026-09-16 adversarial Arch-1: evidence frozen before host readback ------
 
 def test_embedded_supervisor_report_is_preferred_over_post_exit_readback(tmp_path, monkeypatch):

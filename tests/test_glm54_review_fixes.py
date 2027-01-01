@@ -323,6 +323,23 @@ def test_m4_minor_allow_comment_requires_reason_and_counts_suppressions(tmp_path
     assert sc["suppressed_by_pattern"] == {"MP9": 1}
 
 
+def test_mp9_catches_extended_home_username_and_history_credential_re_matches_pem() -> None:
+    import importlib.util
+
+    user_prefix = "si" + "mon"
+    ext_path = "/" + "Users/" + user_prefix + "extended/foo.py"
+    hits = [f for f in static_checks.scan_text(f"p = '{ext_path}'\n", "sample.py") if f.pattern_id == "MP9"]
+    assert any("home-path" in f.message for f in hits)
+
+    spec = importlib.util.spec_from_file_location("build_history_corpus_test", ROOT / "tools" / "build-history-corpus.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for kind in ("", "RSA ", "OPENSSH "):
+        header = "-----BEGIN " + kind + "PRIVATE KEY-----"
+        assert mod.CREDENTIAL_RE.search(header), header
+
+
 def test_m5_minor_ci_tools_constrained_and_sarif_always_uploaded() -> None:
     ci_tools = (ROOT / "constraints/ci-tools.txt").read_text(encoding="utf-8")
     for pkg in ("build==", "pip-audit==", "mutmut=="):

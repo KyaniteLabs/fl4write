@@ -4,12 +4,18 @@ motion, re-exported from ``fl4write.reliability``)."""
 from __future__ import annotations
 
 from collections import Counter
+import re
 
-from .analyzer_gates import _failure_claimed
+from .analyzer_gates import _COVERAGE_GAP_RE, _failure_claimed
 
 ACTIONABLE = ("Critical", "Major")
 
 _LAW_NOTE_RULES = ("tests", "testing-quality")
+_COVERAGE_ONLY_RE = re.compile(
+    _COVERAGE_GAP_RE.pattern
+    + r"|\b(?:not\s+(?:include|have|add|ship)\s+(?:any\s+)?tests?|add\s+(?:a\s+|an\s+|unit\s+|regression\s+)?tests?|"
+      r"no\s+assertion|test\s+coverage|ships?\s+with\s+no\s+test|no\s+test\s+ships)\b"
+)
 
 
 def _is_law_note(finding: dict) -> bool:
@@ -21,7 +27,8 @@ def _is_law_note(finding: dict) -> bool:
     and inflated the defect-error signal)."""
     if finding.get("rule_id") not in _LAW_NOTE_RULES:
         return False
-    return not _failure_claimed(finding.get("message", ""))
+    msg = str(finding.get("message", "")).lower()
+    return bool(_COVERAGE_ONLY_RE.search(msg)) and not _failure_claimed(msg)
 
 
 def _actionable_defect_claim(runs: list[dict]) -> bool:

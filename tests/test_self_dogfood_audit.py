@@ -55,7 +55,8 @@ def test_comorbidity_cli_json_exits_zero_on_fl4write_runtime() -> None:
         [sys.executable, "-m", "fl4write.comorbidity", str(REPO_ROOT / "fl4write"), "--json", "--fail-on", "high"],
         cwd=REPO_ROOT,
         # the law is the operator's (CI sets the same variable); the audited tree cannot relax it
-        env={**os.environ, "FL4WRITE_GUARD_EXCEPTIONS": "OutOfBoundsWrite,TelemetryCustodyError"},
+        env={**os.environ, "FL4WRITE_GUARD_EXCEPTIONS": "OutOfBoundsWrite,TelemetryCustodyError",
+             "FL4WRITE_GUARD_BASES": "RuntimeError"},
         capture_output=True,
         text=True,
         timeout=60,

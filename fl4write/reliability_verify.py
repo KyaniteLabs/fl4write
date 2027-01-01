@@ -42,6 +42,7 @@ isolation (FL4WRITE_TEST_IMAGE)."""
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -50,8 +51,10 @@ import tempfile
 from pathlib import Path
 
 TIMEOUT_S = 120
-_SANDBOX_MARKERS = ("File too large", "Errno 36", "Cannot allocate memory", "Errno 12",
-                    "Resource temporarily unavailable", "Errno 11", "BlockingIOError")
+_SANDBOX_MARKER_RE = re.compile(
+    r"File too large|Cannot allocate memory|Resource temporarily unavailable|BlockingIOError"
+    r"|\bErrno (?:11|12|36)\b"
+)
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
 _SEATBELT = """(version 1)
 (allow default)
@@ -78,18 +81,28 @@ print(" ".join(out))
 """
 
 
+def _escape_seatbelt_path(raw: str) -> str | None:
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        return None
+    return raw.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _sandbox_wrapper(scratch: Path, probe_path: Path) -> list[str] | None:
     """The prefix that puts a command under the OS sandbox, or None when the
     host has none: seatbelt on darwin, bubblewrap on Linux."""
     resolved = str(scratch.resolve())
     if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists():
+        esc_scratch = _escape_seatbelt_path(str(scratch))
+        esc_resolved = _escape_seatbelt_path(resolved)
+        if esc_scratch is None or esc_resolved is None:
+            return None
         profile = scratch / "sandbox.sb"
-        profile.write_text(_SEATBELT.format(scratch=scratch, scratch_resolved=resolved), encoding="utf-8")
+        profile.write_text(_SEATBELT.format(scratch=esc_scratch, scratch_resolved=esc_resolved), encoding="utf-8")
         return ["/usr/bin/sandbox-exec", "-f", str(profile)]
     bwrap = shutil.which("bwrap")
     if bwrap:
-        return [bwrap, "--unshare-net", "--new-session", "--ro-bind", "/", "/", "--bind", str(scratch), str(scratch),
-                "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--chdir", str(scratch)]
+        return [bwrap, "--unshare-net", "--new-session", "--ro-bind", "/", "/", "--tmpfs", "/tmp",
+                "--bind", str(scratch), str(scratch), "--dev", "/dev", "--proc", "/proc", "--chdir", str(scratch)]
     return None
 
 
@@ -133,6 +146,8 @@ def _scratch_target(root: Path, rel: str) -> Path | None:
         return None
     target = root.joinpath(*parts)
     try:
+        if not _inside(target, root):
+            return None
         target.parent.mkdir(parents=True, exist_ok=True)
         if not _inside(target, root):
             return None
@@ -172,7 +187,7 @@ def _from_junit(junit: Path, returncode: int, tail: str) -> dict:
             for kind in ("failure", "error"):
                 for node in tc.findall(kind):
                     text = (node.get("message") or "") + (node.text or "")
-                    if any(marker in text for marker in _SANDBOX_MARKERS):
+                    if _SANDBOX_MARKER_RE.search(text):
                         sandbox_hit = True
                     if kind == "failure":
                         failures += 1
@@ -207,7 +222,8 @@ def run_shipped_tests(files: dict[str, str], timeout: int = TIMEOUT_S, *, truste
         return None
     if trusted_root is None:
         return {"outcome": "skipped", "tests": len(tests), "reason": "no trusted root declared for test execution"}
-    if Path(trusted_root) == Path(Path(trusted_root).anchor):  # "/" (or a drive root): not a trust decision
+    resolved_root = Path(trusted_root).resolve()
+    if resolved_root == Path(resolved_root.anchor):  # "/" (or a drive root): not a trust decision
         return {"outcome": "skipped", "tests": len(tests), "reason": "the trusted root is the entire filesystem: refused"}
     if provenance is None or not _inside(provenance, Path(trusted_root)):
         return {"outcome": "skipped", "tests": len(tests),

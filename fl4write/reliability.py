@@ -54,7 +54,7 @@ import json
 import math
 import sys
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -551,10 +551,9 @@ def run_measurement(config: RepoConfig, runs: int = 5,
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp_path, target)
-        except (OutOfBoundsWrite, TelemetryCustodyError):
-            raise
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
+        except BaseException:  # fl4write: allow-MP1: unlinks temp file (OSError suppressed) then bare re-raise preserves guard identity
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
             raise
     return report
 

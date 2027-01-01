@@ -167,3 +167,20 @@ def test_exit_reaps_real_provider_process_without_waiting_for_http(monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("expected_kwargs, spoofed_kwargs", [
+    ({"enable_thinking": False}, {"enable_thinking": 0}),
+    ({"enable_thinking": True}, {"enable_thinking": 1}),
+    ({"budget": 0}, {"budget": 0.0}),
+    ({"flags": [False]}, {"flags": [0]}),
+])
+def test_proxy_rejects_nested_scalar_type_confusion_in_chat_template_kwargs(expected_kwargs, spoofed_kwargs):
+    route = _route().model_copy(update={"chat_template_kwargs": expected_kwargs})
+    ok_payload = {**_payload(route), "chat_template_kwargs": expected_kwargs}
+    bad_payload = {**_payload(route), "chat_template_kwargs": spoofed_kwargs}
+    assert ModelProxy._matches_chat_payload(route, ok_payload) is True
+    assert ModelProxy._matches_chat_payload(route, bad_payload) is False
+    int_temp = {**ok_payload, "temperature": 0}
+    float_route = route.model_copy(update={"temperature": 0.0})
+    assert ModelProxy._matches_chat_payload(float_route, int_temp) is True

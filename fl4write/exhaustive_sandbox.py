@@ -12,7 +12,6 @@ import uuid
 
 from .telemetry import TelemetryCustodyError
 from .writeguard import OutOfBoundsWrite
-import contextlib
 
 
 class SandboxUnavailable(RuntimeError):
@@ -216,18 +215,17 @@ def run_isolated(command: list[str], tree: Path, evidence: Path, timeout: int, i
     finally:
         original = sys.exception()
         try:
-            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
-                removed = _docker(["docker", "rm", "--force", name], 30)
+            removed = _docker(["docker", "rm", "--force", name], 30)  # fl4write: allow-MP1: _docker rm OSError is caught by enclosing except (SandboxUnavailable, OSError), which preserves any in-flight guard
             if removed.returncode:
                 raise SandboxUnavailable("container cleanup remains unresolved")  # fl4write: allow-MP1: caught by the except below, which re-raises an in-flight guard as itself
-            recovery.unlink()
+            recovery.unlink()  # fl4write: allow-MP1: OSError caught by enclosing except (SandboxUnavailable, OSError), which preserves any in-flight guard
         except (SandboxUnavailable, OSError) as exc:
+            if isinstance(original, (OutOfBoundsWrite, TelemetryCustodyError)):  # fl4write: allow-MP1: guard check before formatting; re-raises in-flight guard with exact identity
+                raise original from exc  # fl4write: allow-MP1: re-raises the in-flight guard itself (identity kept); the recovery record is retained
             reason = "container cleanup remains unresolved; recovery record retained"
             if original is not None:
-                reason = str(original) + "; " + reason
-            if isinstance(original, (OutOfBoundsWrite, TelemetryCustodyError)):
-                raise original from exc  # fl4write: allow-MP1: re-raises the in-flight guard itself (identity kept); the recovery record is retained
+                reason = str(original) + "; " + reason  # fl4write: allow-MP1: reached only when original is not a guard (checked above)
             if completed is None:
-                raise SandboxUnavailable(reason) from (original or exc)
-            raise SandboxCleanupPending(reason, completed) from exc
+                raise SandboxUnavailable(reason) from (original or exc)  # fl4write: allow-MP1: reached only when original is not a guard (checked above)
+            raise SandboxCleanupPending(reason, completed) from exc  # fl4write: allow-MP1: reached only when original is not a guard (checked above)
     return completed

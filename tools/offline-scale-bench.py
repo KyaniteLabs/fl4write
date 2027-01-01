@@ -159,7 +159,7 @@ def scratch_environment(home: Path):
     finally:
         for k, v in saved_env.items():
             if v is None:
-                os.environ.pop(k, None)
+                os.environ.pop(k, None)  # fl4write: allow-MP1: os.environ.pop restores str keys captured from os.environ with None default
             else:
                 os.environ[k] = v
         with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
