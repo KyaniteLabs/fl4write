@@ -42,7 +42,9 @@ the reason must contain a letter) — string content never waives.
 
 Documented boundary — visible, never silent: a helper that re-raises, a
 saved alias raised later, a cleanup-then-raise, a loop or branch around the
-raise. Each is reported as unproved and may be waived with a reason; the
+raise, a call inside a nested try in a finally (its handlers may not catch
+what it raises), an explicit non-None cause (computing it can replace the
+guard). Each is reported as unproved and may be waived with a reason; the
 waiver count is reported separately from proved propagation.
 """
 from __future__ import annotations
