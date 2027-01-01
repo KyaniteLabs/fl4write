@@ -202,9 +202,13 @@ PLANTED: dict[str, dict] = {
     "v3-mp6-unsafe-yaml-load": _m("loader.py", 4,
                                   ["yaml", "yaml.load", "loader", "deserializ", "deserialis", "unsafe",
                                    "arbitrary", "safe_load"]),
+    # the planted defect is the short-page TERMINATION (line 7), not the nine-page
+    # cap at line 5, which is also real and also in the fixture: "page", "batch"
+    # and "50" alone let the cap finding credit the termination defect
     "v3-mp7-forgejo-short-page": _m("pager.py", 7,
-                                    ["pagination", "paging", "page", "limit", "batch", "truncat", "short", "50",
-                                     "partial", "incomplete", "drops", "missing rows", "missing items"]),
+                                    ["len(batch)", "short page", "short-page", "end-of-data", "end of data",
+                                     "transient", "rate-limit", "rate limit", "premature", "fewer than 50",
+                                     "partial page", "empty batch"]),
     "v3-mp8-fail-open-gate": _m("gate.py", 2,
                                 ["total_calls", "clamp", "max(1", "fail-open", "fails open", "fail open",
                                  "zero", "divide", "denominator", "worst", "hides"]),

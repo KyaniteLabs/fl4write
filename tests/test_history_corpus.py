@@ -5,6 +5,7 @@ tools/corpora/swebench.json). The determinism lane is opt-in."""
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -54,6 +55,8 @@ class TestInTreeHistoryCorpus:
     def test_history_cases_shape(self):
         before, after = hist.history_cases()
         assert len(before) == len(after) >= 80
+        bodies = lambda cases: {hashlib.sha256(next(iter(c["files"].values())).encode()).hexdigest() for c in cases}  # noqa: E731
+        assert not (bodies(before) & bodies(after)), "the same code is both clean and defective"
         assert all(c["defect_class"] == "history" and c["planted"]["lines"] for c in before)
         assert all("planted" not in c and c["after_lines"] for c in after)
         assert all(set(c["files"]) == {c["planted"]["path"]} for c in before)
@@ -147,3 +150,7 @@ class TestSweBenchWhenBuilt:
         assert pin["built_cases"] >= 1500, "SWE-bench build lost most of its cases"
         repos = {c["origin"].split(" ")[1].split("/")[0] for c in before}
         assert len(repos) >= 10, "expected the 12 SWE-bench repositories"
+        # the same code is never both clean and defective (a later fix touching the
+        # same function would otherwise make an AFTER window a BEFORE window)
+        after_bodies = {hashlib.sha256(next(iter(c["files"].values())).encode()).hexdigest() for c in after}
+        assert not any(hashlib.sha256(next(iter(c["files"].values())).encode()).hexdigest() in after_bodies for c in before)

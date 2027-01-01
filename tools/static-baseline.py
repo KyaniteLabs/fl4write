@@ -6,9 +6,11 @@ ruff) catch on real fixes, and how often do they fire on the fixed code?
   python3 tools/static-baseline.py --corpus history            # this repo's fixes
   python3 tools/static-baseline.py --corpus swebench --ruff    # 2k+ real fixes, plus ruff
 
-Two bars per catch: at the fix's lines, and at the fix's lines AND naming the
-mechanism (>= 2 of the issue title's content words) — the second separates a
-catch from a lint hit on the changed line for an unrelated reason.
+Three bars per catch: at the fix's lines (an upper bound); AND the same rule
+does not fire on the fixed lines after the fix (fix-consistent, word-free);
+AND the finding names the mechanism (>= 2 of the issue title's content words,
+a lower bound — lint vocabulary rarely matches an issue title). The per-rule
+table splits every hit into fix-consistent vs persists-after.
 
 Bars: a BEFORE case is caught when an actionable finding (Critical/Major, not a
 coverage request) sits within ±2 lines of a line the fix changed. Whole-file
@@ -88,6 +90,13 @@ def main(argv: list[str] | None = None) -> int:
     cfg = eval_config()
     before, after = history_cases() if args.corpus == "history" else external_cases("swebench")
     tools: dict[str, list[set[str]]] = {t: [set(), set(), set()] for t in ("static", "ruff", "union")}
+    after_rows: dict[str, list[dict]] = {}
+    for case in after:  # the fixed windows' rows, for the fix-consistency bar
+        _, diff = build_case_diff(case)
+        path = next(iter(case["files"]))
+        after_rows[case["id"].rsplit("-", 1)[0]] = (
+            _rows(comorbidity.scan_diff(diff, cfg))
+            + (ruff_rows(path, case["files"][path]) if args.ruff else []))
     fp_noise: dict[str, int] = collections.Counter()
     fp_recurrence: dict[str, int] = collections.Counter()
     rule_hits: collections.Counter = collections.Counter()
@@ -109,6 +118,19 @@ def main(argv: list[str] | None = None) -> int:
             # coincidence, not a catch
             if [r for r in hit if finding_hits_planted(r, case)]:
                 tools[name][1].add(case["id"])
+            # the fix-consistency bar (word-free): the same rule fires at the fix's
+            # lines BEFORE and does not fire on the fixed lines AFTER — the rule
+            # flagged the thing the fix changed. A hit that persists after the fix
+            # was a coincidence on the changed line.
+            fixed = case["id"].rsplit("-", 1)[0]
+            if fixed in after_rows:
+                a_case = next(c for c in after if c["id"].rsplit("-", 1)[0] == fixed)
+                for r in hit:
+                    persists = any(x["rule_id"] == r["rule_id"] and min(abs(int(x["line"]) - a) for a in a_case["after_lines"]) <= 2
+                                   for x in after_rows[fixed])
+                    rule_hits[(name, r["rule_id"], "fix-consistent" if not persists else "persists-after")] += 1
+                    if not persists:
+                        tools[name][2].add(case["id"])
         parts = case["origin"].split(" ")
         repo = parts[1].split("/")[0] if len(parts) > 3 else "fl4write"
         caught = bool(case["id"] in tools["union"][0])
@@ -142,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
         km = len(tools[name][1])
         print(line(f"{name}: ...and names the mechanism", km, n))
         out["rows"][f"{name}_recall_mechanism"] = {"k": km, "n": n, "wilson95": wilson(km, n)}
+        kf = len(tools[name][2])
+        print(line(f"{name}: ...and the rule stops firing after the fix", kf, n))
+        out["rows"][f"{name}_recall_fix_consistent"] = {"k": kf, "n": n, "wilson95": wilson(kf, n)}
         print(line(f"{name}: fires on fixed code (noise)", fp_noise[name], m))
         out["rows"][f"{name}_fp_noise"] = {"k": fp_noise[name], "n": m, "wilson95": wilson(fp_noise[name], m)}
         print(line(f"{name}: flags the fix itself (recurrence)", fp_recurrence[name], m))
@@ -156,8 +181,14 @@ def main(argv: list[str] | None = None) -> int:
         print(line("  SWE-bench Verified subset", verified[0], verified[1]))
         out["verified"] = {"k": verified[0], "n": verified[1]}
     if rule_hits:
-        print("  rules that produced the catches:", dict(rule_hits.most_common(12)))
-        out["rule_hits"] = {f"{t}:{r}": c for (t, r), c in rule_hits.items()}
+        per_rule: dict[str, dict[str, int]] = collections.defaultdict(lambda: collections.Counter())
+        for key, c in rule_hits.items():
+            tool, rule, verdict = (list(key) + ["hit"])[:3]
+            per_rule[f"{tool}:{rule}"][verdict] += c
+        print("  per rule (before hits at the fix's lines / fix-consistent / persists after the fix):")
+        for rk, cnt in sorted(per_rule.items(), key=lambda kv: -sum(kv[1].values())):
+            print(f"    {rk:28s} {dict(cnt)}")
+        out["per_rule"] = {rk: dict(c) for rk, c in per_rule.items()}
     if args.out:
         args.out.write_text(json.dumps(out, indent=1, sort_keys=True))
     return 0

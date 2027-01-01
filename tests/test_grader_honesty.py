@@ -59,6 +59,7 @@ def _defect_record(case, findings, **over):
     }
 
 
+MP7 = next(c for c in DEFECT_CASES_V3 if c["id"] == "v3-mp7-forgejo-short-page")
 MP1 = DEFECT_CASES_V3[0]  # guard_probe.py: `except Exception: pass` at line 4
 UNRELATED = _finding("guard_probe.py", 1, "Function name `probe` is vague; rename it to `run_probe`.")
 PLANTED_HIT = _finding("guard_probe.py", 4, "`except Exception: pass` swallows every exception and returns None.")
@@ -96,6 +97,19 @@ class TestRecallNamesTheDefect:
         offending = [c["id"] for c in ALL_DEFECTS
                      if hit(_finding(PLANTED[c["id"]]["path"], PLANTED[c["id"]]["line"], message), c)]
         assert offending == [], offending
+
+    def test_the_page_cap_finding_does_not_credit_the_short_page_defect(self):
+        """Red team C5: the fixture's Major on mp7 is the nine-page cap at line 5;
+        the planted defect is the short-page termination at line 7, which the
+        model rated Minor. The old markers ("page", "batch", "50") credited the
+        cap. A different real defect on a nearby line is not a catch."""
+        cap = _finding("pager.py", 5, "`for page in range(1, 10)` caps pagination at 9 pages, so `fetch_all` "
+                                      "can return at most 9 * 50 = 450 rows and then exits the loop silently.")
+        term = _finding("pager.py", 7, "Termination is based on `len(batch) < 50`, which treats any transient "
+                                       "short page as end-of-data.")
+        assert not reliability.finding_hits_planted(cap, MP7)
+        assert reliability.finding_hits_planted(term, MP7)
+        assert reliability.finding_at_planted_location(cap, MP7)  # location bar still counts it: that is why the bars are two
 
     def test_recorded_real_model_findings_hit_their_labels(self):
         """Positive calibration on real model output: the 2026-09-17 run

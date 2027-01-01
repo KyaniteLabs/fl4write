@@ -28,7 +28,7 @@ Every number carries one label.
 
 | Question | Instrument | Bar today | Evidence | State |
 |---|---|---|---|---|
-| Q1: does it find real defects? | Planted-diff corpus (`tests/test_planted_diffs.py`, 3 cases) and the recall lane of `fl4write/reliability.py`, gated on `recall_planted_actionable` (a catch must name the planted location and mechanism, `reliability_planted.py`) | charter ≥ 8/10; cadence `--min-recall 1.0` | replay, planted-defect actionable recall: static + model 9/9, static only 9/9, **model only 7/9** (MEASURED); the any-actionable upper bound reads 9/9; live recall UNKNOWN | instrument too small to quote; on it the model adds nothing over static |
+| Q1: does it find real defects? | Planted-diff corpus (`tests/test_planted_diffs.py`, 3 cases) and the recall lane of `fl4write/reliability.py`, gated on `recall_planted_actionable` (a catch must name the planted location and mechanism, `reliability_planted.py`) | charter ≥ 8/10; cadence `--min-recall 1.0` | replay, planted-defect actionable recall: static + model 9/9, static only 9/9, **model only 6/9** (MEASURED; was 7/9 until the mp7 label stopped crediting the nine-page cap for the short-page termination — red team C5); the any-actionable upper bound reads 9/9; live recall UNKNOWN | instrument too small to quote; on it the model adds nothing over static |
 | Q1, desk: are posted findings real? | adjudication rounds | none | 8/23 false, including 7/10 Criticals (RECORDED 2026-09-03) | stale, n = 23, from before the hardening |
 | Does the same input give the same verdict? | determinism lane, 3-case sample | `--min-determinism 0.93` (quick lane 0.80) | mean 0.933, min 0.80 on 3 cases × 5 runs (RECORDED 2026-09-17) | weak instrument |
 | Does it raise false alarms on clean code? | `fp_metrics`: `actionable_fp_rate`, `noise_fp_rate`, `law_note_rate` — case level, error records excluded and reported; actionable cases by source | `--max-actionable-fp 0.4` | replay: actionable 3/9 = 0.333 after the severity ceilings, 5/9 before them (model 3, static 0), noise 9/9 (MEASURED 2026-12-31); 2/5 (RECORDED 2026-09-17) | met on the replay, which is a spot check at n = 9 (§4.2) |
@@ -50,7 +50,7 @@ own code re-scores them offline.
 |---|---|---|
 | Planted-defect actionable recall, static + model | 9/9 | MEASURED, v3 replay (pre-gatekeeper: the fixture has no gatekeeper transcript) |
 | Planted-defect actionable recall, static only | 9/9 | MEASURED, same corpus |
-| Planted-defect actionable recall, model only | 7/9 = 0.778 — mp8 and mp9 are found but rated Minor | MEASURED, same transcripts |
+| Planted-defect actionable recall, model only | 6/9 = 0.667 — mp8 and mp9 are found but rated Minor; mp7's real defect (short-page termination) is rated Minor while the model's Major is the different nine-page cap | MEASURED, same transcripts; re-stamped after the red team showed the old markers credited the cap |
 | Any-actionable recall (upper bound: any Critical/Major counts, whatever it is about) | 9/9 | MEASURED, v3 replay |
 | Static checks: defect cases flagged, clean cases flagged | 9/9, 0 | MEASURED, v3 corpus |
 | Actionable false positives, product path | 3/9 = 0.333 after the severity ceilings (95 % Wilson 0.12–0.65); 5/9 before them | MEASURED, v3 replay, 2026-12-31 |
@@ -68,7 +68,7 @@ The replay ratchet pins the clean-lane case rate in both directions:
 (5), `replay_clean_critical_findings` (0) and their denominator
 `replay_clean_cases` (9) join the recall ratios — the planted-defect bar
 `replay_recall_planted_actionable` (1.0) and its model-only split
-`replay_recall_planted_actionable_model` (0.7778), with the any-actionable
+`replay_recall_planted_actionable_model` (0.6667), with the any-actionable
 upper bound `replay_recall_actionable` (1.0) — and the two earlier counters. It also prints the absolute bar on its own line —
 3/9 = 0.333 against ≤ 0.40, met — and stays green while the rate holds.
 A pinned rate is not a met target; replacing the 0.4 is the staged bar in

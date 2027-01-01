@@ -1,24 +1,25 @@
 {
  "builder": "tools/build-history-corpus.py --source swebench",
- "built_cases": 2007,
+ "built_cases": 1944,
  "by_repo": {
   "astropy/astropy": 76,
-  "django/django": 810,
-  "matplotlib/matplotlib": 143,
-  "mwaskom/seaborn": 18,
+  "django/django": 772,
+  "matplotlib/matplotlib": 138,
+  "mwaskom/seaborn": 16,
   "pallets/flask": 9,
-  "psf/requests": 43,
+  "psf/requests": 42,
   "pydata/xarray": 87,
   "pylint-dev/pylint": 51,
-  "pytest-dev/pytest": 108,
-  "scikit-learn/scikit-learn": 181,
-  "sphinx-doc/sphinx": 163,
-  "sympy/sympy": 318
+  "pytest-dev/pytest": 105,
+  "scikit-learn/scikit-learn": 177,
+  "sphinx-doc/sphinx": 158,
+  "sympy/sympy": 313
  },
- "digest": "2a55b800ee70ac301f5b733770c15fa51df2eb73f78e0aef26d0ad25bc7e144a",
+ "digest": "d5340259580c5fd42b06ad6d468207c7f425ab18719e99688076f6d8d331e2c9",
  "excluded": {
   "FileNotFoundError": 1,
   "IndentationError": 89,
+  "after body is a before body (same code labelled clean and defective)": 63,
   "fetch HTTPError": 12,
   "too large (>160 changed lines)": 184,
   "window unchanged": 1
@@ -31,5 +32,5 @@
   "rows_via": "datasets-server.huggingface.co/rows (length=100 pages)",
   "split": "test"
  },
- "verified_in_built": 473
+ "verified_in_built": 456
 }

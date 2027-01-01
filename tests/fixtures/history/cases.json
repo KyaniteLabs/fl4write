@@ -2559,35 +2559,6 @@
    ],
    "verified": false
   },
-  "hist-acb05a76ce": {
-   "after_lines": [
-    27
-   ],
-   "after_window": [
-    22,
-    59
-   ],
-   "before_lines": [
-    27
-   ],
-   "before_window": [
-    22,
-    59
-   ],
-   "fix": "acb05a76ced7da2ca2fd9c2c7ca922e7cc30c052",
-   "id": "hist-acb05a76ce",
-   "mechanism_words": [
-    "children",
-    "isolated",
-    "orphaned"
-   ],
-   "path": "fl4write/exhaustive_sandbox.py",
-   "repo": "",
-   "tests": [
-    "tests/test_exhaustive_sandbox.py"
-   ],
-   "verified": false
-  },
   "hist-afb609ccb5": {
    "after_lines": [
     35,
@@ -3013,57 +2984,6 @@
     "repository"
    ],
    "path": "fl4write/exhaustive_publication.py",
-   "repo": "",
-   "tests": [
-    "tests/test_exhaustive.py"
-   ],
-   "verified": false
-  },
-  "hist-ca2003a630": {
-   "after_lines": [
-    11,
-    12,
-    13,
-    14,
-    15,
-    16,
-    18,
-    22,
-    26,
-    35,
-    36,
-    37,
-    43
-   ],
-   "after_window": [
-    571,
-    624
-   ],
-   "before_lines": [
-    10,
-    12,
-    16,
-    20,
-    29,
-    30,
-    31,
-    37
-   ],
-   "before_window": [
-    571,
-    618
-   ],
-   "fix": "ca2003a6308213964cecc574901c4c429f7d1e94",
-   "id": "hist-ca2003a630",
-   "mechanism_words": [
-    "accept",
-    "evidence",
-    "exhaustive",
-    "junit",
-    "local",
-    "namespaced"
-   ],
-   "path": "fl4write/exhaustive.py",
    "repo": "",
    "tests": [
     "tests/test_exhaustive.py"
@@ -4318,55 +4238,6 @@
    ],
    "verified": false
   },
-  "hist-f9034e3e34": {
-   "after_lines": [
-    22,
-    26,
-    27,
-    28,
-    29,
-    36,
-    37,
-    38,
-    39,
-    40,
-    41,
-    42
-   ],
-   "after_window": [
-    97,
-    149
-   ],
-   "before_lines": [
-    21,
-    24,
-    30
-   ],
-   "before_window": [
-    97,
-    137
-   ],
-   "fix": "f9034e3e34f0d4781a5a09531487f7e894caec28",
-   "id": "hist-f9034e3e34",
-   "mechanism_words": [
-    "bundle",
-    "compare",
-    "defers",
-    "directories",
-    "empty",
-    "evidence",
-    "legacy",
-    "report",
-    "sandbox"
-   ],
-   "path": "fl4write/exhaustive_evidence.py",
-   "repo": "",
-   "tests": [
-    "tests/test_exhaustive_repair.py",
-    "tests/test_exhaustive_sandbox.py"
-   ],
-   "verified": false
-  },
   "hist-fef78d9245": {
    "after_lines": [
     24
@@ -4596,7 +4467,7 @@
    "verified": false
   }
  },
- "digest": "14b0c27493f3f85cbc1fc38bddda2c3012cd18dca18e9dc762f56ca70517793d",
+ "digest": "fa590ad1bdacceecd41c0e79c965bbed33cceba62dcce647cdc780440a5633ba",
  "excluded": [
   {
    "id": "1725e4d6b9c18bff2647fb3704974a5986a23559",
@@ -4857,6 +4728,18 @@
   {
    "id": "hist-75d7a6f556",
    "reason": "changed lines outside window"
+  },
+  {
+   "id": "hist-f9034e3e34",
+   "reason": "after body is a before body (same code labelled clean and defective)"
+  },
+  {
+   "id": "hist-ca2003a630",
+   "reason": "after body is a before body (same code labelled clean and defective)"
+  },
+  {
+   "id": "hist-acb05a76ce",
+   "reason": "after body is a before body (same code labelled clean and defective)"
   }
  ],
  "schema": "fl4write.reliability-corpus-history/v1",

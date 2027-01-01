@@ -332,6 +332,18 @@ def main(argv: list[str] | None = None) -> int:
             (d / "after.py.txt").write_text(case.pop("after_text"))
             case["tests"] = spec["tests"]
             cases[case["id"]] = case
+    # the same code must never be both clean and defective: an AFTER window whose
+    # body is some case's BEFORE window (a later fix touched the same function)
+    # is dropped — a finding there would be a false positive for one case and a
+    # true positive for another (red team, history benchmark)
+    before_bodies = {hashlib.sha256((out / cid / "before.py.txt").read_bytes()).hexdigest() for cid in cases}
+    crossed = [cid for cid in cases
+               if hashlib.sha256((out / cid / "after.py.txt").read_bytes()).hexdigest() in before_bodies]
+    for cid in crossed:
+        excluded.append((cid, "after body is a before body (same code labelled clean and defective)"))
+        cases.pop(cid)
+        import shutil
+        shutil.rmtree(out / cid)
     body = {k: {kk: vv for kk, vv in v.items()} for k, v in cases.items()}
     digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
     json.dump({"schema": "fl4write.reliability-corpus-history/v1", "source": args.source, "digest": digest,
