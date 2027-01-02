@@ -56,53 +56,70 @@ def test_real_dataset_manifest_pins_hashes_and_provenance():
     ]
 
 
-def test_real_dataset_meets_strata_caps_and_chronological_split():
+def _count_strata(rows: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {
+        "rows": len(rows), "calibration": 0, "held_out": 0, "linked": 0,
+        "prose_only": 0, "with_acceptance_criteria": 0, "body_empty_or_le80": 0,
+        "multi_pr_pairs": 0, "multi_pr_groups": 0,
+    }
+    groups: set[str] = set()
+    for row in rows:
+        counts[row["split"]] += 1
+        if row["request_source"] == "linked":
+            counts["linked"] += 1
+        counts["with_acceptance_criteria" if row.get("checklist") else "prose_only"] += 1
+        if len((row.get("pr_body") or "").strip()) <= 80:
+            counts["body_empty_or_le80"] += 1
+        if row.get("multi_pr"):
+            counts["multi_pr_pairs"] += 1
+            groups.add(row["multi_pr"]["group"])
+    counts["multi_pr_groups"] = len(groups)
+    return counts
+
+
+def test_real_dataset_meets_strata_and_chronological_split():
     _, rows, manifest = _load()
     counts = manifest["counts"]
-    cal = [row for row in rows if row["split"] == "calibration"]
-    held_out = [row for row in rows if row["split"] == "held_out"]
-    linked = [row for row in rows if row["request_source"] == "linked"]
-    prose_only = [row for row in rows if not row.get("checklist")]
-    with_ac = [row for row in rows if row.get("checklist")]
-    short_or_empty = [row for row in rows if len((row.get("pr_body") or "").strip()) <= 80]
-    multi_rows = [row for row in rows if row.get("multi_pr")]
-    groups = {row["multi_pr"]["group"] for row in multi_rows}
+    actual = _count_strata(rows)
+    minimums = {
+        "rows": 60, "calibration": 30, "held_out": 30, "linked": 5, "prose_only": 50,
+        "with_acceptance_criteria": 6, "body_empty_or_le80": 4, "multi_pr_groups": 5, "multi_pr_pairs": 12,
+    }
+    for key, floor in minimums.items():
+        assert actual[key] >= floor, (key, actual[key], floor)
+        assert counts[key] == actual[key], (key, counts[key], actual[key])
+    cal_max = max(row["merged_at"] for row in rows if row["split"] == "calibration")
+    ho_min = min(row["merged_at"] for row in rows if row["split"] == "held_out")
+    assert cal_max <= ho_min
 
-    assert len(rows) >= 60 and counts["rows"] == len(rows)
-    assert len(cal) >= 30 and counts["calibration"] == len(cal)
-    assert len(held_out) >= 30 and counts["held_out"] == len(held_out)
-    assert len(linked) >= 5 and counts["linked"] == len(linked)
-    assert len(prose_only) >= 50 and counts["prose_only"] == len(prose_only)
-    assert len(with_ac) >= 6 and counts["with_acceptance_criteria"] == len(with_ac)
-    assert len(short_or_empty) >= 4 and counts["body_empty_or_le80"] == len(short_or_empty)
-    assert len(groups) >= 5 and counts["multi_pr_groups"] == len(groups)
-    assert len(multi_rows) >= 12 and counts["multi_pr_pairs"] == len(multi_rows)
-    assert max(row["merged_at"] for row in cal) <= min(row["merged_at"] for row in held_out)
 
+def _check_row_and_reqs(row: dict[str, Any], required_keys: set[str]) -> None:
+    require_row(row)
+    assert set(row) >= required_keys
+    assert row["adjudicated"] is True and row["synthetic"] is False
+    for field in ("request_text", "pr_title", "pr_body"):
+        assert len(row[field] or "") <= 2000
+    seen_paths = {entry["path"] for entry in row["diff_summary"]}
+    for path in row["scope_creep_label"]:
+        assert path in seen_paths, (row["id"], path)
+    haystack = row["request_text"] or f"{row['pr_title']}\n{row['pr_body']}"
+    for req in row["requirements"]:
+        assert set(req) == {"id", "quote", "weight", "label"}
+        assert req["label"] in VALID_LABELS and len(req["quote"]) <= 240
+        if req["label"] == "not_claimed":
+            assert row["multi_pr"] is not None, (row["id"], req["id"])
+        assert req["quote"] in haystack, (row["id"], req["id"])
+
+
+def test_real_dataset_row_shapes_and_caps():
+    _, rows, _ = _load()
     required_keys = {
         "id", "split", "request_source", "request_text", "pr_title", "pr_body",
         "diff_summary", "diff", "requirements", "scope_creep_label", "multi_pr",
         "labelers", "adjudicated", "labeled_at",
     }
     for row in rows:
-        require_row(row)
-        assert set(row) >= required_keys
-        assert row["adjudicated"] is True
-        assert row["synthetic"] is False
-        assert len(row["request_text"] or "") <= 2000
-        assert len(row["pr_title"] or "") <= 2000
-        assert len(row["pr_body"] or "") <= 2000
-        seen_paths = {entry["path"] for entry in row["diff_summary"]}
-        for path in row["scope_creep_label"]:
-            assert path in seen_paths, (row["id"], path)
-        for req in row["requirements"]:
-            assert set(req) == {"id", "quote", "weight", "label"}
-            assert req["label"] in VALID_LABELS
-            assert len(req["quote"]) <= 240
-            if req["label"] == "not_claimed":
-                assert row["multi_pr"] is not None, (row["id"], req["id"])
-            haystack = row["request_text"] or f"{row['pr_title']}\n{row['pr_body']}"
-            assert req["quote"] in haystack, (row["id"], req["id"])
+        _check_row_and_reqs(row, required_keys)
 
 
 def test_real_dataset_is_sanitized():
