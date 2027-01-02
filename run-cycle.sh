@@ -186,15 +186,23 @@ if [ -z "${FL4WRITE_FORGEJO_API_BASE:-}" ]; then
     echo "$(date -Iseconds) WARN: FL4WRITE_FORGEJO_API_BASE empty after extraction — the Forgejo configs' api_base placeholder fails load-loud and those repos alert-fallback this cycle (export it in ~/.bashrc on the runner host)" >> "$LOG"
 fi
 
-# pool: nproc once; the env override is CAPPED, never bypassed (Sol#11)
+# Bound the host ceiling by available CPUs and the supported worker range.
 NPROC=$(nproc 2>/dev/null || echo 4)
-POOL_REQ=${FL4WRITE_POOL:-4}
-[[ "$POOL_REQ" =~ ^[0-9]+$ ]] || POOL_REQ=4
-POOL_REQ=$((10#$POOL_REQ))  # MECE round-3 (luna F3-003): 08 is invalid octal in $(( ))
-POOL=$(( POOL_REQ < NPROC ? (POOL_REQ < 4 ? POOL_REQ : 4) : (NPROC < 4 ? NPROC : 4) ))
-# MECE round-1 (glm F1-2): FL4WRITE_POOL=0 validated as numeric but made
-# xargs -P 0 run UNLIMITED workers — floor the pool at 1
-[ "$POOL" -lt 1 ] && POOL=1
+HOST_MAX_POOL=${FL4WRITE_MAX_POOL:-4}
+[[ "$HOST_MAX_POOL" =~ ^[0-9]+$ ]] || HOST_MAX_POOL=4
+HOST_MAX_POOL=$((10#$HOST_MAX_POOL))
+[ "$HOST_MAX_POOL" -lt 1 ] && HOST_MAX_POOL=1
+[ "$HOST_MAX_POOL" -gt 8 ] && HOST_MAX_POOL=8
+[ "$HOST_MAX_POOL" -gt "$NPROC" ] && HOST_MAX_POOL=$NPROC
+[ "$HOST_MAX_POOL" -lt 1 ] && HOST_MAX_POOL=1
+POOL=$HOST_MAX_POOL
+if [ -n "${FL4WRITE_POOL:-}" ]; then
+    POOL_REQ=$FL4WRITE_POOL
+    [[ "$POOL_REQ" =~ ^[0-9]+$ ]] || POOL_REQ=4
+    POOL_REQ=$((10#$POOL_REQ))
+    POOL=$(( POOL_REQ < NPROC ? (POOL_REQ < 4 ? POOL_REQ : 4) : (NPROC < 4 ? NPROC : 4) ))
+    [ "$POOL" -lt 1 ] && POOL=1
+fi
 
 # SCALE Phase 2: tiered due-list + process pool (consensus-gated, #6).
 # The scheduler is invoked EXACTLY ONCE (Sol#2: three invocations = 3x the
@@ -203,7 +211,11 @@ POOL=$(( POOL_REQ < NPROC ? (POOL_REQ < 4 ? POOL_REQ : 4) : (NPROC < 4 ? NPROC :
 # (Sol#1: a dead scheduler used to look like a healthy empty cycle).
 mkdir -p logs
 mkdir -p ~/.fl4write
-python3 -m fl4write.tiers --plan --pool "$POOL" *.fl4write.yaml > ~/.fl4write/plan.json 2>>"$LOG"
+if [ -n "${FL4WRITE_POOL:-}" ]; then
+    python3 -m fl4write.tiers --plan --pool "$POOL" *.fl4write.yaml > ~/.fl4write/plan.json 2>>"$LOG"
+else
+    python3 -m fl4write.tiers --plan --max-pool "$HOST_MAX_POOL" *.fl4write.yaml > ~/.fl4write/plan.json 2>>"$LOG"
+fi
 PLAN_RC=$?
 PLAN=$(cat ~/.fl4write/plan.json 2>/dev/null)
 # MECE round-2 (sol F2-001): keep the scheduler's OWN exit status; also
@@ -234,10 +246,14 @@ ok = isinstance(p, dict) \
      and isinstance(p.get("alerts"), list) and all(isinstance(a, str) for a in p["alerts"]) \
      and isinstance(p.get("summary"), str) \
      and isinstance(p.get("est_cycle_s"), (int, float)) \
-     and not isinstance(p.get("est_cycle_s"), bool)
+     and not isinstance(p.get("est_cycle_s"), bool) \
+     and ("pool" not in p or (isinstance(p["pool"], int) and not isinstance(p["pool"], bool) and 1 <= p["pool"] <= 8))
 sys.exit(0 if ok else 1)' 2>>"$LOG"; then
     echo "$(date -Iseconds) ERR: tier scheduler plan MALFORMED (shape) — fleet NOT cycled this hour" >> "$LOG"
     exit 1
+fi
+if [ -z "${FL4WRITE_POOL:-}" ]; then
+    POOL=$(printf '%s' "$PLAN" | python3 -c 'import json,sys; p=json.load(sys.stdin); print(min(int(sys.argv[1]), p.get("pool", int(sys.argv[1]))))' "$HOST_MAX_POOL")
 fi
 PLAN_ALERTS=$( printf '%s' "$PLAN" | python3 -c "import json,sys; [print('ALERT: '+a) for a in json.load(sys.stdin).get('alerts',[])]" 2>/dev/null)
 PLAN_SUMMARY=$( printf '%s' "$PLAN" | python3 -c "import json,sys; print(json.load(sys.stdin).get('summary',''))" 2>/dev/null)

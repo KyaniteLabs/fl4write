@@ -76,6 +76,7 @@ only_mutate = [
     "*config_trust.py",
 ]
 pytest_add_cli_args_test_selection = [
+    "tests/test_phase2_config_and_scale.py",
     "tests/test_gatekeeper_behavior.py",
     "tests/test_gatekeeper_path_identity.py",
     "tests/test_lane_a_coverage_secrets.py",

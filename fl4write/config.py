@@ -14,14 +14,28 @@ from __future__ import annotations
 import logging
 import math
 import re
+import shlex
 import types as _types
 import typing
 from typing import Iterator
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .config_base import _StrictModel
+from .config_gate import (  # noqa: F401
+    _GATE_REPO,
+    _GATE_SCHEMA_VERSION,
+    GatePolicy,
+    GateRepoScope,
+    GateRisk,
+    GateRiskPaths,
+    _GateIdentity,
+    _gate_path_ok,
+    _gate_strings,
+    _valid_repo_segments,
+)
 from .config_law import GuardLaw
 
 # Credential-endpoint trust (Review P1) lives in config_trust.py; re-exported
@@ -52,44 +66,6 @@ _VALID_PATH_FILTER_KEYS = frozenset({"include", "exclude", "ignore"})
 
 class UntrustedConfigError(ValueError):
     """Raised when an untrusted repository config references host env vars or forbidden features."""
-
-
-class _StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _strict_bools_and_numbers(cls, raw) -> object:
-        """F14-D004 (reopened F7-D009/F13-D006): strictness lives IN the
-        model, not only in load_config preprocessing — public
-        RepoConfig.model_validate must refuse 'shadow: "false"' (used to
-        coerce to live False), 'enabled: "yes"', and boolean numerics."""
-        if not isinstance(raw, dict):
-            return raw
-        from typing import get_args, get_origin
-
-        for _k, _v in raw.items():
-            _f = cls.model_fields.get(_k)
-            if _f is None:
-                continue
-            _ann = _f.annotation
-            _has_bool = _ann is bool
-            _has_num = False
-            if get_origin(_ann) is not None:
-                for _a in get_args(_ann):
-                    if _a is bool:
-                        _has_bool = True
-                    if _a in (int, float):
-                        _has_num = True
-            elif _ann in (int, float):
-                _has_num = True
-            if _v is None:
-                continue
-            if _has_bool and not isinstance(_v, bool):
-                raise ValueError(f"config field {_k!r} must be a boolean, got {_v!r}")
-            if _has_num and isinstance(_v, bool):
-                raise ValueError(f"config field {_k!r} must be a number, got boolean")
-        return raw
 
 
 _INT_FIELDS_CACHE: set[str] | None = None
@@ -324,6 +300,22 @@ class OmniSweepConfig(_StrictModel):
     ])
 
 
+class FidelityConfig(_StrictModel):
+    """Per-repo PR-fidelity policy; disabled by default."""
+
+    enabled: bool = False
+    file_followups: bool = False
+    max_request_chars: int = Field(default=20_000, ge=256, le=200_000)
+    route: ModelRoute | None = None
+
+    @field_validator("route")
+    @classmethod
+    def _route_is_chat(cls, v: ModelRoute | None) -> ModelRoute | None:
+        if v is not None and v.protocol != "chat":
+            raise ValueError(f"fidelity.route must use protocol='chat', got {v.protocol!r}")
+        return v
+
+
 class ExhaustiveConfig(_StrictModel):
     """Per-repo exhaustive-loop policy, requested by the repository owner.
 
@@ -338,212 +330,37 @@ class ExhaustiveConfig(_StrictModel):
     max_output_tokens: int = Field(default=100_000, ge=1, le=100_000_000)
     severity_floor: typing.Literal["Critical", "Major"] = "Critical"
     audit_issue: int | None = Field(default=None, ge=1)
+    test_command: str | None = None
+    test_image: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
 
-
-# ---------------------------------------------------------------- gate (v3)
-# The `gate:` policy section (fleet t_6a5c0ffe, schema v3 @ 19d74a6; PR #79).
-# AUTHORITY BOUNDARY: this is a LOADER surface, not a policy engine. The fleet's
-# ops/fl4write/gate_schema.py owns policy semantics — all-seven-gates-required,
-# scope↔repo consistency, ci_producers↔ci_contexts coupling, bot-identity law.
-# Duplicating those here would mint a second authority that drifts. What the
-# loader DOES refuse, fail-loud: unknown keys (extra="forbid" everywhere),
-# wrong schema_version, malformed shape/types, duplicate or blank entries,
-# traversal-shaped risk patterns, and the v3 headline invariant — identical
-# merger/approver is the self-approval shape decision D2 forbids.
-_GATE_SCHEMA_VERSION = 3
-_GATE_REPO = re.compile(r"[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
-_GateIdentity = typing.Literal["human", "agent"]
-
-
-def _valid_repo_segments(value: str, *, parts_expected: int) -> bool:
-    parts = value.split("/")
-    if len(parts) != parts_expected:
-        return False
-    return all(p not in ("", ".", "..") for p in parts)
-
-
-def _gate_strings(v: list[str], *, what: str) -> list[str]:
-    """fleet gate_schema.strings(): non-blank, deduped string lists."""
-    if any(not isinstance(s, str) or not s.strip() for s in v):
-        raise ValueError(f"gate {what}: entries must be non-blank strings")
-    if len(v) != len(set(v)):
-        raise ValueError(f"gate {what}: duplicate entries")
-    return v
-
-
-def _gate_path_ok(path: str) -> bool:
-    # fleet gate_schema.path_ok(): risk patterns feed path classification —
-    # absolute/backslash/'..' segments are the traversal class, refused here
-    return (isinstance(path, str) and bool(path) and not path.startswith("/")
-            and "\\" not in path and all(p not in ("", ".", "..") for p in path.split("/")))
-
-
-class GateRepoScope(_StrictModel):
-    """v3 `repo_scope`: org homes per forge host + explicitly added full repos."""
-
-    organizations: dict[str, str] = Field(min_length=1)
-    additional_repositories: list[str]
-
-    @field_validator("organizations")
+    @field_validator("test_command")
     @classmethod
-    def _org_hosts_and_owners(cls, v: dict[str, str]) -> dict[str, str]:
-        import re as _re
-        for host, owner in v.items():
-            if not _re.fullmatch(r"[A-Za-z0-9.-]+", host) or host in (".", ".."):
-                raise ValueError(f"gate repo_scope host {host!r} is not a bare host")
-            if not _re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or owner in (".", ".."):
-                raise ValueError(f"gate repo_scope owner {owner!r} is not a bare owner")
-        return v
-
-    @field_validator("additional_repositories")
-    @classmethod
-    def _additional_are_full_repos(cls, v: list[str]) -> list[str]:
-        _gate_strings(v, what="repo_scope.additional_repositories")
-        for repo in v:
-            if not _GATE_REPO.fullmatch(repo) or not _valid_repo_segments(repo, parts_expected=3):
-                raise ValueError(f"gate repo_scope additional repository {repo!r} is not host/owner/name")
+    def _test_command_valid(cls, v: str | None) -> str | None:
+        if v is not None:
+            argv = shlex.split(v)
+            if not argv:
+                raise ValueError("exhaustive.test_command must not be empty")
+            if sum(tok.count("{junit}") for tok in argv) != 1:
+                raise ValueError("exhaustive.test_command must contain {junit} exactly once")
         return v
 
 
-class GateRiskPaths(_StrictModel):
-    """v3 risk path tiers; every entry is a path pattern, not a URL."""
-
-    high: list[str]
-    medium: list[str]
-    low: list[str]
-    additive_flagged: list[str]
-
-    @field_validator("high", "medium", "low", "additive_flagged")
-    @classmethod
-    def _patterns_are_safe(cls, v: list[str]) -> list[str]:
-        _gate_strings(v, what="risk.paths")
-        for pattern in v:
-            if not _gate_path_ok(pattern):
-                raise ValueError(f"gate risk path pattern {pattern!r} is traversal-shaped")
-        return v
+def _fidelity_route(raw: object) -> object:
+    if isinstance(raw, FidelityConfig):
+        return raw.route
+    return raw.get("route") if isinstance(raw, dict) else None
 
 
-class GateRisk(_StrictModel):
-    """v3 `risk`: path tiers + the line/file budget laws (schema arithmetic)."""
-
-    paths: GateRiskPaths
-    documentation_paths: list[str]
-    rendered_paths: list[str]
-    low_max_lines: int = Field(gt=0)
-    medium_max_lines: int = Field(gt=0)
-    low_max_files: int = Field(gt=0)
-
-    @field_validator("documentation_paths", "rendered_paths")
-    @classmethod
-    def _doc_and_rendered(cls, v: list[str]) -> list[str]:
-        _gate_strings(v, what="risk paths")
-        for pattern in v:
-            if not _gate_path_ok(pattern):
-                raise ValueError(f"gate risk path pattern {pattern!r} is traversal-shaped")
-        return v
-
-    @model_validator(mode="after")
-    def _budget_ordering(self) -> "GateRisk":
-        if self.low_max_lines > self.medium_max_lines:
-            raise ValueError("gate risk: low_max_lines must not exceed medium_max_lines")
-        return self
-
-
-class GatePolicy(_StrictModel):
-    """v3 `gate:` policy section — merger/approver principal split (fleet D2).
-
-    Loads the section the fleet shadow census reads from `.fl4write.yaml`;
-    all sixteen v3 fields are required (the fleet validator demands the exact
-    set — a partial section must fail loud, not load half a policy)."""
-
-    schema_version: int
-    repo: str
-    merger: str
-    approver: str
-    repo_scope: GateRepoScope
-    gates: list[str] = Field(min_length=1)
-    ci_contexts: list[str] = Field(min_length=1)
-    ci_producers: dict[str, str] = Field(min_length=1)
-    required_paths: list[str] = Field(min_length=1)
-    old_required_paths: list[str]
-    visual_states: list[str] = Field(min_length=1)
-    freshness_seconds: float | int = Field(gt=0)
-    producers: dict[str, str] = Field(min_length=1)
-    risk: GateRisk
-    identities: dict[str, _GateIdentity] = Field(min_length=1)
-    trusted_authors: list[str]
-
-    @field_validator("schema_version")
-    @classmethod
-    def _schema_pinned(cls, v: int) -> int:
-        if v != _GATE_SCHEMA_VERSION:
-            raise ValueError(
-                f"gate schema_version must be {_GATE_SCHEMA_VERSION}, got {v!r} — "
-                "the loader only ratifies the schema version it was built against "
-                "(fleet ops/fl4write/gate_schema.py); re-pin on a fleet bump")
-        return v
-
-    @field_validator("repo")
-    @classmethod
-    def _repo_is_fully_qualified(cls, v: str) -> str:
-        if not _GATE_REPO.fullmatch(v) or not _valid_repo_segments(v, parts_expected=3):
-            raise ValueError(f"gate repo {v!r} must be host/owner/name (the census keys on all three)")
-        return v
-
-    @field_validator("merger", "approver")
-    @classmethod
-    def _principals_nonblank(cls, v: str) -> str:
-        if not v or not v.strip() or v != v.strip():
-            raise ValueError("gate principals must be non-blank login names without surrounding whitespace")
-        return v
-
-    @field_validator("gates", "ci_contexts", "required_paths", "visual_states",
-                     "old_required_paths", "trusted_authors")
-    @classmethod
-    def _string_lists(cls, v: list[str], info) -> list[str]:
-        _gate_strings(v, what=info.field_name)
-        if info.field_name in ("required_paths", "old_required_paths"):
-            for pattern in v:
-                if not _gate_path_ok(pattern):
-                    raise ValueError(f"gate {info.field_name} pattern {pattern!r} is traversal-shaped")
-        return v
-
-    @field_validator("ci_producers", "producers")
-    @classmethod
-    def _producer_maps(cls, v: dict[str, str], info) -> dict[str, str]:
-        for gate, producer in v.items():
-            if not isinstance(gate, str) or not gate.strip():
-                raise ValueError(f"gate {info.field_name}: key must be a non-blank name")
-            if not isinstance(producer, str) or not producer.strip():
-                raise ValueError(f"gate {info.field_name}[{gate!r}]: producer must be a non-blank name")
-        return v
-
-    @field_validator("identities")
-    @classmethod
-    def _identity_keys_nonblank(cls, v: dict[str, str]) -> dict[str, str]:
-        for login in v:
-            if not login or not login.strip():
-                raise ValueError("gate identities keys must be non-blank login names")
-        return v
-
-    @field_validator("freshness_seconds")
-    @classmethod
-    def _freshness_finite(cls, v: float | int) -> float | int:
-        import math
-        if not math.isfinite(v):
-            raise ValueError("gate freshness_seconds must be finite (YAML .inf is not a budget)")
-        return v
-
-    @model_validator(mode="after")
-    def _two_principals(self) -> "GatePolicy":
-        # fleet D2: the single `actor` principal was split into merger (doer)
-        # and approver (second key, approves only). Identical principals are
-        # the self-approval shape v3 exists to forbid (case-insensitive logins).
-        if self.merger.strip().casefold() == self.approver.strip().casefold():
-            raise ValueError(
-                f"gate merger and approver are both {self.merger!r} — the "
-                "second key must be a different principal (fleet decision D2)")
-        return self
+def _route_key_envs(routes: tuple[object, ...]) -> set[str]:
+    keys: set[str] = set()
+    for route in routes:
+        if isinstance(route, ModelRoute):
+            route = route.model_dump()
+        if isinstance(route, dict):
+            key = route.get("key_env")
+            if isinstance(key, str) and key:
+                keys.add(key)
+    return keys
 
 
 class RepoConfig(_StrictModel):
@@ -570,6 +387,7 @@ class RepoConfig(_StrictModel):
     retro_audit: RetroAuditConfig = Field(default_factory=RetroAuditConfig)
     omnisweep: OmniSweepConfig = Field(default_factory=OmniSweepConfig)
     exhaustive: ExhaustiveConfig = Field(default_factory=ExhaustiveConfig)
+    fidelity: FidelityConfig = Field(default_factory=FidelityConfig)
     # v3 gate policy (fleet t_6a5c0ffe schema @ 19d74a6; installed by PR #79):
     # load-only — the fleet shadow census owns policy semantics; the loader
     # just refuses what it cannot ratify (unknown keys, wrong version, bad
@@ -652,14 +470,9 @@ class RepoConfig(_StrictModel):
         _reject_bool_ints(raw)
         if not isinstance(raw, dict):
             return raw
-        _key_envs: set[str] = set()
-        for _route in (raw.get("model"), raw.get("fallback_model"), raw.get("screen_model")):
-            if isinstance(_route, ModelRoute):
-                _route = _route.model_dump()
-            if isinstance(_route, dict):
-                _key_env = _route.get("key_env")
-                if isinstance(_key_env, str) and _key_env:
-                    _key_envs.add(_key_env)
+        _fid_route = _fidelity_route(raw.get("fidelity"))
+        _key_envs = _route_key_envs((raw.get("model"), raw.get("fallback_model"),
+                                    raw.get("screen_model"), _fid_route))
         # F14-D001 (CRITICAL, reopened F12-D005/F13-D001): the GitHub App
         # auth implicitly exports the forge credential as GH_TOKEN and
         # CODESITTER_GITHUB_TOKEN — a model key_env using either name would
@@ -816,7 +629,7 @@ def check_model_keys(config: RepoConfig) -> None:
     import os
 
     for name, route in (("model", config.model), ("fallback_model", config.fallback_model),
-                        ("screen_model", config.screen_model)):
+                        ("screen_model", config.screen_model), ("fidelity.route", config.fidelity.route)):
         if route is not None and route.key_env and not os.environ.get(route.key_env):
             log.warning("%s.key_env %s is not set in the environment (expect 401s)", name, route.key_env)
 

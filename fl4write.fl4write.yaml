@@ -77,3 +77,15 @@ retro_audit:
   enabled: true
   lookback_days: 90
   max_per_cycle: 5
+
+exhaustive:
+  round_cap: 12
+  max_model_calls: 64
+  max_output_tokens: 100000
+  severity_floor: Critical
+  # P1: skipped tests are non-green; deselect optional live and external suites.
+  test_command: 'python3 -m pytest -q -k "not TestModelLayerLive and not TestLiveMeasurement and not TestExternalCorporaWhenBuilt" --junitxml {junit}'
+fidelity:
+  enabled: false
+  file_followups: false
+  max_request_chars: 20000

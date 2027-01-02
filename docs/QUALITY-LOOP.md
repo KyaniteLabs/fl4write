@@ -34,7 +34,7 @@ Every number carries one label.
 | Does it raise false alarms on clean code? | `fp_metrics`: `actionable_fp_rate`, `noise_fp_rate`, `law_note_rate` — case level, error records excluded and reported; `clean-holdout-v1` (38 desk-verified clean PR diffs, SHA-256 frozen) | `tools/reliability-thresholds.json` `max_actionable_fp: 0.4` | replay: actionable 3/9 = 0.333 after the severity ceilings, 5/9 before them (model 3, static 0), noise 9/9 (MEASURED 2026-12-31); `clean-holdout-v1` static MP1–9: 0/38 (MEASURED 2027-01-01), live model rate UNKNOWN | holdout frozen; live rate awaits model lane (§4.3) |
 | Does it say how sure it is? | severity precision; confidence ECE, fail-closed | none set | confidence not emitted in the 2026-09-17 run | no data |
 | Offline regression in CI | `tools/ci-replay-ratchet.py` | bidirectional against `tools/ci-replay-baseline.json` | equals baseline (MEASURED) | a pin, not a target (§2) |
-| Does the PR do what was asked? (#64) | `fl4write.fidelity`, an offline core ([FIDELITY-WAYFINDER.md](FIDELITY-WAYFINDER.md)); not wired into the review lane | none | real 64-pair adjudicated set (`fidelity_labels_v1.jsonl`, κ = 0.9077): held-out false call **25/30 = 0.8333** (95 % Wilson 0.6644–0.9266), miss 0/1 (spot check), `proposed_stage_FA: applicable: false` (MEASURED 2027-01-01); 13-pair synthetic set moved to `fidelity_labels_synthetic_v1.jsonl` | measured offline; lexical core fails F-A false-call ceiling (~8× over) |
+| Does the PR do what was asked? (#64) | `fl4write.fidelity`, opt-in heuristic default + `--extractor model` ([FIDELITY-WAYFINDER.md](FIDELITY-WAYFINDER.md)); `FidelityConfig` defaults off, not wired into the review lane | none | real 64-pair adjudicated set (`fidelity_labels_v1.jsonl`, κ = 0.9077): v2 held-out false call **12/26 = 0.4615** (95 % Wilson 0.2876–0.6454; down from v1 **25/30 = 0.8333**), miss 0/1 (spot check), `proposed_stage_FA: applicable: false` (MEASURED 2027-01-01); 13-pair synthetic set at `fidelity_labels_synthetic_v1.jsonl` | measured offline; lexical core still above 0.10 F-A ceiling |
 
 The thresholds live in `tools/reliability-thresholds.json`
 (`fl4write.reliability-thresholds/v1`), pinned by `tests/test_reliability_thresholds.py`
@@ -101,9 +101,15 @@ literal, so the proof cannot compare), and `fetch.py:7` claims "no size cap
 and no deadline" where the file has `read(65536)` and `timeout=10` (two
 absences in one sentence: one refuted claim would not answer the other).
 Refuting a quoted call that is absent from the file, and a sentence whose
-every absence the file refutes, is the proof's next precision target. The
-ceiling was designed on the v3 clean cases, so for it too they are spent
-(§4.3); the holdout is where the rate is quoted.
+every absence the file refutes, is now implemented soundly in
+`fl4write/analyzer_gates.py` (single-claim terminal quoted calls beside a
+dynamic loop bound, and single-sentence same-subject multi-absences where every
+sub-claim proves false; `tests/test_source_contradiction_ceiling.py`). Both
+replay residuals stay `Major` soundly: `pager.py:5` adds a second sentence
+starting with `no` in the 160-char slice, and `fetch.py:7` asserts `no deadline`
+on `resp.read` while `timeout=10` sits on `.open(...)`. The ceiling was
+designed on the v3 clean cases, so for it too they are spent (§4.3); the holdout
+is where the rate is quoted.
 
 ### 2.4 Real-defect corpora (history, SWE-bench) — what the deterministic lane is worth
 
@@ -240,9 +246,11 @@ never feeds the gate, the fix lane or merge policy.
 
 ### 3.7 Placement and cost
 
-- Config: `fidelity: {enabled: false, file_followups: false, max_request_chars: 20000, route: null}`;
-  `route: null` means the review route. Default off, structurally, like the
-  exhaustive loop.
+- Config: `FidelityConfig` landed in `fl4write/config.py` and `fl4write.fl4write.yaml`
+  (`fidelity: {enabled: false, file_followups: false, max_request_chars: 20000, route: null}`);
+  `route: null` means the review route, and `fidelity.route` participates in
+  endpoint trust and credential-namespace checks. Default off, structurally, like
+  the exhaustive loop.
 - Cost: one extra model call per PR, only when enabled and the request is
   prose, counted against the cycle budget (§5).
 - Rendering: one fenced block, headed `fidelity (linked)` or
@@ -279,15 +287,21 @@ real 64-pair adjudicated dataset (`tests/fixtures/fidelity_labels_v1.jsonl`,
 §4.4) alongside the 13-pair synthetic regression fixture
 (`tests/fixtures/fidelity_labels_synthetic_v1.jsonl`). On the real held-out
 split (32 pairs, 30 scored, 2 abstentions, 0 error records, `reconciled: true`),
-the deterministic lexical core measures `fidelity_false_call_rate` **25/30 =
-0.8333** (95 % Wilson 0.6644–0.9266; linked 9/10, inferred 16/20; 74 false
-`dropped` calls and 63 false `scope_creep` items) and `fidelity_miss_rate`
-**0/1 = 0.0** (95 % Wilson 0.0–0.7935, spot check). On calibration (32 pairs,
-29 scored, 3 abstentions), false call is **25/29 = 0.8621** (95 % Wilson
-0.6944–0.9450). Because only 1 held-out pair carries a labelled `dropped`
-requirement (below the 20-pair F-A floor), every proposed bar below still reads
-`applicable: false`, nothing is gated, and the 0.8333 false-call rate shows the
-deterministic lexical core is not ready for F-A shadow or live rendering.
+the deterministic lexical core measured `fidelity_false_call_rate` **25/30 =
+0.8333** in v1 (95 % Wilson 0.6644–0.9266; linked 9/10, inferred 16/20; 74 false
+`dropped` calls and 63 false `scope_creep` items) and **12/26 = 0.4615** in v2
+(95 % Wilson 0.2876–0.6454; 26 scored, 6 abstentions, 0 errors; linked 7/10,
+inferred 5/16; 27 false `dropped` calls and 21 false `scope_creep` items;
+`fidelity_miss_rate` **0/1 = 0.0**, 95 % Wilson 0.0–0.7935, spot check). On
+calibration (32 pairs), false call dropped from **25/29 = 0.8621** (v1) to
+**6/20 = 0.3000** (v2, 95 % Wilson 0.1455–0.5190, 12 abstentions). Per §4.4,
+`held_out` had already been opened once for v1; v2 was tuned strictly on
+`calibration` and evaluated once on `held_out`. Because only 1 held-out pair
+carries a labelled `dropped` requirement (below the 20-pair F-A floor), every
+proposed bar below still reads `applicable: false`, nothing is gated, and the
+0.4615 false-call rate shows lexical matching alone is not ready for F-A shadow
+or live rendering. Opt-in model extraction (`--extractor model`) is built and
+awaits live inference.
 
 | Stage | Enters when | Bar (PROPOSED) |
 |---|---|---|
@@ -402,7 +416,7 @@ budget. Per-repo cycle time: UNKNOWN; no telemetry event carries it.
 | S2 | The plan envelope carries `est_cycle_s` (Σ due × p80 cycle seconds ÷ pool; 900 while unknown) and alerts above 3,600 | offline, CI | **closed offline (2027-01-01)**: `fl4write.tiers --plan --pool` computes `est_cycle_s` from `cycle_repo` p80 (900 s fallback while unknown), alerts when `> 3600`, and `run-cycle.sh` validates the envelope (`tests/test_scale_s1_s4.py`) |
 | S3 | One `cycle_repo` telemetry event per repo per cycle with `duration_s`, `findings`, `ok` | offline test | **closed offline (2027-01-01)**: `run-cycle.sh` times `run_one()` monotonically and emits `cycle_repo` via `fl4write.telemetry --emit-cycle-repo`; tested with 8-worker `xargs -0 -P 8` in `tests/test_scale_s1_s4.py`. Live per-repo duration baseline stays UNKNOWN until cycles run |
 | S4 | Eight concurrent emitters leave a telemetry file with exactly eight parseable lines | offline, CI | **closed offline (2027-01-01)**: `fl4write/telemetry.py` locks appends with `fcntl.flock` + `O_APPEND`; `tests/test_scale_s1_s4.py` exercises 8 concurrent processes (including real extracted `run_one()` and 20 KiB payloads) alongside `tests/test_offline_scale_bench.py` (20/20 threads, 5/5 processes on APFS) |
-| S5 | Pool size derives from `concurrency` (config, 1–8) under a per-host ceiling | decision | the cap is a shell constant |
+| S5 | Pool size derives from `concurrency` (config, 1–8) under a per-host ceiling | offline, CI | **closed offline (2027-01-01)**: `fl4write.tiers --plan` derives `pool` from due configs' `concurrency` (`1..8`) capped by `--max-pool` / `FL4WRITE_MAX_POOL` (default `4`, Decision 3); `run-cycle.sh` reads `pool` from the envelope when `FL4WRITE_POOL` is unset (`tests/test_phase2_config_and_scale.py`) |
 | L1 | At 2× and 4× the fleet, over 7 days each: p95 from head pushed to review posted ≤ 1 h for hot and ≤ cadence + 1 h otherwise; p95 cycle wall time ≤ 55 min; model error share ≤ 5 % | live | UNKNOWN; needs the model lane |
 
 Resolutions for the issue's open bullets (PROPOSED):
@@ -426,14 +440,14 @@ the README status line. No round can be green until every prerequisite is met:
 
 | # | Prerequisite | State |
 |---|---|---|
-| P1 | Skip rule. The round gate counts any skipped test as not green (`parse_junit` in `fl4write/junit_parse.py`; MEASURED) and the default suite skips its live-model cases | ruling needed: deselect the opt-in live lane by name in the exhaustive test command and record that in the repository config, or run those cases live in-round |
+| P1 | Skip rule. The round gate counts any skipped test as not green (`parse_junit` in `fl4write/junit_parse.py`; MEASURED) and the default suite skips its live-model cases | **configured offline (2027-01-01)**: `ExhaustiveConfig.test_command` added with `{junit}` validation and `repo_supplied` Docker guard; `fl4write.fl4write.yaml` records Decision 2 deselecting `TestModelLayerLive`, `TestLiveMeasurement`, and `TestExternalCorporaWhenBuilt` |
 | P2 | Coverage budget. Whole-tree recon needs about 318 chunks at the default size, 73 for the package alone, against a default cap of 64 model calls (MEASURED) | raise `--max-model-calls` explicitly and approve the spend; partial coverage never advances a round |
-| P3 | Model lane: every round needs fresh inference | paused; start date UNKNOWN |
+| P3 | Model lane: every round needs fresh inference | paused; Plan A/B/C probe (2027-01-01) found no local `46378`/`8908`/`46406` endpoints, empty Ollama model list, and `RUNNER_EP_CONFIGURED=no` across the SSH runner host |
 | P4 | Desk: an independent adjudicator each round (valid, invalid or duplicate), working from sanitized text outside the reviewed tree | needed every round |
-| P5 | Test runtime: rounds run inside an immutable container image | build it and record its digest |
-| P6 | Ledger: the certification surface is an issue the bot owns | the repository config has no `exhaustive:` section yet |
+| P5 | Test runtime: rounds run inside an immutable container image | `ExhaustiveConfig.test_image` (`sha256:...` pattern, refused from in-tree configs) landed; build image on a Docker-enabled host (none of the probed runner hosts currently has `fl4write-test-runtime:isolated-v1`) and record its digest |
+| P6 | Ledger: the certification surface is an issue the bot owns | `exhaustive:` section added to `fl4write.fl4write.yaml`; `audit_issue` awaits bot-owned ledger issue creation when P3 resumes |
 | P7 | One truth surface: spec header, README status and relative links agree with the tree | met; a relative-link test keeps them so |
-| P8 | Budget and cap: 12 rounds and 100,000 reserved output tokens per round, with the call cap set by P2 | approve the P2-sized numbers in writing |
+| P8 | Budget and cap: 12 rounds and 100,000 reserved output tokens per round, with the call cap set by P2 | defaults recorded in `fl4write.fl4write.yaml`; approve P2-sized call cap before spending live rounds |
 
 The quorum review before any fleet enablement is separate and remains required.
 
@@ -472,9 +486,9 @@ waits, and any default can be vetoed after the fact.
 ## 9. Not claimed
 
 No live v2 or holdout false-positive number, no live scale latency (L1), no
-live Wayfinder readiness (the offline lexical baseline fails F-A's false-call
-ceiling at 0.8333), no clean whole-project round, no activation and no sign-off
-is claimed here.
+live Wayfinder readiness (the v2 offline lexical baseline still sits at 0.4615
+against the 0.10 F-A ceiling), no clean whole-project round, no activation and
+no sign-off is claimed here.
 
 ## 10. Re-measure
 
