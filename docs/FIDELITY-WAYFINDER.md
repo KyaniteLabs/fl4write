@@ -6,8 +6,10 @@ informational: it never blocks, never files issues and never feeds the gate, the
 policy. The specification is [`QUALITY-LOOP.md`](QUALITY-LOOP.md) §3–§4; this page covers what is
 built, how to run it, and what it does not claim.
 
-**State (2026-12-31):** built and tested offline on a synthetic set. No accuracy on real pull
-requests is claimed or measured. No bar is gated.
+**State (2027-01-01):** built and measured offline on a real 64-pair adjudicated dataset
+(`tests/fixtures/fidelity_labels_v1.jsonl`, κ = 0.9077). On the frozen held-out split, deterministic
+lexical scoring produces a **25/30 = 0.8333** false-call rate (95 % Wilson 0.6644–0.9266) — not
+ready for F-A shadow or live review comments. No bar is gated.
 
 ## Run it
 
@@ -96,12 +98,21 @@ issued = scored + abstentions + error records. Linked and inferred strata are re
 The proposed F-A bars are evaluated and reported only when a split has ≥ 30 pairs and ≥ 20 with a
 dropped requirement; otherwise they read `applicable: false`.
 
-`tests/fixtures/fidelity_labels_v1.jsonl` is **synthetic**: 13 hand-written pairs labelled by the
-author of the rules, pinned by a SHA-256 manifest. It exercises every row of the missing-context
-table (checklist, prose, inferred, title-only, request unavailable, truncated, empty diff, two PRs
-in one group) and one deliberate abstention on a dropped-labelled pair, which the metrics count as
-a miss. It is a regression instrument. The real labelled set the specification asks for (≥ 60
-pairs, two labelers, adjudication, time-based split) is not built, so every bar stays UNKNOWN.
+`tests/fixtures/fidelity_labels_v1.jsonl` is the **real 64-pair adjudicated dataset**
+(`QUALITY-LOOP.md` §4.4): sanitized merged PRs from 7 verified-public repositories under anonymized
+aliases, split chronologically (32 calibration / 32 held-out), double-labelled independently
+(`gemini-flash` + `gpt-6.1-terra`, raw agreement 95.02 %, Cohen's κ = 0.9077), and blindly
+adjudicated by a third model (`minimax/MiniMax-M3.1-Flash`) on all 12 requirement and 1 scope-creep
+disagreements. On the frozen held-out split (30 scored, 2 abstentions, 0 error records), this
+deterministic lexical core measures `fidelity_false_call_rate` **25/30 = 0.8333** (95 % Wilson
+0.6644–0.9266; 74 false `dropped` calls and 63 false `scope_creep` items) and `fidelity_miss_rate`
+**0/1 = 0.0** (95 % Wilson 0.0–0.7935, spot check). Natural prevalence yielded only 1 dropped-labelled
+pair in held-out, so `proposed_stage_FA` remains `applicable: false`, and the 0.8333 false-call rate
+confirms that lexical matching alone is far too noisy for F-A shadow or live rendering.
+
+`tests/fixtures/fidelity_labels_synthetic_v1.jsonl` preserves the earlier **13-pair synthetic**
+regression fixture (hand-labelled by the rule author, pinned by SHA-256) to keep exercising every
+row of the missing-context table and the abstention-as-miss accounting rule.
 
 ## Honest limits
 

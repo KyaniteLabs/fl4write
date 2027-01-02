@@ -65,6 +65,7 @@ ci_watch:
   enabled: false  # v1 CI-watch execution is GitHub-only.
   escalate_issues: true
 shadow: false
+# G6 soak started 2027-01-01 (repo config first; fleet audit 2/83 static_checks_enabled).
 static_checks: true
 # this repository's law: a broad handler must re-raise these (MP1, Major); other repos have none
 static_guard_exceptions: [OutOfBoundsWrite, TelemetryCustodyError]
