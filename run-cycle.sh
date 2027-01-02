@@ -186,6 +186,16 @@ if [ -z "${FL4WRITE_FORGEJO_API_BASE:-}" ]; then
     echo "$(date -Iseconds) WARN: FL4WRITE_FORGEJO_API_BASE empty after extraction — the Forgejo configs' api_base placeholder fails load-loud and those repos alert-fallback this cycle (export it in ~/.bashrc on the runner host)" >> "$LOG"
 fi
 
+# pool: nproc once; the env override is CAPPED, never bypassed (Sol#11)
+NPROC=$(nproc 2>/dev/null || echo 4)
+POOL_REQ=${FL4WRITE_POOL:-4}
+[[ "$POOL_REQ" =~ ^[0-9]+$ ]] || POOL_REQ=4
+POOL_REQ=$((10#$POOL_REQ))  # MECE round-3 (luna F3-003): 08 is invalid octal in $(( ))
+POOL=$(( POOL_REQ < NPROC ? (POOL_REQ < 4 ? POOL_REQ : 4) : (NPROC < 4 ? NPROC : 4) ))
+# MECE round-1 (glm F1-2): FL4WRITE_POOL=0 validated as numeric but made
+# xargs -P 0 run UNLIMITED workers — floor the pool at 1
+[ "$POOL" -lt 1 ] && POOL=1
+
 # SCALE Phase 2: tiered due-list + process pool (consensus-gated, #6).
 # The scheduler is invoked EXACTLY ONCE (Sol#2: three invocations = 3x the
 # probe cost + fragile grep-splitting); its JSON envelope carries due files,
@@ -193,7 +203,7 @@ fi
 # (Sol#1: a dead scheduler used to look like a healthy empty cycle).
 mkdir -p logs
 mkdir -p ~/.fl4write
-python3 -m fl4write.tiers --plan *.fl4write.yaml > ~/.fl4write/plan.json 2>>"$LOG"
+python3 -m fl4write.tiers --plan --pool "$POOL" *.fl4write.yaml > ~/.fl4write/plan.json 2>>"$LOG"
 PLAN_RC=$?
 PLAN=$(cat ~/.fl4write/plan.json 2>/dev/null)
 # MECE round-2 (sol F2-001): keep the scheduler's OWN exit status; also
@@ -222,7 +232,9 @@ p = json.load(sys.stdin)
 ok = isinstance(p, dict) \
      and isinstance(p.get("due"), list) and all(isinstance(d, str) for d in p["due"]) \
      and isinstance(p.get("alerts"), list) and all(isinstance(a, str) for a in p["alerts"]) \
-     and isinstance(p.get("summary"), str)
+     and isinstance(p.get("summary"), str) \
+     and isinstance(p.get("est_cycle_s"), (int, float)) \
+     and not isinstance(p.get("est_cycle_s"), bool)
 sys.exit(0 if ok else 1)' 2>>"$LOG"; then
     echo "$(date -Iseconds) ERR: tier scheduler plan MALFORMED (shape) — fleet NOT cycled this hour" >> "$LOG"
     exit 1
@@ -244,24 +256,17 @@ for f in "${DUE_FILES[@]}"; do
     rm -f "logs/$(printf '%s' "$f" | tr '/' '_').result"
 done
 
-# pool: nproc once; the env override is CAPPED, never bypassed (Sol#11)
-NPROC=$(nproc 2>/dev/null || echo 4)
-POOL_REQ=${FL4WRITE_POOL:-4}
-[[ "$POOL_REQ" =~ ^[0-9]+$ ]] || POOL_REQ=4
-POOL_REQ=$((10#$POOL_REQ))  # MECE round-3 (luna F3-003): 08 is invalid octal in $(( ))
-POOL=$(( POOL_REQ < NPROC ? (POOL_REQ < 4 ? POOL_REQ : 4) : (NPROC < 4 ? NPROC : 4) ))
-# MECE round-1 (glm F1-2): FL4WRITE_POOL=0 validated as numeric but made
-# xargs -P 0 run UNLIMITED workers — floor the pool at 1
-[ "$POOL" -lt 1 ] && POOL=1
-
 run_one() {
     set -uo pipefail
     f="$1"
     exec 9>&-  # NEVER inherit the flock fd — orphaned workers must not
                # silently block the next cycle (the Architect's trap)
     slug=$(printf '%s' "$f" | tr '/' '_')
+    _t0=$(python3 -c 'import time; print(f"{time.monotonic():.6f}")' 2>/dev/null || echo 0)
     OUT=$(timeout -k 30 900 python3 -m fl4write.cli "$f" --fixes --issues 2>&1)
     rc=$?
+    _t1=$(python3 -c 'import time; print(f"{time.monotonic():.6f}")' 2>/dev/null || echo 0)
+    _elapsed=$(python3 -c 'import sys; a,b=float(sys.argv[1]),float(sys.argv[2]); print(f"{max(0.0,b-a):.6f}")' "$_t0" "$_t1" 2>/dev/null || echo 0)
     # full detail to the per-repo log; runner.log keeps the aggregate surface
     printf '%s\n' "$OUT" >> "logs/$slug.log" 2>/dev/null || true
     tail -c 100k "logs/$slug.log" > "logs/$slug.log.tmp" 2>/dev/null && mv "logs/$slug.log.tmp" "logs/$slug.log" || rm -f "logs/$slug.log.tmp"
@@ -269,15 +274,29 @@ run_one() {
     printf '%s\n' "$OUT" | grep "ALERT" | while read -r line; do
         echo "$(date -Iseconds) $line" >> "$LOG"
     done
+    CYCLE_LINE=$(printf '%s\n' "$OUT" | grep -m1 "^fl4write cycle:" || true)
     printf '%s\n' "$OUT" | grep "^fl4write cycle:" | while read -r line; do
         echo "$(date -Iseconds) $line" >> "$LOG"
     done
+    _cycle_ok=0
     if [ $rc -eq 0 ] && printf '%s\n' "$OUT" | grep -q "^fl4write cycle:"; then
         echo 0 > "logs/$slug.result"
+        _cycle_ok=1
     else
         echo "$(date -Iseconds) ERR: $f — $(printf '%s\n' "$OUT" | tail -5)" >> "$LOG"
         echo 1 > "logs/$slug.result"
     fi
+    # S3 (QUALITY-LOOP §5): emit one cycle_repo event per repo per cycle even on failure/timeout.
+    _cycle_repo=$(printf '%s\n' "$CYCLE_LINE" | sed -n 's/.* repo=\([^ ]*\).*/\1/p')
+    if [ -z "$_cycle_repo" ] && [ -f "$f" ]; then
+        _cycle_repo=$(sed -n 's/^[[:space:]]*repo:[[:space:]]*["'\'']*\([^"'\''#[:space:]]*\).*/\1/p' "$f" | head -1)
+    fi
+    [ -z "$_cycle_repo" ] && _cycle_repo="unknown/$slug"
+    _cycle_findings=$(printf '%s\n' "$CYCLE_LINE" | sed -n 's/.* findings=\([0-9][0-9]*\).*/\1/p')
+    [ -z "$_cycle_findings" ] && _cycle_findings=-1
+    python3 -m fl4write.telemetry --emit-cycle-repo \
+        --repo "$_cycle_repo" --duration-s "$_elapsed" \
+        --findings "$_cycle_findings" --ok "$_cycle_ok" 2>>"$LOG" || true
 }
 export -f run_one
 export LOG

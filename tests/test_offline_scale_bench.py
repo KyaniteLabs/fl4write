@@ -158,17 +158,18 @@ class TestDeterminism:
 
 
 class TestS1Window:
-    """The bound holds on the hour; a cycle that starts late can skip a
-    window, because `tiers.due` opens each window for exactly one cycle."""
+    """Hour-aligned staggering guarantees no starvation under bounded late
+    cron starts inside the cycle hour (0..3599 s); a full-hour delay (>=3600 s)
+    still registers as a violation, proving the bench detector works."""
 
     @staticmethod
     def _warm_repo() -> str:
         for i in range(10_000):
             repo = f"acme/w{i}"
-            phase = int(hashlib.sha256(repo.encode()).hexdigest()[:8], 16) % 14_400
-            if 0 < phase % 3600 <= 100:
+            phase_h = int(hashlib.sha256(repo.encode()).hexdigest()[:8], 16) % 4
+            if phase_h == 1:
                 return repo
-        raise AssertionError("no warm repo with a small phase offset found")
+        raise AssertionError("no warm repo with phase_h == 1 found")
 
     def test_on_the_hour_every_repo_meets_its_bound(self, bench, tmp_path, monkeypatch):
         monkeypatch.setattr(tiers, "STATE_DIR", tmp_path)
@@ -182,24 +183,24 @@ class TestS1Window:
         assert r["violations"] == 0 and r["never_due"] == 0
         assert r["by_tier"]["warm"]["max_gap_s"] == 14_400
 
-    def test_a_late_cycle_skips_a_window(self, bench, tmp_path, monkeypatch):
+    def test_in_hour_jitter_never_skips_a_window_but_full_hour_delay_does(self, bench, tmp_path, monkeypatch):
         monkeypatch.setattr(tiers, "STATE_DIR", tmp_path)
         repo = self._warm_repo()
-        phase = int(hashlib.sha256(repo.encode()).hexdigest()[:8], 16) % 14_400
-        r0, k0 = phase % 3600, phase // 3600
         (tmp_path / f"{repo.replace('/', '__')}.state.json").write_text('{"version": 1, "prs": {}}')
         entries = [{"file": "w.yaml", "repo": repo, "github": False, "ok": True, "write_allowed": True}]
         parsed, _ = bench.plan_input(entries)
-        # Window j=0 is hit normally (tick k0+1). Window j=1 is skipped: tick
-        # k0+4 lands before it opens, tick k0+5 lands after it closes.
+        # Bounded jitter (up to 3599 s inside the hour) hits every scheduled slot.
+        jittered = bench.s1_no_starvation(parsed, {}, entries, bench.NOW, 72, 300, 1)
+        assert jittered["by_tier"]["warm"]["violations"] == 0
+        assert jittered["by_tier"]["warm"]["max_gap_s"] <= 14_400 + 300
+        # A cycle delayed past the whole hour (>= 3600 s) genuinely skips slot j=1.
+        base_hour = bench.NOW // 3600
+        k_hit = next(k for k in range(8) if (base_hour + k - 1) % 4 == 0)
         late = [0] * 48
-        late[k0 + 5] = r0 + 1
-        r = bench.s1_no_starvation(parsed, {}, entries, bench.NOW, 47, late[k0 + 5], 1, late=late)
-        assert r["by_tier"]["warm"]["violations"] == 1
-        assert r["by_tier"]["warm"]["max_gap_s"] == 2 * 14_400
-        exact = bench.s1_no_starvation(parsed, {}, entries, bench.NOW, 47, 0, 1)
-        assert exact["by_tier"]["warm"]["violations"] == 0
-        assert exact["by_tier"]["warm"]["max_gap_s"] == 14_400
+        late[k_hit + 4] = 3600
+        skipped = bench.s1_no_starvation(parsed, {}, entries, bench.NOW, 47, 3600, 1, late=late)
+        assert skipped["by_tier"]["warm"]["violations"] == 1
+        assert skipped["by_tier"]["warm"]["max_gap_s"] == 2 * 14_400
 
 
 class TestS4Multiwriter:

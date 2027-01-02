@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -265,6 +266,44 @@ def classify(repo: str, forge_github: bool, pushed_epoch: float | None,
     return base, f"pushed={'recent' if base == 'hot' else base}; open_prs={has_open}; wm_recent={wm_recent}"
 
 
+def _percentile(values: list[float], q: float) -> float:
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = (len(ordered) - 1) * q
+    lo, hi = math.floor(pos), math.ceil(pos)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
+
+
+def _p80_cycle_s(default_s: float = 900.0) -> tuple[float, int]:
+    """80th-percentile live ``cycle_repo`` duration in seconds (S2). Falls back
+    to ``default_s`` (900 s) when no positive finite samples exist."""
+    from . import telemetry as _tel
+
+    if os.environ.get("FL4WRITE_TELEMETRY"):
+        samples = _tel.cycle_repo_durations()
+    else:
+        tel_path = STATE_DIR / "telemetry.jsonl"
+        try:
+            chunk = _tel._read_tail(tel_path, max_bytes=8 * 1024 * 1024)
+        except OSError:
+            chunk = ""
+        samples = _tel._extract_cycle_durations(chunk)
+    if not samples:
+        return default_s, 0
+    return _percentile(samples, 0.80), len(samples)
+
+
+def estimate_cycle_s(due_count: int, pool: int = 4, *, p80_s: float | None = None) -> tuple[float, float, int]:
+    """S2 plan envelope estimate: ``due × p80 ÷ pool`` (default p80 = 900 s)."""
+    workers = max(1, int(pool))
+    if p80_s is None:
+        p80, count = _p80_cycle_s()
+    else:
+        p80, count = float(p80_s), 0
+    return round(due_count * p80 / workers, 2), p80, count
+
+
 def due(configs: list[tuple[str, str, bool]], now: float | None = None,
         pushed_map: dict[str, float] | None = None) -> list[str]:
     """configs = [(filename, repo, is_github_primary)]. Returns due filenames
@@ -293,9 +332,9 @@ def due(configs: list[tuple[str, str, bool]], now: float | None = None,
         import hashlib
 
         cadence = TIER_CADENCE_S[tier]
-        phase = int(hashlib.sha256(repo.encode()).hexdigest()[:8], 16) % cadence if tier != "hot" else 0
-        n = int(now)
-        due_now = ((n - phase) % cadence) < 3600
+        cadence_h = max(1, cadence // 3600)
+        phase_h = int(hashlib.sha256(repo.encode()).hexdigest()[:8], 16) % cadence_h if tier != "hot" else 0
+        due_now = ((int(now) // 3600) - phase_h) % cadence_h == 0
         if tier == "hot" or due_now:
             out.append(fname)
         if "UNKNOWN" in reason:
@@ -313,9 +352,12 @@ def main() -> int:
     ap.add_argument("configs", nargs="+", help="config filenames")
     ap.add_argument("--json", action="store_true", help="emit due list as JSON (legacy)")
     ap.add_argument("--plan", action="store_true",
-                    help="ONE envelope {due, alerts, summary} — the runner parses this "
+                    help="ONE envelope {due, alerts, summary, est_cycle_s} — the runner parses this "
                          "ONCE (3 invocations = 3x the probe cost)")
+    ap.add_argument("--pool", type=int, default=4,
+                    help="worker pool size for S2 est_cycle_s calculation (1..8, default 4)")
     args = ap.parse_args()
+    pool = max(1, min(8, args.pool))
     from fl4write.config import load_config
 
     parsed = []
@@ -362,8 +404,15 @@ def main() -> int:
             f"outside KyaniteLabs (fl4write/writeguard.py); not scheduled"
         )
         summary += f" — {parked} parked (non-allowlisted)"
+    est_cycle_s, p80_s, sample_n = estimate_cycle_s(len(due_files), pool=pool)
+    if est_cycle_s > 3600:
+        alerts.append(
+            f"estimated cycle time {est_cycle_s:.0f}s exceeds 3600s hourly budget "
+            f"(due={len(due_files)}, p80={p80_s:.1f}s, pool={pool}, samples={sample_n})"
+        )
     if args.plan:
-        print(json.dumps({"due": due_files, "alerts": alerts, "summary": summary}))
+        print(json.dumps({"due": due_files, "alerts": alerts, "summary": summary,
+                          "est_cycle_s": est_cycle_s}))
     elif args.json:
         print(json.dumps(due_files))
     else:

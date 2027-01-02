@@ -106,6 +106,7 @@ class CycleReport:
     ci_escalations: int = 0
     omni_scanned: int = 0
     omni_findings: int = 0
+    findings_total: int = 0
     gatekeeper_failed: int = 0
     # verify_diff_tests returned UNVERIFIED: "policy" = the repo's test setup
     # cannot be isolated (expected); "infra" = the deterministic layer did not
