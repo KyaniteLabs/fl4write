@@ -100,6 +100,12 @@ class TestFailureIssueNotifier:
         monkeypatch.delenv("CI_ISSUE_TOKEN", raising=False)
         assert cfi.main(["fail", "--api", API, "--repo", "o/r", "--title", "t", "--body", "b"]) == 1
 
+    def test_script_runs_without_installed_package(self):
+        import sys
+        proc = subprocess.run([sys.executable, "-S", str(ROOT / "tools" / "ci-failure-issue.py"), "--help"],
+                              capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+
 
 class TestStructureRatchet:
     BASE = {"python_complex_functions": 31, "large_files": 13, "duplicated_lines_pct": 3.68}
