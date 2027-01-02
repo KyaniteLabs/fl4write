@@ -99,10 +99,8 @@ class TestCorpus:
                     f"{case['id']}/{path}: spans {spans.get(path)} vs {n_lines} lines"
 
     def test_clean_cases_pass_their_own_tests(self, tmp_path):
-        """'Clean by construction' is checked, not asserted: every clean case
-        ships tests (org law), and those tests must pass on the case's code —
-        otherwise a finding on it is not a false positive at all."""
-        import concurrent.futures
+        """'Clean by construction' is checked, not asserted: every clean case ships passing tests."""
+        from concurrent.futures import ThreadPoolExecutor
         import os
         import subprocess
         import sys
@@ -113,14 +111,11 @@ class TestCorpus:
             assert any(Path(p).name.startswith("test_") for p in case["files"]), case["id"]
             for path, code in case["files"].items():
                 (case_dir / path).write_text(code, encoding="utf-8")
-            run = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
-                 "-p", "no:cov", "-p", "no:xdist", "-p", "no:hypothesis", "-p", "no:cacheprovider"],
-                cwd=case_dir, capture_output=True, text=True,
-                stdin=subprocess.DEVNULL, timeout=120)
+            cmd = [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cov", "-p", "no:xdist", "-p", "no:hypothesis", "-p", "no:cacheprovider"]
+            run = subprocess.run(cmd, cwd=case_dir, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
             return f"{case['id']}: {run.stdout[-300:]}" if run.returncode != 0 else None
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
             failures = [err for err in pool.map(_run_case, corpus.CLEAN_CASES) if err]
         assert not failures, "clean cases whose own tests fail:\n" + "\n".join(failures)
 
