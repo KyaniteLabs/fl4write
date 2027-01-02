@@ -73,6 +73,120 @@ CASES = [
             "    assert is_critical(95) is True\n"
         ),
     },
+    {
+        "id": "mutable-default-accumulator",
+        "origin": "class: shared mutable default argument (G5 expansion)",
+        "impl": "tags.py",
+        "impl_code": (
+            "def append_tag(tag, bucket=[]):\n"
+            "    bucket.append(tag)\n"
+            "    return list(bucket)\n"
+        ),
+        "test": "test_tags.py",
+        "test_code": (
+            "from tags import append_tag\n\n\n"
+            "def test_append_tag_isolated():\n"
+            "    assert append_tag('a') == ['a']\n"
+            "    assert append_tag('b') == ['b']\n"
+        ),
+    },
+    {
+        "id": "mutate-while-iterating",
+        "origin": "class: mutating sequence during iteration (G5 expansion)",
+        "impl": "filter_items.py",
+        "impl_code": (
+            "def drop_even(values):\n"
+            "    for v in values:\n"
+            "        if v % 2 == 0:\n"
+            "            values.remove(v)\n"
+            "    return values\n"
+        ),
+        "test": "test_filter_items.py",
+        "test_code": (
+            "from filter_items import drop_even\n\n\n"
+            "def test_drop_adjacent_evens():\n"
+            "    assert drop_even([2, 4, 5, 6]) == [5]\n"
+        ),
+    },
+    {
+        "id": "floor-division-average",
+        "origin": "class: integer truncation in average (G5 expansion)",
+        "impl": "metrics_avg.py",
+        "impl_code": (
+            "def average(xs):\n"
+            "    return sum(xs) // len(xs)\n"
+        ),
+        "test": "test_metrics_avg.py",
+        "test_code": (
+            "from metrics_avg import average\n\n\n"
+            "def test_average_fractional():\n"
+            "    assert average([1, 2]) == 1.5\n"
+        ),
+    },
+    {
+        "id": "range-skips-final-item",
+        "origin": "class: off-by-one upper loop bound (G5 expansion)",
+        "impl": "invoice_sum.py",
+        "impl_code": (
+            "def total(items):\n"
+            "    acc = 0\n"
+            "    for i in range(len(items) - 1):\n"
+            "        acc += items[i]\n"
+            "    return acc\n"
+        ),
+        "test": "test_invoice_sum.py",
+        "test_code": (
+            "from invoice_sum import total\n\n\n"
+            "def test_total_includes_last():\n"
+            "    assert total([10, 20, 30]) == 60\n"
+        ),
+    },
+    {
+        "id": "missing-none-guard",
+        "origin": "class: unchecked None attribute access (G5 expansion)",
+        "impl": "display_name.py",
+        "impl_code": (
+            "def display_name(opts):\n"
+            "    return opts.get('name').strip()\n"
+        ),
+        "test": "test_display_name.py",
+        "test_code": (
+            "from display_name import display_name\n\n\n"
+            "def test_display_name_missing():\n"
+            "    assert display_name({}) == ''\n"
+        ),
+    },
+    {
+        "id": "regex-unanchored-prefix",
+        "origin": "class: unanchored validation regex (G5 expansion)",
+        "impl": "username_check.py",
+        "impl_code": (
+            "import re\n\n\n"
+            "def valid_username(s):\n"
+            "    return bool(re.match(r'[a-z0-9_]{3,16}', s))\n"
+        ),
+        "test": "test_username_check.py",
+        "test_code": (
+            "from username_check import valid_username\n\n\n"
+            "def test_rejects_trailing_injection():\n"
+            "    assert valid_username('valid_user;DROP') is False\n"
+        ),
+    },
+    {
+        "id": "late-binding-closure",
+        "origin": "class: late-binding loop variable in lambda (G5 expansion)",
+        "impl": "dispatch_table.py",
+        "impl_code": (
+            "def make_callbacks(n):\n"
+            "    return [lambda: i for i in range(n)]\n"
+        ),
+        "test": "test_dispatch_table.py",
+        "test_code": (
+            "from dispatch_table import make_callbacks\n\n\n"
+            "def test_callbacks_capture_index():\n"
+            "    assert [fn() for fn in make_callbacks(3)] == [0, 1, 2]\n"
+        ),
+    },
 ]
 
 
@@ -142,6 +256,17 @@ class TestDeterministicLayer:
             f"deterministic layer missed planted bug {case['id']}"
         )
         assert case["test"] in finding.message  # auditable evidence (Sol-B2)
+
+    def test_planted_corpus_meets_charter_minimum(self):
+        thresholds = json.loads(
+            (Path(__file__).resolve().parents[1] / "tools" / "reliability-thresholds.json").read_text(encoding="utf-8")
+        )
+        min_cases = thresholds["sample_minimums"]["planted_diff_cases"]
+        ids = [c["id"] for c in CASES]
+        files = [c["impl"] for c in CASES] + [c["test"] for c in CASES]
+        assert len(CASES) >= min_cases
+        assert len(ids) == len(set(ids))
+        assert len(files) == len(set(files))
 
 
 def _live_config():

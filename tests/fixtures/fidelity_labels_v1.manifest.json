@@ -1,76 +1,324 @@
 {
-  "adjudicated": false,
+  "adjudicated": true,
+  "adjudicator": "minimax/MiniMax-M3.1-Flash",
   "counts": {
-    "calibration": 7,
-    "held_out": 6,
-    "inferred": 4,
-    "linked": 9,
-    "multi_pr_groups": 1,
-    "multi_pr_pairs": 2,
-    "rows": 13,
-    "with_dropped_label": 6
+    "body_empty_or_le80": 6,
+    "body_truly_empty": 0,
+    "calibration": 32,
+    "diff_truncated": 15,
+    "held_out": 32,
+    "inferred": 52,
+    "label_distribution": {
+      "dropped": 1,
+      "met": 89,
+      "not_claimed": 7,
+      "partial": 7,
+      "unverifiable": 137
+    },
+    "linked": 12,
+    "multi_pr_groups": 6,
+    "multi_pr_pairs": 19,
+    "prose_only": 55,
+    "requirements_total": 241,
+    "rows": 64,
+    "with_acceptance_criteria": 9,
+    "with_dropped_label": 1,
+    "with_dropped_label_calibration": 0,
+    "with_dropped_label_held_out": 1,
+    "with_scope_creep_label": 0
   },
-  "eligibility": "Pairs authored for this file; no repository was sampled. A relabel is a new file version.",
+  "dataset_sha256": "67c1918db5150344dcab7859fa2a2158980e1fc26d27a7a352256e1d8edd8d63",
+  "eligibility": "Merged pull requests from 7 verified-public repositories under anonymized source aliases (acme/repo-1..7), excluding private repositories, forks, dependency-bot authors, config-only PRs, empty or binary-only diffs, and commits overlapping tests/fixtures/history. Non-group diffs capped at 28,000 chars (matching production max_diff_chars); text fields capped at 2,000 chars; quotes capped at 240 chars. Fixed prior to labelling; any relabel is a new file version.",
+  "inter_rater": {
+    "agreements": 229,
+    "cohens_kappa": 0.9077,
+    "expected_agreement": 0.4604,
+    "raw_agreement": 0.9502,
+    "req_disagreements_adjudicated": 12,
+    "requirements_compared": 241,
+    "scope_creep_disagreements_adjudicated": 1
+  },
   "label_vocabulary": "met | partial | dropped | unverifiable | not_claimed (in the group, outside this PR's claimed slice)",
-  "labeled_at": "2026-12-31",
+  "labeled_at": "2027-01-01",
   "labelers": [
-    "wayfinder-worker"
+    "gemini-flash",
+    "gpt-6.1-terra"
   ],
-  "note": "Synthetic, hand-labelled by the rule author. A regression instrument, not evidence of accuracy. The real labelled set of QUALITY-LOOP \u00a74.4 (60 pairs, two labelers, adjudication) is not built.",
+  "note": "Real sanitized, double-labelled and third-party adjudicated PR fidelity dataset per QUALITY-LOOP \u00a74.4. Note: all 6 rows in body_empty_or_le80 have short (<= 80 char) PR bodies rather than empty strings, and only 1 pair carries a labelled dropped requirement (natural prevalence in merged PRs; not hand-picked), so proposed stage F-A (>= 20 dropped-requirement pairs) remains applicable: false.",
   "rows": [
     {
-      "id": "lc-01",
-      "sha256": "1028a4fe8f39116fd3eb2f1137658ee575a10514bc2b699c51c1896d5dd3e02c"
+      "id": "wf-01",
+      "sha256": "dcfe7f6cae98ba03eb31bf763df2afae910e5c9c83254deedd93146a2e3b0df6"
     },
     {
-      "id": "lc-02",
-      "sha256": "4420a1fe0c934556aff719b09b54cfb860844e39d27cbf7f1e43d9fe22295c48"
+      "id": "wf-02",
+      "sha256": "58b149ef9fdcb5c7c0d1f2b9ba5fc229ed8d9a384be54c7ace0370e62dd48b68"
     },
     {
-      "id": "lp-01",
-      "sha256": "85c59d6022b2a0bbea7f9ad6d35f7c0c6e8ec4d9a19594104004ab6c6a21028e"
+      "id": "wf-03",
+      "sha256": "cc0795c17df723bf4e241a081457abb1b6847a97904a50794deed56c1426a27c"
     },
     {
-      "id": "lp-02",
-      "sha256": "71ef098a169b91d85ead55ffedfd779e2dc4869ab926753d2a9d5f53d94dec07"
+      "id": "wf-04",
+      "sha256": "90a4f74d921b55ae20ac6496d4ea3ee85384b1c41174267e41d24b0052e68ddc"
     },
     {
-      "id": "inf-01",
-      "sha256": "26ff88229a1e4fd2632752712e6414afbf9051b52fc018bdbe09168ad6700a8e"
+      "id": "wf-05",
+      "sha256": "2653e8f2bdde078612a0bd0561c4be6f7aa9176ab9c4fd9573564553058997e3"
     },
     {
-      "id": "inf-02",
-      "sha256": "f89c893315bf38d3db95200df72e2a14a83b5629f6d9e43b38acd80184a463df"
+      "id": "wf-06",
+      "sha256": "5fcf891be7bd384a20d5b63ac42cb04f759cada984f0d29cd9ee301fa392a7e3"
     },
     {
-      "id": "inf-03",
-      "sha256": "fb4929ad4aa4619613fc3dc5a02fb862f709f38f5635f4c056bb41c81405c01d"
+      "id": "wf-07",
+      "sha256": "4c9b4d9101375b8dc06b3a83d6b73d424832c95de1abc7632f9cc38309138a33"
     },
     {
-      "id": "miss-abst-01",
-      "sha256": "a346bcc8ee0c754dc7f75ec04ddfd4890df039a3adf449fe5eef1fdc6216998a"
+      "id": "wf-08",
+      "sha256": "8c8898255630e7f5cf34b07e673f0726de4569dd35e58e5a4e63193c8eaa44cc"
     },
     {
-      "id": "tr-01",
-      "sha256": "4d43170bf34d33b99c7dcda74e426d3d2b0ce55532569f5cd8048ff561b4dcb7"
+      "id": "wf-09",
+      "sha256": "1a79c238ac21fb64f7d912b2243ab44937408fe7cd10cc8cb94c856312015989"
     },
     {
-      "id": "mp-01",
-      "sha256": "f0a98a9c9a6cbb3215fa1f503539142e452b8f6317c6613fb2e9c7640ea36623"
+      "id": "wf-10",
+      "sha256": "02990836d85b5a653fe70ae21697323566d76a4e428cd1bbbe69024aeb061af7"
     },
     {
-      "id": "mp-02",
-      "sha256": "5be490e996fa834db2dc79f2dc428dd007a0f751eb5f69d4dbe75a3012668313"
+      "id": "wf-11",
+      "sha256": "351565a3b9725ad1d6a377a138d9bea5198a4e67a8aca76dc8c7aadee05abcd1"
     },
     {
-      "id": "lp-03",
-      "sha256": "0a5b38594caa61d42be6a8217261a4fba8d375b4d25ecf7ffce918eddcbb66b8"
+      "id": "wf-12",
+      "sha256": "595da0588cc3bba36911489644c17c5f09d390683cb7e78d0083ea26aa893848"
     },
     {
-      "id": "inf-04",
-      "sha256": "f09765d09bd671bed3ed6d6eeee993f2452b4e6bbf30be486ab4a6b6d12ab52a"
+      "id": "wf-13",
+      "sha256": "83934277a12c142c05f23e93f889f3b8ca4a695d029f491ad7c042eab51642ad"
+    },
+    {
+      "id": "wf-14",
+      "sha256": "9885b0610d2eb9835a1761a490f458e211d9f64ec61176fa3e3b51d03e38a86a"
+    },
+    {
+      "id": "wf-15",
+      "sha256": "5ffe95bdcee9871bdc54493315e1470f6096f7fbe2fb6a20c98071d3f2797489"
+    },
+    {
+      "id": "wf-16",
+      "sha256": "c68df662804a431dfe50a4f0b6c0631b61076732682af48f339a73c5249b762e"
+    },
+    {
+      "id": "wf-17",
+      "sha256": "adac72afc5f80bc71ac3ddf61ddf00bc80d4699d536b3d76f96b9cb9283a83ab"
+    },
+    {
+      "id": "wf-18",
+      "sha256": "3062089f9ea3642612a7c860093ccddc4c98bbe840a12a3c3e948c88c15d5fe8"
+    },
+    {
+      "id": "wf-19",
+      "sha256": "295595768f312d88ac286e1e4eedd6f29f8e530e125e521889de6089c55b287e"
+    },
+    {
+      "id": "wf-20",
+      "sha256": "b3a53a752990462c7dd45dc7f137196be04ac0ee658fdb84dbfe1cc13735155b"
+    },
+    {
+      "id": "wf-21",
+      "sha256": "7d146d42bbe54284484e5bfd6875cc306b2261383ea7279e5d98c6bb03731a33"
+    },
+    {
+      "id": "wf-22",
+      "sha256": "6ec51aaa6757d6bbd0f3230463564804be71c6881ab72ccb4d126d40356d651d"
+    },
+    {
+      "id": "wf-23",
+      "sha256": "faf2cd046215abd58a1016b45eddb800a668ef2ab0865887f23f8fb0be20cf5a"
+    },
+    {
+      "id": "wf-24",
+      "sha256": "7a177cc80ca6609e8e04b99416d9e8e78e19d8ceacf2bedfeb8c585717124ac0"
+    },
+    {
+      "id": "wf-25",
+      "sha256": "1c900da73bc104c9c99bacb9f9a4e2da56f40ad81dbd2b5e8f0d9308d4081c9a"
+    },
+    {
+      "id": "wf-26",
+      "sha256": "6345dfcd7caeb762de2c03992ce979329ba99468bfdc48ea490d66da572bc2bd"
+    },
+    {
+      "id": "wf-27",
+      "sha256": "e52e736da44415385d89b17dd2ded14809138badf0178de49b391af932d3d920"
+    },
+    {
+      "id": "wf-28",
+      "sha256": "d8251a42ee271da4dad8444dd3ef8b44e988e626e6473e2f5a538054ed92c152"
+    },
+    {
+      "id": "wf-29",
+      "sha256": "00868add790e7f063e99a22b9f0c1b86a0f0d56c568a515e314322e6ee5dab66"
+    },
+    {
+      "id": "wf-30",
+      "sha256": "6c588368d8e36f3c631cc303d32f4cbcef80692212a2c6ba16c44c92c45404ac"
+    },
+    {
+      "id": "wf-31",
+      "sha256": "e3f011c713a9ddf4d0398e5737aaa10cb43e3f7ccd1d5dab910f6b5483e7767c"
+    },
+    {
+      "id": "wf-32",
+      "sha256": "036dcb1bfa92e0874465700e635bc91c597ec5d943ae7b86724f842847a62e14"
+    },
+    {
+      "id": "wf-33",
+      "sha256": "af5a2b3d79f88c0bfd46abb58eda3af2762cf859605751fae3da81b992e4fdab"
+    },
+    {
+      "id": "wf-34",
+      "sha256": "4a9079994d80e1fdbc093f98c0b64f3bec2e81ce65c2d6e023fcd2d4ce66fb00"
+    },
+    {
+      "id": "wf-35",
+      "sha256": "e0b69c8e748c0aa47ea20876c39128b0198cf201839687727d2354066e293808"
+    },
+    {
+      "id": "wf-36",
+      "sha256": "4d305d8701353f0de8eaf1dd5d14c3cc55797a384ab737fdae2a445e4b87b027"
+    },
+    {
+      "id": "wf-37",
+      "sha256": "28d9860597658e7dc0b27cf541baa1ccb593abe26466b0068c08b827cbe8bfcb"
+    },
+    {
+      "id": "wf-38",
+      "sha256": "0fdf436742417a002c4cabca9944613d96dc1f2e00ad6e6dbec298a2ca0d561d"
+    },
+    {
+      "id": "wf-39",
+      "sha256": "f01caa9ba85d4147f4e7848d5291a8a33447b59095a32dde7bbfc4b30695c7fa"
+    },
+    {
+      "id": "wf-40",
+      "sha256": "aa188253c15ba464cfb8d9b41868cb5200be7d1dc80efedf582cab7ee1f69297"
+    },
+    {
+      "id": "wf-41",
+      "sha256": "ad55be758f0aeeb782da8bc9403fe55f9d0205d5130ebf540fa3255406c52e86"
+    },
+    {
+      "id": "wf-42",
+      "sha256": "04fa7059451881451a7746ef763d9b72fe80189b66af4c116601aa40bdb02674"
+    },
+    {
+      "id": "wf-43",
+      "sha256": "9ace9406d0c57305b2a5a1ec0b36a3962da284c4ef3fd85a6948fa5c984a9f05"
+    },
+    {
+      "id": "wf-44",
+      "sha256": "da152ddf0c22451b7e387ff04c9060b07d1d7cf12cc05031db8127fad48c9b24"
+    },
+    {
+      "id": "wf-45",
+      "sha256": "889d02ef3d7b24112ad413cc8574c2c7477292a0afb6afb38b7a311904696a25"
+    },
+    {
+      "id": "wf-46",
+      "sha256": "fdb71f664b765e529a33f74c5311040bda121a0168bf260377de56546caab3d1"
+    },
+    {
+      "id": "wf-47",
+      "sha256": "e0d53a21b8c11b0481bda4f33326bbf428195036645c4ea094f06d686066995f"
+    },
+    {
+      "id": "wf-48",
+      "sha256": "9c146c35cea3cdcd9e8b827194573179253bc9f192e73732ccbdd881a4487e99"
+    },
+    {
+      "id": "wf-49",
+      "sha256": "32ba7fca02d80c55325567511408f80897a06509b82a85a28c0c99ae76913b98"
+    },
+    {
+      "id": "wf-50",
+      "sha256": "6f30b06f5dee1272bdacfd6c0f780165d50a66815b01378827bba5f999d59eb0"
+    },
+    {
+      "id": "wf-51",
+      "sha256": "8f0373f1af40ea45a3d4b95261cdcd02a8958f43565d66fc17d182570d0029e0"
+    },
+    {
+      "id": "wf-52",
+      "sha256": "7b8853f006cee9bdefdbe5e1ddb27e6aed19197a0849c4f7aac573f6311d0d39"
+    },
+    {
+      "id": "wf-53",
+      "sha256": "2fd08e1c42a9738f00b64d8ce08ac10f3f4effac48c78a09b8aa9b10ea5d8069"
+    },
+    {
+      "id": "wf-54",
+      "sha256": "d519abf74812fcc061cedf0a3d16fe9472998cc3c480f2207196e0e8df666c67"
+    },
+    {
+      "id": "wf-55",
+      "sha256": "88254442193cf6908d927e386c8f5ec9396883302c76eadcdef7fbc2847f9d90"
+    },
+    {
+      "id": "wf-56",
+      "sha256": "a1c0b69603939c4467023857d4ad4148422769f05529696019a6418587a0146a"
+    },
+    {
+      "id": "wf-57",
+      "sha256": "5f2679c074c4e6d2fa8de3caa0372609b32f9a2943088dba01fe1a262c75de3d"
+    },
+    {
+      "id": "wf-58",
+      "sha256": "d86327935594704320cccf5c1ace0d1f5b6ccc79caa781a11fc6a1836d86f09a"
+    },
+    {
+      "id": "wf-59",
+      "sha256": "047993cd59d634c68bacc99e5a49cf8e666e522edc56664ad54de64ba3295934"
+    },
+    {
+      "id": "wf-60",
+      "sha256": "1e85d30f5b2343f154e6ce5a3312fbc8ea346e23708a9ebb5aa963bae258971c"
+    },
+    {
+      "id": "wf-61",
+      "sha256": "84c8225b0874276930b5b9628ab2939a5950fce3f4d58a020f2629bffb035338"
+    },
+    {
+      "id": "wf-62",
+      "sha256": "0edfa3f69ed29e3530c45e59159e67afe5f1425fb3a309ad5cc857b1eaf3a496"
+    },
+    {
+      "id": "wf-63",
+      "sha256": "a7f9e1899c5d158d0c3ca56e7b35371f45be1f040a2cdc5caff9ce3f7c6b0afa"
+    },
+    {
+      "id": "wf-64",
+      "sha256": "ccd05b04c4029282623b5886ae4ef5407d5c9e03b3757a962bccee0959992a2e"
     }
   ],
+  "rubric_version": "v2",
+  "sampling": {
+    "calibration_window_utc": [
+      "2026-06-11T06:52:33-07:00",
+      "2026-10-26T20:37:05-07:00"
+    ],
+    "diff_cap_chars": 28000,
+    "held_out_window_utc": [
+      "2026-11-10T20:57:03-08:00",
+      "2026-11-23T10:59:21-08:00"
+    ],
+    "repo_count": 7,
+    "seed": 20270101,
+    "split_cutoff_utc": "2026-11-10T20:57:03-08:00",
+    "split_rule": "chronological by merged_at; oldest half = calibration, newest half = held_out"
+  },
   "schema": "fl4write.fidelity-labels/v1",
-  "synthetic": true
+  "synthetic": false
 }

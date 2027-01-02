@@ -200,6 +200,7 @@ def _park_plane_down(pr: PullRequest, findings: list[Finding], config: RepoConfi
     if deterministic:
         _post_deterministic(pr, deterministic, config, primary, shadow_sink, post_merge)
         report.reviewed += 1
+        report.findings_total += len(deterministic)
         report.alerts.append(
             f"#{pr.number}: model plane down — deterministic verify finding "
             f"posted (model analysis parked, zero failure counters)")
@@ -231,6 +232,7 @@ def _unavailable_after_deterministic(pr: PullRequest, deterministic: list[Findin
     # (verify evidence is model-independent), then mark reviewed
     _post_deterministic(pr, deterministic, config, primary, shadow_sink, post_merge)
     report.reviewed += 1
+    report.findings_total += len(deterministic)
     cause = _TRUNCATION_LABEL if truncated else "model unavailable"
     if config.shadow:
         report.alerts.append(
@@ -341,6 +343,7 @@ def _publish_review(pr: PullRequest, findings: list[Finding], diff_truncated: bo
                         ReviewMark.SHADOW if config.shadow else ReviewMark.REVIEWED,
                         len(findings))
     report.reviewed += 1
+    report.findings_total += len(findings)
 
     # finding-level severity into telemetry (the gap: the quality loop
     # couldn't measure "fixable findings per day" without this)

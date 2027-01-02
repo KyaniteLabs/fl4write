@@ -21,8 +21,8 @@ from fl4write.fidelity.render import render_verdict
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = REPO_ROOT / "tests" / "fixtures"
-LABELS = FIXTURES / "fidelity_labels_v1.jsonl"
-MANIFEST = FIXTURES / "fidelity_labels_v1.manifest.json"
+LABELS = FIXTURES / "fidelity_labels_synthetic_v1.jsonl"
+MANIFEST = FIXTURES / "fidelity_labels_synthetic_v1.manifest.json"
 EXAMPLE = REPO_ROOT / "examples" / "fidelity" / "retry-budget"
 MARKER = "[diff truncated — showing first 100 of 900 chars]"
 

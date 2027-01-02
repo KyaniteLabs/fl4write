@@ -17,6 +17,8 @@ Event kinds:
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import logging
 import math
@@ -25,6 +27,7 @@ import re
 import secrets
 import socket
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -218,8 +221,23 @@ def _write_line(line: str) -> None:
     if kind == "journald":
         _send_journald(target, line)
         return
-    with Path(target).open("a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+    data = (line + "\n").encode("utf-8")
+    fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            written = os.write(fd, view[sent:])
+            if written <= 0:
+                raise OSError("short write to telemetry sink")
+            sent += written
+    finally:
+        with contextlib.suppress(OSError):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def _path() -> Path:
@@ -485,11 +503,46 @@ def sink_probe() -> dict[str, Any]:
                                 "error": "probe not readable from the sink"})}
 
 
+def cycle_repo_durations(max_bytes: int = 8 * 1024 * 1024) -> list[float]:
+    """Finite positive ``duration_s`` values from ``cycle_repo`` events in the
+    bounded tail of the active telemetry stream (S2/S3 baseline input)."""
+    return _extract_cycle_durations(_read_stream(max_bytes=max_bytes))
+
+
+def _extract_cycle_durations(chunk: str) -> list[float]:
+    out: list[float] = []
+    for ln in chunk.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not ln:
+            continue
+        try:
+            ev = json.loads(ln)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(ev, dict) or ev.get("kind") != "cycle_repo":
+            continue
+        dur = ev.get("duration_s")
+        if isinstance(dur, bool) or not isinstance(dur, (int, float)):
+            continue
+        val = float(dur)
+        if math.isfinite(val) and val > 0.0:
+            out.append(val)
+    return out
+
+
+def _parse_bool_flag(raw: str) -> bool:
+    norm = str(raw).strip().lower()
+    if norm in ("1", "true", "yes", "ok"):
+        return True
+    if norm in ("0", "false", "no", "err", "error"):
+        return False
+    raise ValueError(f"invalid boolean value: {raw!r}")
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     ap = argparse.ArgumentParser(
         prog="python3 -m fl4write.telemetry",
-        description="telemetry sink probe / JSONL export (custody preflight)")
+        description="telemetry sink probe / JSONL export / cycle_repo emitter")
     ap.add_argument("--probe", action="store_true",
                     help="write one probe record and read it back; exit 1 on failure")
     ap.add_argument("--require-custody", action="store_true",
@@ -499,7 +552,29 @@ def main(argv: list[str] | None = None) -> int:
                          "proves durability, not custody")
     ap.add_argument("--export", type=int, default=0, metavar="N",
                     help="print the last N records as JSONL (read-only view)")
+    ap.add_argument("--emit-cycle-repo", action="store_true",
+                    help="emit one S3 cycle_repo telemetry event")
+    ap.add_argument("--repo", default="", help="owner/name for --emit-cycle-repo")
+    ap.add_argument("--duration-s", default="0", help="elapsed seconds for --emit-cycle-repo")
+    ap.add_argument("--findings", type=int, default=-1,
+                    help="finding count for --emit-cycle-repo (-1 if unavailable)")
+    ap.add_argument("--ok", default="0", help="0/1/true/false outcome for --emit-cycle-repo")
     args = ap.parse_args(argv)
+    if args.emit_cycle_repo:
+        try:
+            dur = float(args.duration_s)
+        except ValueError:
+            dur = 0.0
+        if not math.isfinite(dur) or dur < 0.0:
+            dur = 0.0
+        try:
+            ok_val = _parse_bool_flag(args.ok)
+        except ValueError as exc:
+            print(f"telemetry: {exc}", file=sys.stderr)
+            return 2
+        emit("cycle_repo", repo=args.repo, duration_s=round(dur, 6),
+             findings=int(args.findings), ok=ok_val)
+        return 0
     if args.probe:
         res = sink_probe()
         print(json.dumps(res))

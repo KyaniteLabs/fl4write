@@ -1,0 +1,178 @@
+{
+  "counts": {
+    "candidates_reviewed": 44,
+    "rejected": 6,
+    "rows": 38
+  },
+  "dataset_sha256": "80e5d2008c09d073c500149eff25bb347db4a7fd0c11197559af52115bbe5294",
+  "desk_verifier": "gpt-6-luna",
+  "note": "Frozen verification holdout (QUALITY-LOOP \u00a74.3) \u2014 never use for prompt, rule, or threshold tuning; any change is a new file version.",
+  "rows": [
+    {
+      "id": "clean-ho-01",
+      "sha256": "b660523418024e106658e600f05fed3a8d7c9734dc9054255e2dfbd9e6ab41b5"
+    },
+    {
+      "id": "clean-ho-02",
+      "sha256": "14a461cb493a54412b35223b7993d98bd93500a35e11d1c89288214e837495ae"
+    },
+    {
+      "id": "clean-ho-03",
+      "sha256": "b99680fc9d37e2f77d36fb62e24250b120fc996a4788f7b8c10c4add8abd2220"
+    },
+    {
+      "id": "clean-ho-04",
+      "sha256": "c787c78403ed9eb45946e5a8bb09761fda75c4772018be500b0873eb116fc519"
+    },
+    {
+      "id": "clean-ho-05",
+      "sha256": "a1001b1d252ad59b6bd81ab95a7cfbc7af556449d6dabf43de42f262b8c81051"
+    },
+    {
+      "id": "clean-ho-06",
+      "sha256": "6f28ac8047cda44cb630917ca3626f49e0c03f1d27d9ed3b84a6ce496bc960de"
+    },
+    {
+      "id": "clean-ho-07",
+      "sha256": "23efbd227a90e0e97459330c209a5218b94794782bd19f48e6c3bf383e884fb2"
+    },
+    {
+      "id": "clean-ho-08",
+      "sha256": "a0e497ab71479b455e7b9b1e00a70f2dd1edf5638bb15499d1cd4290611cf600"
+    },
+    {
+      "id": "clean-ho-09",
+      "sha256": "a110f3a04591f63c4392b43ea6c4777ba000348ff6532c41e12069b8f6cf719b"
+    },
+    {
+      "id": "clean-ho-10",
+      "sha256": "d9798abb8bc79a157dd6223c5ab6f9dc95c04077c23a4b4f7efc9703dcd0a932"
+    },
+    {
+      "id": "clean-ho-11",
+      "sha256": "ddbd19fa53220aecf02825424954b498bf94830bd901edeaee4531e1354638e5"
+    },
+    {
+      "id": "clean-ho-12",
+      "sha256": "7695c769ec5e060aae8bf9e103b9b20104a71d663ed27466ebd452d4fa4f73e4"
+    },
+    {
+      "id": "clean-ho-13",
+      "sha256": "147166dc2d62db01ba0b81c962e5d4d1db4bf3ac173241832f62f748181f2e46"
+    },
+    {
+      "id": "clean-ho-14",
+      "sha256": "850061176e63ddfbb85ad4a0a69beade4010362ec2ce8757f140f71de309cbae"
+    },
+    {
+      "id": "clean-ho-15",
+      "sha256": "3f23ff56534a562eb2e685653c76fd5cbf1a7a1c821d74a059b9703ba87ed2de"
+    },
+    {
+      "id": "clean-ho-16",
+      "sha256": "53bccfbf9f44e41f841f876c374945a014a6642d312a8cda50b174a277fcbb94"
+    },
+    {
+      "id": "clean-ho-17",
+      "sha256": "5b1a7b990edc2a8fbb2ff9b99f870429f31c8ff662b07746a51c8e99610c6706"
+    },
+    {
+      "id": "clean-ho-18",
+      "sha256": "c45f86aafd88ddf2851ab6940ff332cc499a24ba429a74b623cf76c7071ac1f3"
+    },
+    {
+      "id": "clean-ho-19",
+      "sha256": "5f88c62a5789fe116bd2bb1348fc2c200d2486d922816bc10578f487f12069ed"
+    },
+    {
+      "id": "clean-ho-20",
+      "sha256": "867a135317bd5d7cbc9c428dbd046c4acc72c681c9448213ed7b1bf23b19fedc"
+    },
+    {
+      "id": "clean-ho-21",
+      "sha256": "c0f77d97870091ab062af369adae5e12d0b30882799dcd1a249e03c6855f3437"
+    },
+    {
+      "id": "clean-ho-22",
+      "sha256": "98949fec6d23305e924b47e4f7dcce22222e6c326143b969ade48580150e3413"
+    },
+    {
+      "id": "clean-ho-23",
+      "sha256": "129cd1ffe4838bd482ca60c4e2c325bacfe37f3800a2380aad5495eccb91e98a"
+    },
+    {
+      "id": "clean-ho-24",
+      "sha256": "5fc8613f51f2a1ed06ed36ead8552b86b02c6de9f7b5cd03ba1ca669e8d17c41"
+    },
+    {
+      "id": "clean-ho-25",
+      "sha256": "09a6cf03d80be8801e4d0a960a62ffe25d1ec00676235dbdd0fc0ee73b4d4212"
+    },
+    {
+      "id": "clean-ho-26",
+      "sha256": "3110c430f375870fbe66f7ae5f0e6ef26da5839ed1713ed44aa43d065fb361f8"
+    },
+    {
+      "id": "clean-ho-27",
+      "sha256": "d111251f2f7d7e5436bc9f4163e8a740e5c524642f9fb4c9fadd4d10103a1e34"
+    },
+    {
+      "id": "clean-ho-28",
+      "sha256": "7a8c7f98c161fee2a4fbddfc9cb14c0a53f068f9bec2ddc97d7e680055d33ce6"
+    },
+    {
+      "id": "clean-ho-29",
+      "sha256": "a7f25805fa44a30e410734104f45bb86ec91b0f4a67f519e5a45149cd1ba8dc1"
+    },
+    {
+      "id": "clean-ho-30",
+      "sha256": "3aec7f576706fb5c22933d31d8fe4cc06e7d72e7e18237670eedef4320a1484a"
+    },
+    {
+      "id": "clean-ho-31",
+      "sha256": "55544748b77e3fa5d7ff123151e21bdd025f948942d05a7d089f739d61b962b5"
+    },
+    {
+      "id": "clean-ho-32",
+      "sha256": "b9a95521d13c78b4f3a829b89991d7faffb7c475c359d521aafe603713746f0f"
+    },
+    {
+      "id": "clean-ho-33",
+      "sha256": "3abbf05a501b6e56226a5382b1010fc37e1907949e9801b295c9146a752345fe"
+    },
+    {
+      "id": "clean-ho-34",
+      "sha256": "5585c9412f5a7af64c702c6db373345cd56304c804e1a188d768e53a15d8a56a"
+    },
+    {
+      "id": "clean-ho-35",
+      "sha256": "a2ad5b17eec4cf892ed6daaaf012d64f593106a05f77604c54c01bdb47283a6f"
+    },
+    {
+      "id": "clean-ho-36",
+      "sha256": "c1a141285dc150b9b084ad993270b887afcdfbf994651db40d292d7ea986a17b"
+    },
+    {
+      "id": "clean-ho-37",
+      "sha256": "4b1ecdd2ffb995f4151c29d05b97883b5fbc95a37ae68ae9013fa7878bce5839"
+    },
+    {
+      "id": "clean-ho-38",
+      "sha256": "b9af3aec7f3d5dce073b3b489b3da6721c1d2b3487e458e116865e857c2b964a"
+    }
+  ],
+  "schema": "fl4write.clean-holdout/v1",
+  "selection_rule": {
+    "filters": [
+      "merged non-fork non-bot PRs",
+      "excludes revert/WIP/hotfix/dependency-bump titles",
+      "disjoint from tests/fixtures/history fix commits",
+      "touches >= 1 non-test .py file, 10..180 diff lines, non-binary",
+      "passed deterministic MP1-MP9 static scan (0 Critical/Major)",
+      "passed independent desk verification by gpt-6-luna (38/44 clean, 6 rejected)"
+    ],
+    "seed": 20270101,
+    "source": "7 verified-public repositories on canonical Forgejo"
+  },
+  "verified_at": "2027-01-01"
+}

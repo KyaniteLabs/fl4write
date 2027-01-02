@@ -160,6 +160,10 @@ def _corpus_sets(corpus_name: str) -> tuple[list[dict], list[dict], list[str]]:
         from .reliability_history import polyglot_cases  # noqa: PLC0415
 
         return (*polyglot_cases(), [])
+    if corpus_name == "clean_holdout_v1":
+        from .reliability_holdout import clean_holdout_cases  # noqa: PLC0415
+
+        return (*clean_holdout_cases(), [])
     raise ValueError(f"unknown corpus: {corpus_name!r}")
 
 
@@ -184,7 +188,10 @@ def run_case(case: dict, config: RepoConfig) -> dict:
     analyze raises (ModelUnavailable after all routes fail); transport errors
     are part of the measurement, never hidden.
     """
-    diff_files, diff_text = corpus.build_case_diff(case)
+    if "diff_text" in case:
+        diff_files, diff_text = set(case["files"]), str(case["diff_text"])
+    else:
+        diff_files, diff_text = corpus.build_case_diff(case)
     doc = analyze(_pr(), diff_files, diff_text, config)
     model_findings = list(doc.findings)
     static_findings: list[Finding] = []
@@ -628,7 +635,6 @@ def _recall_lines(report: dict) -> list[str]:
 def _fp_lines(report: dict) -> list[str]:
     lines: list[str] = []
     fp = report["false_positives"]
-    fp = report["false_positives"]
     lines.append(f"\n## False positives (clean diffs)\n- noise: {fp['noise_fp_rate']:.1%}  "
                  f"actionable defect-claims: {fp['actionable_fp_rate']:.1%} "
                  f"({fp['clean_cases']} clean cases; flagged: {', '.join(fp['flagged_case_ids']) or 'none'})")
@@ -695,7 +701,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vote-n", type=int, default=None,
                     help="override config.signature_vote_n (posted-findings "
                     "best-of-N modal; 1 = single-shot)")
-    ap.add_argument("--corpus", choices=("v2", "v3", "all", "history", "swebench", "swebench_multilingual", "swebench_polybench", "multi_swe_bench", "swift_history", "polyglot"), default="v2",
+    ap.add_argument("--corpus", choices=("v2", "v3", "all", "history", "swebench", "swebench_multilingual", "swebench_polybench", "multi_swe_bench", "swift_history", "polyglot", "clean_holdout_v1"), default="v2",
                     help="corpus to evaluate (default: v2; history = this repository's own fix commits; "
                          "swebench = real fixes across 12 popular Python repositories, built by "
                          "tools/build-history-corpus.py)")

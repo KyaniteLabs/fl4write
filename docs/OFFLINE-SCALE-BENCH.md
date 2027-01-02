@@ -8,9 +8,10 @@ report.
 
 It is an instrument, not a sign-off. Every timing it prints is bound to the
 host and fixtures that produced it. Nothing it prints is a statement about
-live capacity, and the open rows of §5 stay open: `cycle_repo` has no emitter
-in the tree, the plan envelope has no `est_cycle_s`, and L1 needs the model
-lane.
+live capacity: `run-cycle.sh` now emits `cycle_repo`, `tiers --plan` now emits
+`est_cycle_s` (defaulting to 900 s per due repo until `cycle_repo` history
+exists), S1 staggering is jitter-safe, and S4 appends under `fcntl.flock`,
+while L1 still needs the model lane.
 
 ## What it exercises
 
