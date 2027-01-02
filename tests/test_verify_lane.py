@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 from fl4write import reliability_verify as rv
@@ -18,8 +19,22 @@ FAILING = "from proof_target import median\n\n\ndef test_odd_unsorted():\n    as
 PASSING = "from proof_target import median\n\n\ndef test_odd_sorted():\n    assert median([1.0, 3.0, 5.0]) == 3.0\n"
 
 
-def _run(files: dict[str, str], trusted: Path | None = TRUSTED, provenance: Path | None = TRUSTED, timeout: int = 60) -> dict | None:
-    return rv.run_shipped_tests(files, timeout, trusted_root=trusted, provenance=provenance)
+def _has_effective_os_sandbox() -> bool:
+    with tempfile.TemporaryDirectory(prefix="fl4write-sb-probe-") as d:
+        root = Path(d)
+        wrapper = rv._sandbox_wrapper(root, root / "preflight.py")
+        return rv._preflight(wrapper, root, d, 30) is None
+
+
+_HAS_OS_SANDBOX = _has_effective_os_sandbox()
+
+
+def _run(files: dict[str, str], trusted: Path | None = TRUSTED, provenance: Path | None = TRUSTED,
+         timeout: int = 60, allow_unsandboxed: bool | None = None) -> dict | None:
+    if allow_unsandboxed is None:
+        allow_unsandboxed = not _HAS_OS_SANDBOX
+    return rv.run_shipped_tests(files, timeout, trusted_root=trusted, provenance=provenance,
+                                allow_unsandboxed=allow_unsandboxed)
 
 
 class TestTrustDecision:
@@ -74,21 +89,25 @@ class TestOsSandbox:
         "    try:\n"
         "        open('/tmp/fl4write-verify-escape.txt', 'w').write('x')\n"
         "        raise AssertionError('wrote outside the scratch directory')\n"
-        "    except PermissionError:\n"
+        "    except OSError:\n"
         "        pass\n\n\n"
         "def test_cannot_reach_the_network():\n"
         "    try:\n"
         "        socket.create_connection(('1.1.1.1', 53), timeout=3)\n"
         "        raise AssertionError('reached the network')\n"
-        "    except PermissionError:\n"
+        "    except OSError:\n"
         "        pass\n"
     )
 
     def test_the_seatbelt_denies_writes_outside_and_network(self):
-        out = _run({"test_sandbox.py": self.ATTACK})
-        assert out["outcome"] == "pass", out
-        assert out["sandbox"] in ("seatbelt", "bubblewrap")
+        out = _run({"test_sandbox.py": self.ATTACK}, allow_unsandboxed=False)
         assert not Path("/tmp/fl4write-verify-escape.txt").exists()
+        if _HAS_OS_SANDBOX:
+            assert out["outcome"] == "pass", out
+            assert out["sandbox"] in ("seatbelt", "bubblewrap")
+        else:
+            assert out["outcome"] == "skipped", out
+            assert "OS sandbox" in out["reason"] or "ineffective" in out["reason"]
 
     def test_without_an_effective_sandbox_nothing_runs_unless_the_operator_allows_it(self, monkeypatch):
         monkeypatch.setattr(rv, "_sandbox_wrapper", lambda scratch, probe: None)
@@ -156,6 +175,16 @@ class TestEvidence:
         assert rv._escape_seatbelt_path('/tmp/a"b\\c') == '/tmp/a\\"b\\\\c'
         assert rv._escape_seatbelt_path("/tmp/bad\nline") is None
         assert rv._escape_seatbelt_path("/tmp/bad\x00nul") is None
+        real_exists = Path.exists
+        monkeypatch.setattr(rv.sys, "platform", "darwin")
+        monkeypatch.setattr(Path, "exists", lambda self: True if str(self) == "/usr/bin/sandbox-exec" else real_exists(self))
+        darwin_wrapper = rv._sandbox_wrapper(tmp_path, tmp_path / "probe.py")
+        assert darwin_wrapper == ["/usr/bin/sandbox-exec", "-f", str(tmp_path / "sandbox.sb")]
+        assert (tmp_path / "sandbox.sb").is_file()
+        mock_ok = [sys.executable, "-c", "print('write-outside-blocked:PermissionError network-blocked:OSError write-inside')"]
+        assert rv._preflight(mock_ok, tmp_path, str(tmp_path), 30) is None
+        monkeypatch.setattr(rv, "_escape_seatbelt_path", lambda _raw: None)
+        assert rv._sandbox_wrapper(tmp_path, tmp_path / "probe.py") is None
 
     def test_a_hanging_test_is_an_error_not_a_pass(self):
         hanging = "import time\n\n\ndef test_hangs():\n    time.sleep(30)\n"
