@@ -71,7 +71,8 @@ cp "$QA_SRC/qa/fixtures/shim/gh" "$QA_SHIM_GH/gh"
 chmod +x "$QA_SHIM_GH/gh"
 # shim PATH WITHOUT flock: every binary the pre-flock path needs, except flock
 for b in env bash sh mkdir date grep head cut tr cat; do
-  ln -sf "/usr/bin/$b" "$QA_SHIM_NOFLOCK/$b"
+  src="$(command -v "$b")" || { echo "missing required binary: $b" >&2; exit 1; }
+  ln -sf "$src" "$QA_SHIM_NOFLOCK/$b"
 done
 if [ -e "$QA_SHIM_NOFLOCK/flock" ]; then echo "shim-noflock contains flock" >&2; exit 1; fi
 log "fixtures ready (dead-loopback config, gh stub, no-flock shim)"

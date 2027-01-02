@@ -58,18 +58,21 @@ except ImportError:  # pragma: no cover - standalone invocation
     STATE_VERSION = 1
 
 
+def _telemetry_tail() -> str:
+    tel = STATE_DIR / "telemetry.jsonl"
+    size = tel.stat().st_size
+    with tel.open("rb") as fh:
+        if size > _MAX_KNOWN_BYTES:
+            fh.seek(size - _MAX_KNOWN_BYTES)
+        return fh.read(_MAX_KNOWN_BYTES).decode("utf-8", errors="ignore")
+
+
 def _known_repo(repo: str) -> bool:
     """Has this repo EVER cycled? The telemetry stream is the durable record
     (a result-file or telemetry line naming the repo = established)."""
-    tel = STATE_DIR / "telemetry.jsonl"
     needle = f'"repo": {json.dumps(repo)}'
     try:
-        size = tel.stat().st_size
-        with tel.open("rb") as fh:
-            if size > _MAX_KNOWN_BYTES:
-                fh.seek(size - _MAX_KNOWN_BYTES)
-            chunk = fh.read(_MAX_KNOWN_BYTES).decode("utf-8", errors="ignore")
-        return any(needle in line for line in chunk.splitlines())
+        return any(needle in line for line in _telemetry_tail().splitlines())
     except OSError:
         return False
 
@@ -82,13 +85,8 @@ def _known_repos() -> frozenset[str]:
     (same 16 MiB tail window and ``"repo": "<json>"`` convention as
     ``_known_repo``). due() calls this once per planning pass instead of
     re-reading the whole tail for every repo that lacks a state file."""
-    tel = STATE_DIR / "telemetry.jsonl"
     try:
-        size = tel.stat().st_size
-        with tel.open("rb") as fh:
-            if size > _MAX_KNOWN_BYTES:
-                fh.seek(size - _MAX_KNOWN_BYTES)
-            chunk = fh.read(_MAX_KNOWN_BYTES).decode("utf-8", errors="ignore")
+        chunk = _telemetry_tail()
     except OSError:
         return frozenset()
     found: set[str] = set()
@@ -343,6 +341,23 @@ def due(configs: list[tuple[str, str, bool]], now: float | None = None,
     return out
 
 
+def _pool_size(override: int | None, ceiling: int | None, due_files: list[str],
+               conc_by_file: dict[str, int]) -> int:
+    if override is not None:
+        return max(1, min(8, override))
+    if ceiling is None:
+        try:
+            ceiling = int(os.environ.get("FL4WRITE_MAX_POOL", "4"))
+        except ValueError:
+            ceiling = 4
+    ceiling = max(1, min(8, ceiling))
+    return max(1, min(ceiling, max((conc_by_file.get(f, 1) for f in due_files), default=1)))
+
+
+def _scheduler_alerts(output: str) -> list[str]:
+    return [line[len("ALERT: "):] for line in output.splitlines() if line.startswith("ALERT: ")]
+
+
 def main() -> int:
     import argparse
     import contextlib
@@ -354,13 +369,15 @@ def main() -> int:
     ap.add_argument("--plan", action="store_true",
                     help="ONE envelope {due, alerts, summary, est_cycle_s} — the runner parses this "
                          "ONCE (3 invocations = 3x the probe cost)")
-    ap.add_argument("--pool", type=int, default=4,
-                    help="worker pool size for S2 est_cycle_s calculation (1..8, default 4)")
+    ap.add_argument("--pool", type=int, default=None,
+                    help="explicit worker pool override (1..8); omitted derives from due configs' concurrency capped by --max-pool")
+    ap.add_argument("--max-pool", type=int, default=None,
+                    help="per-host worker pool ceiling for S5 derivation (1..8, default FL4WRITE_MAX_POOL or 4)")
     args = ap.parse_args()
-    pool = max(1, min(8, args.pool))
     from fl4write.config import load_config
 
     parsed = []
+    conc_by_file: dict[str, int] = {}
     alerts: list[str] = []
     parked = 0
     for f in args.configs:
@@ -376,6 +393,7 @@ def main() -> int:
                 parked += 1
                 continue
             parsed.append((f, c.repo, github))
+            conc_by_file[f] = c.concurrency
         except (OutOfBoundsWrite, TelemetryCustodyError):
             raise
         except Exception as exc:  # noqa: BLE001 — a bad config cycles anyway
@@ -394,9 +412,7 @@ def main() -> int:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         due_files = due(parsed, pushed_map=pushed)
-    for line in buf.getvalue().splitlines():  # scheduler ALERTs join the envelope
-        if line.startswith("ALERT: "):
-            alerts.append(line[len("ALERT: "):])
+    alerts.extend(_scheduler_alerts(buf.getvalue()))
     summary = next((ln for ln in buf.getvalue().splitlines() if ln.startswith("tiers: ")), "")
     if parked:
         alerts.append(
@@ -404,6 +420,7 @@ def main() -> int:
             f"outside KyaniteLabs (fl4write/writeguard.py); not scheduled"
         )
         summary += f" — {parked} parked (non-allowlisted)"
+    pool = _pool_size(args.pool, args.max_pool, due_files, conc_by_file)
     est_cycle_s, p80_s, sample_n = estimate_cycle_s(len(due_files), pool=pool)
     if est_cycle_s > 3600:
         alerts.append(
@@ -412,7 +429,7 @@ def main() -> int:
         )
     if args.plan:
         print(json.dumps({"due": due_files, "alerts": alerts, "summary": summary,
-                          "est_cycle_s": est_cycle_s}))
+                          "est_cycle_s": est_cycle_s, "pool": pool}))
     elif args.json:
         print(json.dumps(due_files))
     else:

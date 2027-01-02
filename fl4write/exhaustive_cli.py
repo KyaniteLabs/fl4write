@@ -6,6 +6,10 @@ import argparse
 import shlex
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .config import RepoConfig
 
 from .writeguard import OutOfBoundsWrite
 from .telemetry import TelemetryCustodyError
@@ -28,7 +32,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", type=Path, required=True)
     p.add_argument("--state-dir", type=Path, required=True)
     p.add_argument("--config", type=Path)
-    p.add_argument("--test-command", type=_split_command, required=True)
+    p.add_argument("--test-command", type=_split_command, default=None,
+                   help="test command carrying {junit}; default: exhaustive.test_command from central config")
     p.add_argument("--max-rounds", type=int, default=1)
     p.add_argument("--round-cap", type=int,
                    help="hard per-repo round cap; default: exhaustive.round_cap (12)")
@@ -50,6 +55,27 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--live-model-tests", action="store_true",
                    help="allow live tests through the shared bounded model transport (Docker only)")
     return p
+
+
+def resolve_exhaustive_policy(args: argparse.Namespace, config: RepoConfig, *, repo_supplied: bool) -> None:
+    from .exhaustive_core import Deferred
+
+    for name in ("round_cap", "max_model_calls", "max_output_tokens"):
+        if getattr(args, name, None) is None:
+            setattr(args, name, getattr(config.exhaustive, name))
+    if getattr(args, "ledger_issue", None) is None:
+        args.ledger_issue = config.exhaustive.audit_issue
+    if getattr(args, "test_command", None) is None:
+        command = config.exhaustive.test_command
+        if command is None:
+            raise Deferred("--test-command is required when exhaustive.test_command is not configured")
+        if repo_supplied and getattr(args, "isolation", "docker") != "docker":
+            raise Deferred("in-tree exhaustive.test_command requires Docker isolation; pass --test-command explicitly for process diagnostics")
+        args.test_command = _split_command(command)
+    if getattr(args, "test_image", None) is None and config.exhaustive.test_image is not None:
+        if repo_supplied:
+            raise Deferred("in-tree config cannot select host Docker --test-image; configure centrally or pass --test-image")
+        args.test_image = config.exhaustive.test_image
 
 
 def main() -> int:

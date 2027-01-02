@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from pathlib import PurePosixPath
 from typing import Any, Callable
 
 from .. import telemetry
@@ -40,6 +41,11 @@ _CI_RE = re.compile(r"(^|/)\.github/workflows/|(^|/)\.forgejo/workflows/|(^|/)\.
                     r"(^|/)(?:Jenkinsfile|\.gitlab-ci\.yml)$")
 _TEST_RE = re.compile(r"(^|/)(?:tests?|spec|__tests__|testdata)/|(^|/)test_[^/]*\.py$|_test\.(?:py|go|rb|js|ts)$|"
                       r"\.(?:test|spec)\.(?:js|ts|tsx|jsx)$|(^|/)(?:conftest|tests?)\.py$")
+_REMOVAL_RE = re.compile(r"\b(?:remove|removes|removed|removing|delete|deletes|deleted|deleting|"
+                         r"drop|drops|dropping|strip|strips|stripped|retire|retires|retired|"
+                         r"eliminate|eliminates)\b", re.I)
+_COMPANION_RE = re.compile(r"(?:^|/)(?:\.gitignore|\.dockerignore|Dockerfile|renovate\.json|"
+                           r"\.renovaterc(?:\.json)?|llms\.txt)$|\.(?:md|rst)$", re.I)
 _BOT_AUTHOR_RE = re.compile(r"\[bot\]\Z|\A(?:dependabot|renovate|greenkeeper|depfu)\b", re.IGNORECASE)
 _CONFIG_ONLY_RE = re.compile(r"\.(?:ya?ml|toml|ini|cfg|conf)\Z")
 
@@ -67,47 +73,79 @@ def _droppable(req: Requirement, seen: SeenDiff) -> bool:
     return not seen.truncated or (bool(req.paths) and all(p in seen.fully_seen_paths for p in req.paths))
 
 
-def _judge(req: Requirement, seen: SeenDiff) -> tuple[str, list[str], str]:
-    if not seen.files:
-        return UNVERIFIABLE, [], "no diff to score against: an absence cannot be claimed over nothing"
-    if req.terms == 0:
-        return UNVERIFIABLE, [], "no distinctive term to look for"
-    anchor_hits = [seen.find(anchor_pattern(t)) for t in req.anchors]
-    keyword_hits = [seen.find(keyword_pattern(t)) for t in req.keywords]
-    found = list(dict.fromkeys(loc for hits in (*anchor_hits, *keyword_hits) for loc in hits))
-    if req.kind == NEGATIVE:
-        if found:
-            return DROPPED, found[:4], "the forbidden change is present in the seen diff"
-        if seen.truncated:
-            return UNVERIFIABLE, [], "absence cannot be claimed over a truncated diff"
-        return MET, [], f"absence over the full seen diff ({len(seen.files)} paths)"
-    anchors, keywords = len(req.anchors), len(req.keywords)
-    a_hit = sum(1 for hits in anchor_hits if hits)
-    k_hit = sum(1 for hits in keyword_hits if hits)
+def _judge_negative(found: list[str], anchors: int, keywords: int, a_hit: int, k_hit: int,
+                    seen: SeenDiff) -> tuple[str, list[str], str]:
+    forbidden = (anchors > 0 and a_hit == anchors and (keywords == 0 or k_hit * 2 >= keywords)) or (
+        anchors == 0 and keywords > 0 and k_hit == keywords)
+    if forbidden:
+        return DROPPED, found, "the forbidden change is present in the seen diff"
+    if seen.truncated:
+        return UNVERIFIABLE, [], "absence cannot be claimed over a truncated diff"
+    return MET, [], f"absence over the full seen diff ({len(seen.files)} paths)"
+
+
+def _judge_positive(req: Requirement, seen: SeenDiff, named: list[Any], found: list[str],
+                    anchors: int, keywords: int, a_hit: int, k_hit: int) -> tuple[str, list[str], str]:
+    all_found = list(dict.fromkeys(found + [f"{file.path}@hunk-1" for file in named if file.hunks]))
     tally = f"{a_hit}/{anchors} anchors and {k_hit}/{keywords} keywords in added lines"
+    all_named = bool(named) and all(any(_path_matches(p, f.path) for f in named) for p in req.paths)
     strong = (anchors > 0 and a_hit == anchors and (keywords == 0 or k_hit * 2 >= keywords)) or (
-        anchors == 0 and k_hit == keywords)
+        anchors == 0 and ((k_hit == keywords and (keywords > 0 or bool(named)))
+                          or (all_named and (keywords == 0 or k_hit * 2 >= keywords))))
     if strong:
-        return MET, found[:4], tally
-    if found and ((a_hit + k_hit) * 2 >= anchors + keywords or a_hit > 0):
-        return PARTIAL, found[:4], tally
+        return MET, all_found, tally
+    if (all_found and ((a_hit + k_hit) * 2 >= anchors + keywords or a_hit > 0)) or (anchors == 0 and named):
+        return PARTIAL, all_found, tally
     if _droppable(req, seen):
         return DROPPED, [], "no added line carries any of its terms"
     return UNVERIFIABLE, [], "diff truncated and the requirement cannot be placed in the seen slice"
 
 
-def _scope_creep(seen: SeenDiff, judged: list[tuple[Requirement, dict]]) -> list[str]:
-    """Changed paths no requirement's evidence cites, minus the mechanical set."""
-    cited = {loc.split("@", 1)[0] for _, row in judged for loc in row["evidence"]}
-    met_terms = [t for req, row in judged if row["verdict"] == MET and req.kind == POSITIVE
-                 for t in (*req.anchors, *req.keywords)]
+def _judge(req: Requirement, seen: SeenDiff) -> tuple[str, list[str], str]:
+    if not seen.files:
+        return UNVERIFIABLE, [], "no diff to score against: an absence cannot be claimed over nothing"
+    named = [file for file in seen.files if any(_path_matches(p, file.path) for p in req.paths)]
+    if req.terms == 0 and not (req.kind == POSITIVE and named):
+        return UNVERIFIABLE, [], "no distinctive term to look for"
+    removed = req.kind == POSITIVE and bool(_REMOVAL_RE.search(req.quote))
+    anchor_hits = [seen.find(anchor_pattern(t), include_removed=removed) for t in req.anchors]
+    keyword_hits = [seen.find(keyword_pattern(t), include_removed=removed) for t in req.keywords]
+    found = list(dict.fromkeys(loc for hits in (*anchor_hits, *keyword_hits) for loc in hits))
+    a_hit = sum(1 for hits in anchor_hits if hits)
+    k_hit = sum(1 for hits in keyword_hits if hits)
+    if req.kind == NEGATIVE:
+        return _judge_negative(found, len(req.anchors), len(req.keywords), a_hit, k_hit, seen)
+    return _judge_positive(req, seen, named, found, len(req.anchors), len(req.keywords), a_hit, k_hit)
+
+
+def _path_matches(named: str, actual: str) -> bool:
+    return actual == named or actual.endswith("/" + named)
+
+
+def _stem(path: str) -> str:
+    stem = PurePosixPath(path).stem
+    stem = re.sub(r"^test_", "", stem)
+    return re.sub(r"(?:_test|\.test|\.spec)$", "", stem)
+
+
+def _scope_creep(seen: SeenDiff, judged: list[tuple[Requirement, dict]], cited: set[str]) -> list[str]:
+    positive = [(req, row) for req, row in judged if req.kind == POSITIVE]
+    test_terms = [term for req, row in positive if row["verdict"] in (MET, PARTIAL)
+                  for term in (*req.anchors, *req.keywords)]
+    companion_terms = [term for req, _ in positive for term in (*req.anchors, *req.keywords)]
+    stems = {_stem(path) for path in cited if not _TEST_RE.search(path)}
+
+    def matches(terms: list[str], text: str) -> bool:
+        return any(anchor_pattern(t).search(text) or keyword_pattern(t).search(text) for t in terms)
+
     creep: list[str] = []
     for file in seen.files:
         if file.path in cited or is_mechanical(file.path) or file.formatting_only:
             continue
-        if _TEST_RE.search(file.path) and any(anchor_pattern(t).search(file.added_text)
-                                              or keyword_pattern(t).search(file.added_text) for t in met_terms):
-            continue  # a test for a met requirement
+        if _TEST_RE.search(file.path) and (_stem(file.path) in stems or matches(test_terms, file.added_text)):
+            continue
+        if _COMPANION_RE.search(file.path) and matches(companion_terms, file.added_text):
+            continue
         creep.append(file.path)
     return creep
 
@@ -128,16 +166,21 @@ def _slice(requirements: tuple[Requirement, ...], slice_mode: str) -> tuple[list
 
 
 def _judge_all(in_slice: list[Requirement], seen: SeenDiff) -> tuple[list[tuple[Requirement, dict]], list[dict],
-                                                                     float, float, list[str]]:
+                                                                     float, float, list[str], set[str]]:
     """Judge every requirement on the slice: (judged, rows, numerator, denominator, missed)."""
     judged: list[tuple[Requirement, dict]] = []
     rows: list[dict] = []
     numerator = denominator = 0.0
     missed: list[str] = []
+    cited: set[str] = set()
     for req in in_slice:
         verdict, evidence, note = _judge(req, seen)
         row = {"id": req.id, "quote": req.quote, "weight": req.weight, "claimed": req.claimed, "kind": req.kind,
-               "verdict": verdict, "evidence": evidence, "note": note}
+               "verdict": verdict, "evidence": evidence[:4], "note": note}
+        if verdict in (MET, PARTIAL):
+            cited.update(loc.split("@", 1)[0] for loc in evidence)
+            if req.kind == POSITIVE:
+                cited.update(f.path for f in seen.files if any(_path_matches(p, f.path) for p in req.paths))
         judged.append((req, row))
         rows.append(row)
         if verdict in VALUE:
@@ -145,7 +188,7 @@ def _judge_all(in_slice: list[Requirement], seen: SeenDiff) -> tuple[list[tuple[
             denominator += WEIGHT[req.weight]
             if verdict == DROPPED:
                 missed.append(req.id)
-    return judged, rows, numerator, denominator, missed
+    return judged, rows, numerator, denominator, missed, cited
 
 
 def _coverage(judged: list[tuple[Requirement, dict]]) -> float | None:
@@ -166,7 +209,7 @@ def score_pr(request: Request, seen: SeenDiff, pr_body: str = "", *, group: str 
     """Score one (request, PR) pair on the slice the PR claims."""
     requirements = mark_claimed(request.requirements, pr_body)
     in_slice, on_claimed_slice = _slice(requirements, slice_mode)
-    judged, rows, numerator, denominator, missed = _judge_all(in_slice, seen)
+    judged, rows, numerator, denominator, missed, cited = _judge_all(in_slice, seen)
     scored = denominator > 0
     reason = request.unscored_reason or (
         None if scored else ("diff_unavailable" if not seen.files else "no_scored_requirement"))
@@ -185,7 +228,7 @@ def score_pr(request: Request, seen: SeenDiff, pr_body: str = "", *, group: str 
         "requirements": rows,
         "missed": missed,
         "not_claimed_here": [req.id for req in requirements if req.id not in on_slice],
-        "scope_creep": _scope_creep(seen, judged),
+        "scope_creep": _scope_creep(seen, judged, cited) if (scored and request.source == LINKED) else [],
         "diff": {"truncated": seen.truncated, "paths_seen": len(seen.files), "chars_seen": seen.chars_seen,
                  "chars_total": seen.chars_total},
         "request": {"truncated": request.truncated, "chars": len(request.text)},
@@ -193,6 +236,9 @@ def score_pr(request: Request, seen: SeenDiff, pr_body: str = "", *, group: str 
                   "requirements_total": len(requirements)} if group else None,
         "limits": list(LIMITS),
     }
+    if request.extraction == "model":
+        result["limits"][1] = ("Model-extracted requirements are checked for verbatim quotes, "
+                               "but may omit or misinterpret requested work.")
     result["signature"] = _signature(result)
     if reason == "request_unavailable" and emit is not None:
         emit("fidelity_unscored", status=UNSCORED, reason=reason)

@@ -29,8 +29,22 @@ _NEGATIVE_RE = re.compile(
 _SIGNAL_RE = re.compile(
     r"\b(?:must|shall|should|required|requires?|needs? to|ha(?:s|ve) to|cannot|can't|won't|will not|may not|"
     r"out of scope|never|avoid|do not|don't)\b", re.IGNORECASE)
+_NON_REQ_HEADING_RE = re.compile(
+    r"^(?:verification|evidence|test plan|testing|tests|merge danger|rollback|follow-ups?|"
+    r"benchmarks?|notes|context|background|before|after|configuration|what to expect|schedule|"
+    r"detected package files|how to test|risks?|changelog)$", re.I)
+_METADATA_RE = re.compile(
+    r"^(?:[-*+]\s+)?(?:\*\*)?(?:branch name|merge into|door|blast radius|before|after|status|"
+    r"owner|date|related to|closes|fixes|resolves|validation|deploy(?:ment)?|rollout|note|warning|caution)"
+    r"(?:\*\*)?\s*:"
+    r"|^(?:[-*+]\s+)?(?:merge commit required\b|do not (?:land|restart|merge|push)\b)", re.I)
+_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
 _CHECKLIST_ITEM_RE = re.compile(r"^\s*[-*+] \[([ xX])\] (.+)$", re.MULTILINE)
 _SENTENCE_RE = re.compile(r"(?<=[.!?;])\s+|\n+")
+_INFERRED_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_PLACEHOLDER_RE = re.compile(r"\[redacted\]|<(?:url|host|email|ip|token|secret|path)>", re.I)
+_PAST_TENSE_RE = re.compile(r"\b(?:was|were|had been)\b", re.I)
+_FORWARD_MODAL_RE = re.compile(r"\b(?:must|shall|should|needs? to|has to)\b", re.I)
 _IMPERATIVE_RE = re.compile(
     r"^(?:add|implement|support|return|reject|validate|ensure|use|write|update|replace|remove|rename|"
     r"expose|handle|emit|log|fail|keep|allow|prevent|include|cover|document|fix|avoid|make|create|"
@@ -128,38 +142,64 @@ def _is_requirement(sentence: str) -> bool:
     return bool(_SIGNAL_RE.search(sentence) or _IMPERATIVE_RE.match(sentence) or _CODE_RE.search(sentence))
 
 
-def _prose_quotes(text: str) -> list[str]:
-    """Requirement-bearing sentences of ``text``, in order, outside code fences and headings."""
+def _is_inferred_requirement(sentence: str) -> bool:
+    if len(sentence) < 12 or sentence.rstrip().endswith("?"):
+        return False
+    if _PAST_TENSE_RE.search(sentence) and not _FORWARD_MODAL_RE.search(sentence):
+        return False
+    return bool(_SIGNAL_RE.search(sentence) or _IMPERATIVE_RE.match(sentence))
+
+
+def _prose_quotes(text: str, *, inferred: bool = False) -> list[str]:
+    """Extract requirement-bearing prose, ignoring metadata in inferred requests."""
     quotes: list[str] = []
     fenced = False
+    skip_section = False
     for line in text.split("\n"):
         stripped = line.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
+        if stripped.startswith(("```", "~~~")):
             fenced = not fenced
             continue
-        bare_link = bool(_URLISH_RE.search(stripped)) and " " not in stripped
-        if fenced or not stripped or stripped.startswith("#") or bare_link:
+        if fenced:
             continue
-        for sentence in _SENTENCE_RE.split(stripped):
+        heading = _HEADING_RE.match(stripped)
+        if heading:
+            name = re.sub(r"^\d+[.)]?\s*", "", heading.group(1)).strip().rstrip(":").strip()
+            skip_section = bool(_NON_REQ_HEADING_RE.fullmatch(name))
+            continue
+        bare_link = bool(_URLISH_RE.search(stripped)) and " " not in stripped
+        if not stripped or stripped.startswith("#") or bare_link or (inferred and skip_section):
+            continue
+        if inferred and (stripped.startswith("|") or re.match(r"^[-*+]?\s*\[[xX]\]\s+", stripped)
+                         or _METADATA_RE.match(stripped)):
+            continue
+        splitter = _INFERRED_SENTENCE_RE if inferred else _SENTENCE_RE
+        for sentence in splitter.split(stripped):
             sentence = sentence.strip().lstrip("-*•> ").strip()
-            if _is_requirement(sentence) and sentence not in quotes:
+            if inferred and (re.match(r"^(?:\$\s+|\d+\s+passed\b)", sentence, re.I)
+                             or re.search(r":\s*`(?:All checks passed|\d+ passed)", sentence, re.I)):
+                continue
+            valid = _is_inferred_requirement(sentence) if inferred else _is_requirement(sentence)
+            if valid and sentence not in quotes:
                 quotes.append(sentence)
     return quotes
 
 
 def _analyse(quote: str) -> tuple[str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """(weight, kind, anchors, paths, keywords) of one quote. Paths place a requirement in the seen slice; they are not presence evidence."""
-    paths = tuple(dict.fromkeys(m.group(0).rstrip(".,;:)") for m in _PATH_RE.finditer(quote)))
+    work = _PLACEHOLDER_RE.sub(" ", quote)
+    paths = tuple(dict.fromkeys(m.group(0).rstrip(".,;:)") for m in _PATH_RE.finditer(work)))
     anchors: list[str] = []
-    for match in _CODE_RE.finditer(quote):
+    for match in _CODE_RE.finditer(work):
         token = match.group(0).strip("`").rstrip(".")
-        if token and token not in anchors and not _URLISH_RE.search(token) and re.search(r"[A-Za-z]", token) \
+        if token and token.casefold() != "redacted" and token not in anchors \
+                and not _URLISH_RE.search(token) and re.search(r"[A-Za-z]", token) \
                 and token.rstrip(".,;:)") not in paths:
             anchors.append(token)
-    phrasing = _IMPERATIVE_RE.sub(" ", _SIGNAL_RE.sub(" ", _NEGATIVE_RE.sub(" ", quote)), count=1)
+    phrasing = _IMPERATIVE_RE.sub(" ", _SIGNAL_RE.sub(" ", _NEGATIVE_RE.sub(" ", work)), count=1)
     residual = _PATH_RE.sub(" ", _CODE_RE.sub(" ", phrasing))
     keywords = [m.group(0).lower().strip("'-") for m in _WORD_RE.finditer(residual)]
-    keywords = [w for w in dict.fromkeys(keywords) if w not in STOPWORDS]
+    keywords = [w for w in dict.fromkeys(keywords) if w not in STOPWORDS and w != "redacted"]
     weight = MUST if _MUST_RE.search(quote) else SHOULD
     kind = NEGATIVE if _NEGATIVE_RE.search(quote) else POSITIVE
     return weight, kind, tuple(anchors), paths, tuple(keywords[:8])
@@ -203,7 +243,8 @@ def build_request(linked_text: str | None, pr_title: str, pr_body: str, *,
     # No link: inferred. Never blocks, never nags; the confidence carries the weaker footing.
     if len(body.strip()) > TITLE_ONLY_BODY_MAX:
         text, extraction = f"{title}\n{body}".strip(), "sentences"
-        quotes = [q for q in (quote_in(text, s) for s in _prose_quotes(title) + _prose_quotes(body)) if q]
+        body_quotes = _prose_quotes(body, inferred=True)
+        quotes = [q for q in (quote_in(text, s) for s in (body_quotes or _prose_quotes(title))) if q]
     else:
         text, extraction = title, "title"
         quotes = [q for q in (quote_in(title, s) for s in _prose_quotes(title)) if q]

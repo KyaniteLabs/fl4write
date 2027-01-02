@@ -52,6 +52,14 @@ class DiffHunk:
         return f"hunk-{self.index}"
 
     @property
+    def added_text(self) -> str:
+        return "\n".join(self.added)
+
+    @property
+    def removed_text(self) -> str:
+        return "\n".join(self.removed)
+
+    @property
     def formatting_only(self) -> bool:
         """True when every added line is a removed line with other spacing or quotes."""
         if not self.added or not self.removed:
@@ -68,6 +76,10 @@ class DiffFile:
     @property
     def added_text(self) -> str:
         return "\n".join(line for hunk in self.hunks for line in hunk.added)
+
+    @property
+    def removed_text(self) -> str:
+        return "\n".join(line for hunk in self.hunks for line in hunk.removed)
 
     @property
     def formatting_only(self) -> bool:
@@ -90,12 +102,12 @@ class SeenDiff:
         """Seen paths minus the last one when the diff was cut: its block may be partial."""
         return self.paths[:-1] if self.truncated and self.files else self.paths
 
-    def find(self, pattern: re.Pattern[str]) -> list[str]:
+    def find(self, pattern: re.Pattern[str], *, include_removed: bool = False) -> list[str]:
         """Locations (``path@hunk-N``) whose added lines match ``pattern``, in diff order."""
         found: list[str] = []
         for file in self.files:
             for hunk in file.hunks:
-                if pattern.search("\n".join(hunk.added)):
+                if pattern.search(hunk.added_text) or (include_removed and pattern.search(hunk.removed_text)):
                     found.append(f"{file.path}@{hunk.location}")
         return found
 

@@ -129,8 +129,9 @@ setup:
 
     mkdir -p "$QA_WORK/shim-noflock"
 
-    for b in env bash sh mkdir date grep head cut tr cat; do ln -sf "/usr/bin/$b"
-    "$QA_WORK/shim-noflock/$b"; done
+    for b in env bash sh mkdir date grep head cut tr cat; do
+    src="$(command -v "$b")" || { echo "missing required binary: $b" >&2; exit 1; };
+    ln -sf "$src" "$QA_WORK/shim-noflock/$b"; done
 
     ls "$QA_WORK/shim-noflock/flock" 2>/dev/null && exit 1 || true'
   expected: 'The dead-loopback config fixture, the credential-free gh stub (satisfies
@@ -148,7 +149,7 @@ paths:
 # ---------------------------------------------------------------- CLI review cycle
 - id: cli-cycle-shadow-fixture
   surface: cli
-  command: cd "$QA_CHECKOUT" && python3 -m fl4write.cli "$QA_FIXTURE"
+  command: cd "$QA_CHECKOUT" && FL4WRITE_FORGEJO_API_BASE=http://127.0.0.1:9/api/v1 python3 -m fl4write.cli "$QA_FIXTURE"
   expect_exit: 1
   expect_stdout:
   - 'ALERT: config probe inconclusive for KyaniteLabs/qa-loopback (forge unqueryable — not an adoption-loss claim)'
@@ -183,7 +184,7 @@ paths:
 
 - id: cli-cycle-live-flag
   surface: cli
-  command: cd "$QA_CHECKOUT" && python3 -m fl4write.cli "$QA_FIXTURE" --live
+  command: cd "$QA_CHECKOUT" && FL4WRITE_FORGEJO_API_BASE=http://127.0.0.1:9/api/v1 python3 -m fl4write.cli "$QA_FIXTURE" --live
   expect_exit: 1
   expect_stdout:
   - 'fl4write cycle: repo=KyaniteLabs/qa-loopback scanned=0 reviewed=0 shadow=False'
@@ -205,7 +206,7 @@ paths:
 
 - id: cli-cycle-omni-flag
   surface: cli
-  command: cd "$QA_CHECKOUT" && python3 -m fl4write.cli "$QA_FIXTURE" --omni
+  command: cd "$QA_CHECKOUT" && FL4WRITE_FORGEJO_API_BASE=http://127.0.0.1:9/api/v1 python3 -m fl4write.cli "$QA_FIXTURE" --omni
   expect_exit: 1
   expect_stdout:
   - omni=0/0f
@@ -230,7 +231,7 @@ paths:
 
 - id: cli-cycle-fixes-issues
   surface: cli
-  command: cd "$QA_CHECKOUT" && python3 -m fl4write.cli "$QA_FIXTURE" --fixes --issues
+  command: cd "$QA_CHECKOUT" && FL4WRITE_FORGEJO_API_BASE=http://127.0.0.1:9/api/v1 python3 -m fl4write.cli "$QA_FIXTURE" --fixes --issues
   expect_exit: 1
   expect_stdout:
   - 'fl4write cycle: repo=KyaniteLabs/qa-loopback scanned=0'
@@ -253,6 +254,7 @@ paths:
 - id: cli-cycle-kinocut-seam
   surface: cli
   command: cd "$QA_CHECKOUT" && FL4WRITE_FORGEJO_API_BASE=http://127.0.0.1:9/api/v1
+    FL4WRITE_TRUSTED_MODEL_ENDPOINTS=https://api.deepinfra.com/v1/openai/chat/completions
     python3 -m fl4write.cli kinocut.fj.fl4write.yaml
   expect_exit: 1
   expect_stdout:
@@ -327,6 +329,7 @@ paths:
     quote: echo "clean"
 - id: run-cycle-contention
   surface: ops-shell
+  requires_cmd: flock
   command: 'flock "$QA_LOCK" -c ''sleep 10'' & HOLDER=$!; sleep 1; env -i HOME="$QA_HOME"
     TERM=dumb PATH=/usr/bin:/bin LANG=C.UTF-8 bash "$QA_SANDBOX/run-cycle.sh";
     rc=$?; kill -9 $HOLDER 2>/dev/null; wait $HOLDER 2>/dev/null; exit $rc'
@@ -453,7 +456,7 @@ negative_cases:
     quote: 'log.error("config load failed for %s: fields=%s", config_path,'
 - id: cli-budget-invalid
   surface: cli
-  command: cd "$QA_CHECKOUT" && FL4WRITE_CYCLE_BUDGET_S=banana python3 -m fl4write.cli
+  command: cd "$QA_CHECKOUT" && FL4WRITE_FORGEJO_API_BASE=http://127.0.0.1:9/api/v1 FL4WRITE_CYCLE_BUDGET_S=banana python3 -m fl4write.cli
     "$QA_FIXTURE"
   expect_exit: 2
   expect_stderr:
@@ -551,27 +554,27 @@ negative_cases:
       >> "$LOG"'
 - id: run-cycle-no-gh-token
   surface: ops-shell
+  requires_cmd: flock
   command: env -i HOME="$QA_HOME" TERM=dumb PATH=/usr/bin:/bin LANG=C.UTF-8 bash
     "$QA_SANDBOX/run-cycle.sh"
   expect_exit: 1
   expect_log_delta:
-  - 'ERROR: no gh token available'
-  expected: 'With gh present on PATH but no credential reachable from the isolated
-    HOME (or gh absent entirely), `gh auth token` yields nothing and the runner
-    aborts before any cycle: ERROR to runner.log, exit 1. On a host with a
-    SYSTEM-level gh credential this gate cannot trigger; treat an unexpected
-    pass-through as an environment anomaly to investigate, not a pass.'
+  - 'WARN: no GitHub token available — GitHub repos skipped/degraded (Forgejo continues)'
+  - 'ERROR: neither CODESITTER_FORGEJO_TOKEN nor CODESITTER_GITHUB_TOKEN is set — cycle ABORTED'
+  expected: 'Without either token, the runner warns that GitHub repos are skipped or
+    degraded, then aborts at the dual-token check with an error and exit 1.'
   substitutions: 'None.'
   required: true
   sources:
   - file: run-cycle.sh
-    line: 34
-    quote: 'export CODESITTER_GITHUB_TOKEN=$(gh auth token 2>/dev/null)'
+    line: 45
+    quote: '    echo "$(date -Iseconds) WARN: no GitHub token available — GitHub repos skipped/degraded (Forgejo continues)" >> "$LOG"'
   - file: run-cycle.sh
-    line: 36
-    quote: '    echo "$(date -Iseconds) ERROR: no gh token available" >> "$LOG"'
+    line: 151
+    quote: '    echo "$(date -Iseconds) ERROR: neither CODESITTER_FORGEJO_TOKEN nor CODESITTER_GITHUB_TOKEN is set — cycle ABORTED" >> "$LOG"'
 - id: run-cycle-dirty-abort
   surface: ops-shell
+  requires_cmd: flock
   command: 'echo qa > "$QA_SANDBOX/untracked-probe.txt"; env -i HOME="$QA_HOME" TERM=dumb
     PATH="$QA_SHIM_GH:/usr/bin:/bin" LANG=C.UTF-8 bash "$QA_SANDBOX/run-cycle.sh";
     rc=$?; rm -f "$QA_SANDBOX/untracked-probe.txt"; exit $rc'
@@ -597,6 +600,7 @@ negative_cases:
     quote: '# dirty checkout must not run (the guard was previously never invoked).'
 - id: run-cycle-selfupdate-abort
   surface: ops-shell
+  requires_cmd: flock
   command: 'git -C "$QA_SANDBOX" remote remove origin 2>/dev/null; env -i HOME="$QA_HOME"
     TERM=dumb PATH="$QA_SHIM_GH:/usr/bin:/bin" LANG=C.UTF-8 bash "$QA_SANDBOX/run-cycle.sh"'
   expect_exit: 1

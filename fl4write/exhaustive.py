@@ -418,14 +418,8 @@ def _load_run_config(args: argparse.Namespace, repo: Path) -> RepoConfig:
         config = load_config(config_path, expand_env=not repo_supplied)
     except (UntrustedConfigError, ValueError, OSError) as exc:
         raise Deferred(str(exc)) from exc
-    # Per-repo policy is the durable record; the CLI overrides it for a
-    # single invocation. Parser defaults stay None so a config value
-    # is not silently replaced by an argparse default.
-    for _name in ("round_cap", "max_model_calls", "max_output_tokens"):
-        if getattr(args, _name, None) is None:
-            setattr(args, _name, getattr(config.exhaustive, _name))
-    if getattr(args, "ledger_issue", None) is None:
-        args.ledger_issue = config.exhaustive.audit_issue
+    from .exhaustive_cli import resolve_exhaustive_policy
+    resolve_exhaustive_policy(args, config, repo_supplied=repo_supplied)
     if repo_supplied:
         try:
             assert_credential_endpoints_trusted(config, source=str(config_path))

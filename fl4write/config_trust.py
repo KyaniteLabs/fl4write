@@ -164,7 +164,7 @@ def assert_credential_endpoints_trusted(config: RepoConfig, *, source: str) -> N
     """Refuse to admit a config whose credential-bearing model OR forge route
     aims at an endpoint the operator has not authorized."""
     for name, route in (("model", config.model), ("fallback_model", config.fallback_model),
-                        ("screen_model", config.screen_model)):
+                        ("screen_model", config.screen_model), ("fidelity.route", config.fidelity.route)):
         if route is None or not route.key_env:
             continue
         if not credential_endpoint_trusted(route.endpoint):

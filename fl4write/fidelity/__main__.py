@@ -16,6 +16,7 @@ from typing import Any
 from . import SCHEMA
 from .diff import DEFAULT_MAX_DIFF_CHARS, parse_diff
 from .metrics import evaluate, require_row, score_row
+from .model_extract import build_request_with_model, route_caller
 from .render import render_verdict
 from .request import PROPOSED_MAX_REQUEST_CHARS, build_request
 from .verdict import EXCLUDED, exclusion, score_pr
@@ -33,9 +34,12 @@ def score_command(args: argparse.Namespace) -> dict[str, Any]:
     if reason:
         return {"schema": SCHEMA, "status": EXCLUDED, "reason": reason}
     body = _read(args.pr_body) if args.pr_body else args.pr_body_text
-    request = build_request(_read(args.request) if args.request else None, args.pr_title, body,
-                            request_unavailable=args.request_unavailable,
-                            max_request_chars=args.max_request_chars)
+    extractor = build_request if args.extractor == "heuristic" else build_request_with_model
+    kwargs: dict[str, Any] = {"request_unavailable": args.request_unavailable,
+                              "max_request_chars": args.max_request_chars}
+    if args.extractor == "model":
+        kwargs["call_model"] = args.model_caller
+    request = extractor(_read(args.request) if args.request else None, args.pr_title, body, **kwargs)
     emit = None
     if args.telemetry:
         from .. import telemetry
@@ -51,7 +55,17 @@ def metrics_command(args: argparse.Namespace) -> dict[str, Any]:
     for row in rows:
         try:
             require_row(row)
-            results.append(score_row(row))
+            if args.extractor == "heuristic":
+                results.append(score_row(row))
+            else:
+                seen = parse_diff(row.get("diff") or "", int(row.get("max_diff_chars") or DEFAULT_MAX_DIFF_CHARS))
+                request = build_request_with_model(
+                    row.get("request_text"), row.get("pr_title", ""), row.get("pr_body", ""),
+                    call_model=args.model_caller, request_unavailable=bool(row.get("request_unavailable")),
+                    max_request_chars=int(row.get("max_request_chars") or PROPOSED_MAX_REQUEST_CHARS))
+                multi = row.get("multi_pr") or {}
+                results.append(score_pr(request, seen, row.get("pr_body", ""), group=multi.get("group"),
+                                        slice_mode=multi.get("slice") or "claimed", emit=None))
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             results.append(exc)  # an error record: counted, never dropped from the denominator
     return {"schema": "fl4write.fidelity-metrics/v1", "split": args.split, **evaluate(rows, results)}
@@ -81,8 +95,8 @@ def build_parser() -> argparse.ArgumentParser:
     score.add_argument("--group", help="multi-PR group id (a shared linked issue)")
     score.add_argument("--slice", choices=("claimed", "all"), default="claimed",
                        help="score the requirements the PR body claims (default) or all of them")
-    score.add_argument("--max-request-chars", type=int, default=PROPOSED_MAX_REQUEST_CHARS,
-                       help="request text beyond this cap is not scored (PROPOSED 20,000)")
+    score.add_argument("--max-request-chars", type=int, default=None,
+                       help="request text beyond this cap is not scored (default: config or PROPOSED 20,000)")
     score.add_argument("--max-diff-chars", type=int, default=DEFAULT_MAX_DIFF_CHARS,
                        help="diff text beyond this cap is treated as truncated")
     score.add_argument("--format", choices=("json", "markdown", "both"), default="json")
@@ -93,13 +107,30 @@ def build_parser() -> argparse.ArgumentParser:
     metrics = sub.add_parser("metrics", help="offline rates over a labelled set (JSONL)")
     _path_arg(metrics, "--labels", "labelled pairs, one JSON row per line", required=True)
     metrics.add_argument("--split", choices=("held_out", "calibration", "all"), default="held_out")
+    for command in (score, metrics):
+        command.add_argument("--extractor", choices=("heuristic", "model"), default="heuristic")
+        command.add_argument("--model-config", type=Path)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        config_max_chars = PROPOSED_MAX_REQUEST_CHARS
+        if args.extractor == "model":
+            if args.model_config is None:
+                raise ValueError("--extractor model requires --model-config")
+            from ..config import assert_credential_endpoints_trusted, load_config
+            config = load_config(args.model_config)
+            assert_credential_endpoints_trusted(config, source=str(args.model_config))
+            fidelity_cfg = getattr(config, "fidelity", None)
+            if fidelity_cfg is not None:
+                config_max_chars = fidelity_cfg.max_request_chars
+            route = getattr(fidelity_cfg, "route", None) or config.model
+            args.model_caller = route_caller(route)
         if args.command == "score":
+            if args.max_request_chars is None:
+                args.max_request_chars = config_max_chars
             result = score_command(args)
             text = json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
             if args.format in ("json", "both"):

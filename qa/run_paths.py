@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -161,11 +162,17 @@ def main() -> int:
     env = qa_env()
 
     summary_lines: list[str] = []
-    passed = failed = 0
+    passed = failed = blocked = 0
     for section in ("paths", "negative_cases"):
         for e in catalog.get(section, []) or []:
             if not e.get("required", False):
                 print(f"SKIP  {e['id']} (required: false)")
+                continue
+            if (req_cmd := e.get("requires_cmd")) and shutil.which(req_cmd, path=env.get("PATH")) is None:
+                line = f"BLOCKED  {e['id']}  missing-tool: {req_cmd}"
+                print(line)
+                summary_lines.append(line)
+                blocked += 1
                 continue
             status, fails = run_entry(e, env, evidence_dir)
             line = f"{status}  {e['id']}"
@@ -183,13 +190,14 @@ def main() -> int:
             line = f"BLOCKED  {e['id']}  fixture-required: {e.get('fixture_ask', '<unspecified>')}"
             print(line)
             summary_lines.append(line)
+            blocked += 1
 
-    print(f"\nrequired paths: {passed} pass / {failed} fail")
+    print(f"\nrequired paths: {passed} pass / {failed} fail / {blocked} blocked")
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     (evidence_dir / "catalog-run-summary.txt").write_text(
         f"fl4write qa catalog run {stamp}\nmerge_sha: {os.environ.get('MERGE_SHA', '?')}\n"
         + "\n".join(summary_lines)
-        + f"\nrequired paths: {passed} pass / {failed} fail\n", encoding="utf-8")
+        + f"\nrequired paths: {passed} pass / {failed} fail / {blocked} blocked\n", encoding="utf-8")
     return 0 if failed == 0 else 1
 
 
