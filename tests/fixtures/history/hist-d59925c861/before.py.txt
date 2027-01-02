@@ -1,0 +1,252 @@
+def recall_metrics(defect_records: list[dict]) -> dict:
+    """Case-weighted recall, with counts summarized per defect class.
+
+    Each distinct case counts once and is caught at a bar when at least
+    one run has any finding / any actionable finding on that case.
+    Class booleans indicate coverage of at least one case, not every case.
+    """
+    by_class: dict[str, list[dict]] = {}
+    for r in defect_records:
+        by_class.setdefault(r["defect_class"], []).append(r)
+    per_class = {}
+    for cls, runs in sorted(by_class.items()):
+        by_case: dict[str, list[dict]] = {}
+        for record in runs:
+            by_case.setdefault(record["case_id"], []).append(record)
+        caught_any = sum(any(r["flag"] == "defect" for r in samples) for samples in by_case.values())
+        caught_actionable = sum(any(r["actionable"] for r in samples) for samples in by_case.values())
+        per_class[cls] = {
+            "cases": len(by_case),
+            "caught_any": bool(caught_any),
+            "caught_actionable": bool(caught_actionable),
+            "caught_any_cases": caught_any,
+            "caught_actionable_cases": caught_actionable,
+        }
+    n = sum(c["cases"] for c in per_class.values())
+    return {
+        "per_class": per_class,
+        "recall_any": sum(c["caught_any_cases"] for c in per_class.values()) / n if n else 0.0,
+        "recall_actionable": sum(c["caught_actionable_cases"] for c in per_class.values()) / n if n else 0.0,
+    }
+
+
+def _caught_counts(entry: dict) -> tuple[int, int, int]:
+    """Per-class (total, caught_any, caught_actionable) with backward compat.
+
+    Current reports carry explicit ``caught_*_cases`` counts; pre-REL-002
+    reports only have boolean ``caught_any``/``caught_actionable`` covering
+    the whole class. The fallback treats a true boolean as all cases
+    caught (the old aggregation's intent) so stale reports still render
+    instead of KeyErroring.
+    """
+    total = int(entry.get("cases", 0))
+    if "caught_any_cases" in entry or "caught_actionable_cases" in entry:
+        return (total, int(entry.get("caught_any_cases", 0)),
+                int(entry.get("caught_actionable_cases", 0)))
+    return (total, total if entry.get("caught_any") else 0,
+            total if entry.get("caught_actionable") else 0)
+
+
+def trend_row(report: dict, report_path: str = "") -> dict:
+    """Single trend-row emitter shared by the cadence runner and tests.
+
+    Keeps recall math in one place so metric fixes never need parallel
+    edits in shell-embedded Python.
+    """
+    import time
+
+    det = report.get("determinism", {})
+    rec = report.get("recall", {})
+    fp = report.get("false_positives", {})
+    totals = [_caught_counts(v) for v in rec.get("per_class", {}).values()]
+    tot = sum(t for t, _, _ in totals)
+    caught = sum(c for _, c, _ in totals)
+    caught_a = sum(a for _, _, a in totals)
+    tbl = report.get("calibration", {}).get("table", {})
+    tp = sum(v.get("tp", 0) for v in tbl.values())
+    fpn = sum(v.get("fp", 0) for v in tbl.values())
+    route = report.get("route", {})
+    return {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "route": f'{route.get("model", "?")}@{route.get("endpoint", "?")}',
+        "determinism": round(float(det.get("mean_agreement", 0.0)), 4),
+        "det_min": det.get("min_agreement", 0.0),
+        "recall_any": f"{caught}/{tot}",
+        "recall_actionable": f"{caught_a}/{tot}",
+        "actionable_fp": fp.get("actionable_fp_rate", 0.0),
+        "noise_fp": fp.get("noise_fp_rate", 0.0),
+        "severity_precision": round(tp / (tp + fpn), 4) if tp + fpn else None,
+        "report": report_path,
+    }
+
+
+def fp_metrics(clean_records: list[dict]) -> dict:
+    by_case: dict[str, list[dict]] = {}
+    for r in clean_records:
+        by_case.setdefault(r["case_id"], []).append(r)
+    n = len(by_case)
+    noise = sum(any(r["flag"] == "defect" for r in runs) for runs in by_case.values())
+    actionable = sum(any(r["actionable"] for r in runs) for runs in by_case.values())
+    return {
+        "clean_cases": n,
+        "noise_fp_rate": noise / n if n else 0.0,
+        "actionable_fp_rate": actionable / n if n else 0.0,
+        "flagged_case_ids": sorted(cid for cid, runs in by_case.items()
+                                   if any(r["flag"] == "defect" for r in runs)),
+    }
+
+
+def severity_calibration(records: list[dict]) -> dict:
+    """Honest-uncertainty table. The product emits NO numeric confidence
+    (Finding has no confidence field — that absence is finding #1).
+    Severity is the claim-strength signal; its calibration = per-severity
+    precision on labeled fixtures (defect-case finding = TP, clean-case
+    finding = FP; path-level labeling, upper bound for Nit/Minor)."""
+    rows: dict[str, dict[str, int]] = {}
+    for r in records:
+        label = "tp" if r["kind"] == "defect" else "fp"
+        for sev, count in r["severity_counts"].items():
+            row = rows.setdefault(sev, {"n": 0, "tp": 0, "fp": 0})
+            row["n"] += count
+            row[label] += count
+    table = {}
+    for sev, row in sorted(rows.items(), key=lambda kv: SEVERITY_ORDER.index(kv[0])
+                           if kv[0] in SEVERITY_ORDER else 99):
+        table[sev] = {**row, "precision": row["tp"] / row["n"] if row["n"] else None}
+    return {
+        "confidence_field_emitted": False,
+        "proxy": "severity",
+        "labeling": "path-level: defect-case finding = TP, clean-case finding = FP",
+        "table": table,
+    }
+
+
+# ---------------------------------------------------------------------------
+# orchestration
+# ---------------------------------------------------------------------------
+
+def _route_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    ov: dict[str, Any] = {}
+    if args.endpoint:
+        ov["endpoint"] = args.endpoint
+    if args.model:
+        ov["model"] = args.model
+    if args.key_env is not None:
+        ov["key_env"] = args.key_env
+    if args.temperature is not None:
+        ov["temperature"] = args.temperature
+    if args.max_tokens is not None:
+        ov["max_tokens"] = args.max_tokens
+    if args.seed is not None:
+        ov["seed"] = args.seed
+    return ov
+
+
+def build_config(base_config_path: str | Path,
+                 overrides: dict[str, Any] | None = None) -> RepoConfig:
+    base = load_config(base_config_path)
+    if overrides:
+        route = base.model.model_copy(update=overrides)
+        base = base.model_copy(update={"model": route})
+    return base
+
+
+def _guarded_run(case: dict, config: RepoConfig) -> dict:
+    try:
+        rec = run_case(case, config)
+        rec["error"] = ""
+        return rec
+    except ModelUnavailable as exc:
+        return {"case_id": case["id"], "defect_class": case.get("defect_class", ""),
+                "kind": "defect" if case.get("defect_class") else "clean",
+                "signature": [], "flag": "error", "actionable": False,
+                "severity_counts": {}, "findings": [], "error": str(exc)[:200]}
+    except Exception as exc:  # transport-level failures are measured, not fatal
+        return {"case_id": case["id"], "defect_class": case.get("defect_class", ""),
+                "kind": "defect" if case.get("defect_class") else "clean",
+                "signature": [], "flag": "error", "actionable": False,
+                "severity_counts": {}, "findings": [], "error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
+def run_measurement(config: RepoConfig, runs: int = 5,
+                    determinism_ids: list[str] | None = None,
+                    cache_dir: Path | None = None,
+                    out_dir: Path | None = None) -> dict:
+    """Full measurement. Determinism lane: N FRESH calls per sample case,
+    completely outside the cache (repeats must be independent samples —
+    a cached repeat would fabricate stability). Recall/clean lanes: one
+    cached call per case (parse + gates always re-run in-process)."""
+    sample_ids = determinism_ids or corpus.DETERMINISM_SAMPLE
+    cache = ResponseCache(cache_dir)
+
+    # --- determinism lane: bare calls, no wrapper installed at all ---
+    det_records: list[dict] = []
+    for cid in sample_ids:
+        case = corpus.case_by_id(cid)
+        for _ in range(runs):
+            det_records.append(_guarded_run(case, config))
+    det = determinism_metrics(det_records)
+
+    # --- recall + clean lanes: honest cache ---
+    uninstall = install_cached_call(cache)
+    try:
+        recall_records = [_guarded_run(c, config) for c in corpus.DEFECT_CASES]
+        clean_records = [_guarded_run(c, config) for c in corpus.CLEAN_CASES]
+    finally:
+        uninstall()
+
+    report = {
+        "measured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "route": {"endpoint": config.model.endpoint, "model": config.model.model,
+                  "temperature": config.model.temperature,
+                  "seed": config.model.seed, "max_tokens": config.model.max_tokens},
+        "determinism": det,
+        "recall": recall_metrics(recall_records),
+        "false_positives": fp_metrics(clean_records),
+        "calibration": severity_calibration(
+            [r for r in recall_records + clean_records if not r.get("error")]),
+        "call_budget": {"real_calls": cache.real_calls + runs * len(sample_ids),
+                        "cache_hits": cache.hits, "cache_misses": cache.misses},
+        "records": {"determinism": det_records, "recall": recall_records,
+                    "clean": clean_records},
+    }
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "reliability-report.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8")
+    return report
+
+
+def format_summary(report: dict) -> str:
+    lines = []
+    r = report["route"]
+    lines.append(f"# fl4write reliability report ({r['model']} @ {r['endpoint']}, "
+                 f"T={r['temperature']}, seed={r['seed']})")
+    d = report["determinism"]
+    lines.append(f"\n## Determinism (verdict-signature agreement, N runs/case)\n"
+                 f"- mean agreement: {d['mean_agreement']:.1%}  "
+                 f"(min across cases: {d['min_agreement']:.1%}, "
+                 f"{d['total_runs']} runs, errors: {d['errors']})")
+    for cid, c in d["per_case"].items():
+        lines.append(f"  - {cid}: {c['agreement_rate']:.1%} agreement, "
+                     f"{c['distinct_signatures']} distinct signatures, "
+                     f"{c['flag_flips']} flag flips, {c['severity_flips']} severity flips")
+    rc = report["recall"]
+    lines.append(f"\n## Planted-defect recall\n- any-finding: {rc['recall_any']:.1%}  "
+                 f"actionable (Crit/Major): {rc['recall_actionable']:.1%}")
+    for cls, c in rc["per_class"].items():
+        lines.append(f"  - {cls}: any={c['caught_any_cases']}/{c['cases']} "
+                     f"actionable={c['caught_actionable_cases']}/{c['cases']}")
+    fp = report["false_positives"]
+    lines.append(f"\n## False positives (clean diffs)\n- noise: {fp['noise_fp_rate']:.1%}  "
+                 f"actionable: {fp['actionable_fp_rate']:.1%} "
+                 f"({fp['clean_cases']} clean cases; flagged: {', '.join(fp['flagged_case_ids']) or 'none'})")
+    cal = report["calibration"]
+    lines.append(f"\n## Honest uncertainty\n- numeric confidence emitted by product: "
+                 f"{cal['confidence_field_emitted']} (severity is the only claim-strength signal)")
+    lines.append(f"- labeling: {cal['labeling']}")
+    for sev, row in cal["table"].items():
+        p = f"{row['precision']:.1%}" if row["precision"] is not None else "n/a"
+        lines.append(f"  - {sev}: n={row['n']} tp={row['tp']} fp={row['fp']} precision={p}")
+    lines.append(f"\ncall budget: {report['call_budget']}")
+    return "\n".join(lines)

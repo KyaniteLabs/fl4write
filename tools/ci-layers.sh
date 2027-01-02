@@ -18,7 +18,7 @@ python3 "$tools/scripts/self_description_check.py" .
 # structure_signals falls back to scanning every file (including the shared
 # tooling checkout) when git cannot list the tree; refuse that silent skew.
 git ls-files --error-unmatch pyproject.toml >/dev/null
-measured="$(mktemp "${TMPDIR:-/tmp}/fl4write-structure.XXXXXX.json")"
+measured="$(mktemp "${TMPDIR:-/tmp}/fl4write-structure.XXXXXX")"
 trap 'rm -f "$measured"' EXIT
 python3 "$tools/scripts/structure_signals.py" . > "$measured"
 python3 tools/structure-ratchet.py --measured "$measured" --baseline tools/structure-baseline.json

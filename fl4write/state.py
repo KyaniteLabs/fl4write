@@ -18,6 +18,7 @@ Audit 2026-09-01 hardening:
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
@@ -119,8 +120,9 @@ def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
+    except BaseException:  # fl4write: allow-MP1: unlinks temp file (OSError suppressed) then bare re-raise preserves guard identity
+        with contextlib.suppress(OSError):
+            Path(tmp).unlink(missing_ok=True)
         raise
 
 

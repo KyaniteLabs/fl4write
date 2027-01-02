@@ -12,6 +12,7 @@ YAML duplicate keys abort too (merge-conflict/regenerator corruption class).
 from __future__ import annotations
 
 import logging
+import math
 import re
 import types as _types
 import typing
@@ -20,6 +21,8 @@ from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .config_law import GuardLaw
 
 # Credential-endpoint trust (Review P1) lives in config_trust.py; re-exported
 # so `from fl4write.config import credential_endpoint_trusted` keeps working.
@@ -215,6 +218,22 @@ class ModelRoute(_StrictModel):
     seed: int | None = None  # reproducibility for regression triage
     thinking: typing.Literal["enabled", "disabled"] | None = None
     reasoning_effort: typing.Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
+    # GH #53: the OpenAI-compatible servers used for local thinking models
+    # (vLLM, llama.cpp, SGLang) ignore `thinking` and `reasoning_effort`; they
+    # take the controls through the chat template. Both are optional and stay
+    # ABSENT from the request when unset.
+    chat_template_kwargs: dict[str, bool | int | float | str | None] | None = None
+    reasoning_budget: int | None = Field(default=None, ge=-1, le=1_048_576)
+
+    @field_validator("chat_template_kwargs")
+    @classmethod
+    def _chat_template_kwargs_finite(cls, v: dict[str, bool | int | float | str | None] | None
+                                     ) -> dict[str, bool | int | float | str | None] | None:
+        # NaN / Infinity serialize as invalid JSON (same defect class as the
+        # temperature bound above)
+        if v and any(isinstance(x, float) and not math.isfinite(x) for x in v.values()):
+            raise ValueError("chat_template_kwargs values must be finite JSON scalars")
+        return v
     json_mode: bool = False
     malformed_retries: int = Field(default=0, ge=0, le=1)
     protocol: typing.Literal["chat", "systemone"] = "chat"
@@ -567,6 +586,13 @@ class RepoConfig(_StrictModel):
     # calls; 1 = exactly the serial behavior. Capped at the model proxy's
     # MAX_CONNECTIONS admissions semaphore (model_proxy.py) — a higher value
     # would be refused mid-round at the socket, so it fails loud at load.
+    # the measurement harness executes a case's shipped tests only when every
+    # file lies under this root; None = never (the lane reports skipped)
+    trusted_test_root: str | None = None
+    # execute shipped tests even where no OS sandbox (seatbelt/bubblewrap) is
+    # available; recorded on every result as `sandbox: none`. Default False:
+    # the lane is skipped instead (unknown, never a pass).
+    allow_unsandboxed_tests: bool = False
     verify_tests: bool = True  # run the diff's own tests sandboxed; a failing
     # diff is a deterministic Critical (prompt-only tracing missed planted bugs)
     signature_vote_n: int = Field(default=3, ge=1, le=9)
@@ -580,6 +606,12 @@ class RepoConfig(_StrictModel):
     gatekeeper: bool = True  # nit-filter second pass (fail-open)
     issues_enabled: bool = False  # issues-lane triage (comment-only)
     static_checks: bool = False  # opt-in deterministic MP1-MP9 static checks
+    # project law: exceptions a broad handler must re-raise (MP1, Major); empty for a
+    # universal reviewer — validated by config_law.GuardLaw (no broad names)
+    static_guard_exceptions: GuardLaw = ()
+    # classes that catch a guard by ancestry (both guards derive from RuntimeError
+    # here); a handler naming one is judged like a handler naming the guards
+    static_guard_bases: GuardLaw = ()
     static_only: bool = False  # deterministic-only mode: zero LLM calls
     comorbidity_sweep: bool = False  # opt-in recursive comorbidity twin-hunting sweep
     bot_login: str = Field(default="fl4write[bot]", min_length=1)  # the account comments post AS; the

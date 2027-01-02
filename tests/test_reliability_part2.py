@@ -152,7 +152,7 @@ class TestSignatureVote:
         config = _offline_config().model_copy(update={"signature_vote_n": 3})
         cache_dir = tmp_path / "rel-cache"
         det_ids = corpus.DETERMINISM_SAMPLE
-        n_cases = len(corpus.DEFECT_CASES) + len(corpus.CLEAN_CASES)
+        n_cases = sum(len(x) for x in rel._corpus_sets("v2")[:2])  # the default corpus is the frozen v2
         per_case_calls = (2 * len(det_ids) + n_cases) * 3
         r1 = rel.run_measurement(config, runs=2, determinism_ids=det_ids,
                                  cache_dir=cache_dir, out_dir=tmp_path / "out")

@@ -1,0 +1,4896 @@
+{
+ "cases": {
+  "hist-0090d53cf9": {
+   "after_lines": [
+    1,
+    9,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    58,
+    59,
+    60,
+    61,
+    62,
+    63,
+    64,
+    65,
+    66,
+    67,
+    68,
+    69,
+    70,
+    71,
+    72,
+    73,
+    156,
+    157,
+    246
+   ],
+   "after_window": [
+    43,
+    313
+   ],
+   "before_lines": [
+    1,
+    9,
+    50,
+    51,
+    52,
+    53,
+    136,
+    137,
+    138,
+    227
+   ],
+   "before_window": [
+    41,
+    292
+   ],
+   "fix": "0090d53cf9ed6d5af2809fe053efb5292df42117",
+   "id": "hist-0090d53cf9",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "custom",
+    "identities",
+    "paths",
+    "preserve",
+    "unicode"
+   ],
+   "path": "fl4write/renderer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_rule_identity.py",
+    "tests/test_unicode_diff_grounding.py"
+   ],
+   "verified": false
+  },
+  "hist-0a6bb8cf31": {
+   "after_lines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    39,
+    85
+   ],
+   "after_window": [
+    71,
+    179
+   ],
+   "before_lines": [
+    28,
+    74
+   ],
+   "before_window": [
+    68,
+    165
+   ],
+   "fix": "0a6bb8cf3191b9dd2f4d13ca13abcb180fc0c8b4",
+   "id": "hist-0a6bb8cf31",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "bound",
+    "degrades",
+    "forgeerror",
+    "forges",
+    "oversize",
+    "reads"
+   ],
+   "path": "fl4write/forges.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-1434a12a31": {
+   "after_lines": [
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    86,
+    87,
+    88,
+    116,
+    154,
+    155,
+    156,
+    183,
+    184,
+    185,
+    186,
+    187,
+    188
+   ],
+   "after_window": [
+    52,
+    240
+   ],
+   "before_lines": [
+    4,
+    63,
+    64,
+    65,
+    93,
+    131,
+    132,
+    133,
+    160,
+    161,
+    162
+   ],
+   "before_window": [
+    49,
+    211
+   ],
+   "fix": "1434a12a31e703dcaacafdb1b2d996aef94b8040",
+   "id": "hist-1434a12a31",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "appauth",
+    "bound",
+    "cache",
+    "delta",
+    "errors",
+    "grants",
+    "token"
+   ],
+   "path": "fl4write/appauth.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_appauth.py"
+   ],
+   "verified": false
+  },
+  "hist-1c4ec7036d": {
+   "after_lines": [
+    19,
+    20,
+    21,
+    33,
+    34,
+    35
+   ],
+   "after_window": [
+    303,
+    339
+   ],
+   "before_lines": [
+    18,
+    29
+   ],
+   "before_window": [
+    303,
+    333
+   ],
+   "fix": "1c4ec7036da793e5e828803d06c6e88e267a0d5b",
+   "id": "hist-1c4ec7036d",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "expose",
+    "precision",
+    "reliability",
+    "severity",
+    "trend",
+    "worst"
+   ],
+   "path": "fl4write/reliability.py",
+   "repo": "",
+   "tests": [
+    "tests/test_reliability.py"
+   ],
+   "verified": false
+  },
+  "hist-1d396bd978": {
+   "after_lines": [
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    28
+   ],
+   "after_window": [
+    404,
+    443
+   ],
+   "before_lines": [
+    17,
+    18,
+    23
+   ],
+   "before_window": [
+    404,
+    438
+   ],
+   "fix": "1d396bd978707831072eef30972a0dc2d144eb80",
+   "id": "hist-1d396bd978",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "envelope",
+    "recon",
+    "system",
+    "validates"
+   ],
+   "path": "fl4write/exhaustive.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_cascade.py"
+   ],
+   "verified": false
+  },
+  "hist-1dd1fe7b77": {
+   "after_lines": [
+    1,
+    160,
+    161,
+    162,
+    163,
+    164,
+    165,
+    166,
+    167,
+    168,
+    169,
+    170,
+    171,
+    172,
+    173,
+    174,
+    175,
+    176,
+    177,
+    178,
+    179,
+    180,
+    181,
+    182,
+    183,
+    184,
+    185,
+    186,
+    187,
+    272,
+    273,
+    274,
+    275,
+    276,
+    277,
+    278,
+    279,
+    280,
+    281,
+    282,
+    292,
+    293,
+    294,
+    295,
+    296,
+    297,
+    298,
+    299,
+    300,
+    301,
+    302,
+    303,
+    304,
+    305,
+    306
+   ],
+   "after_window": [
+    32,
+    400
+   ],
+   "before_lines": [
+    1,
+    159,
+    244,
+    245,
+    246,
+    255
+   ],
+   "before_window": [
+    31,
+    348
+   ],
+   "fix": "1dd1fe7b7797b81aa16fefa25f8631299d375eca",
+   "id": "hist-1dd1fe7b77",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "adjudicated",
+    "anchored",
+    "calibration",
+    "ceiling",
+    "claim",
+    "conclusion",
+    "contradiction",
+    "critical",
+    "escapes",
+    "failure",
+    "gates",
+    "integrity",
+    "learnings",
+    "liminal",
+    "message",
+    "pilot",
+    "pinning",
+    "quality",
+    "registry",
+    "regression",
+    "round",
+    "runnable",
+    "sample",
+    "severity",
+    "terminal",
+    "test_cmd",
+    "testing",
+    "tests"
+   ],
+   "path": "fl4write/analyzer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_analyzer_gates.py"
+   ],
+   "verified": false
+  },
+  "hist-227ed36e22": {
+   "after_lines": [
+    107,
+    108
+   ],
+   "after_window": [
+    198,
+    333
+   ],
+   "before_lines": [
+    107
+   ],
+   "before_window": [
+    198,
+    332
+   ],
+   "fix": "227ed36e220c3b5a2fcc3fd6baa681f0b329a36c",
+   "id": "hist-227ed36e22",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "configured",
+    "fallback",
+    "identity",
+    "preserve",
+    "review"
+   ],
+   "path": "fl4write/cli.py",
+   "repo": "",
+   "tests": [
+    "tests/test_cli_pat_identity.py"
+   ],
+   "verified": false
+  },
+  "hist-23641110bc": {
+   "after_lines": [
+    1,
+    24,
+    25,
+    404,
+    405,
+    406,
+    407
+   ],
+   "after_window": [
+    9,
+    433
+   ],
+   "before_lines": [
+    1,
+    23,
+    401
+   ],
+   "before_window": [
+    8,
+    426
+   ],
+   "fix": "23641110bc4ebdbd49291f14076ec2f366edf9bc",
+   "id": "hist-23641110bc",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "boundary",
+    "comments",
+    "drops",
+    "extraction",
+    "logged",
+    "review"
+   ],
+   "path": "fl4write/exhaustive.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_source_identity.py",
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-34796bf19e": {
+   "after_lines": [
+    45,
+    46,
+    47,
+    48,
+    84,
+    85,
+    86,
+    87,
+    88,
+    89,
+    90,
+    91,
+    92,
+    93,
+    94,
+    95,
+    272,
+    273,
+    390,
+    394,
+    402,
+    417,
+    422,
+    468,
+    469,
+    470,
+    471,
+    472,
+    473
+   ],
+   "after_window": [
+    715,
+    1213
+   ],
+   "before_lines": [
+    45,
+    80,
+    256,
+    372,
+    375,
+    382,
+    396,
+    400,
+    446
+   ],
+   "before_window": [
+    715,
+    1186
+   ],
+   "fix": "34796bf19e197bd015b957d8c375212bbb46767d",
+   "id": "hist-34796bf19e",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "belts",
+    "defer",
+    "guards",
+    "parking",
+    "prune",
+    "round",
+    "state",
+    "unlink"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-370f5d5260": {
+   "after_lines": [
+    1,
+    2,
+    5,
+    6,
+    7,
+    8,
+    9,
+    13,
+    14,
+    15,
+    16,
+    119,
+    120,
+    121,
+    122,
+    132,
+    133,
+    134
+   ],
+   "after_window": [
+    1032,
+    1195
+   ],
+   "before_lines": [
+    1,
+    4,
+    5,
+    8,
+    111,
+    121
+   ],
+   "before_window": [
+    1032,
+    1182
+   ],
+   "fix": "370f5d5260001ad3277aa0c06cd0e1a448897913",
+   "id": "hist-370f5d5260",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "aware",
+    "deadline",
+    "evaluation",
+    "green",
+    "helper",
+    "review"
+   ],
+   "path": "fl4write/executor.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-379068a8d5": {
+   "after_lines": [
+    1,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    24,
+    52,
+    102,
+    145,
+    146,
+    147,
+    152,
+    154,
+    158,
+    159,
+    160,
+    161,
+    162,
+    163,
+    174,
+    181,
+    182,
+    183,
+    184
+   ],
+   "after_window": [
+    25,
+    211
+   ],
+   "before_lines": [
+    1,
+    9,
+    11,
+    39,
+    89,
+    132,
+    133,
+    139,
+    140,
+    142,
+    145,
+    156,
+    163,
+    164
+   ],
+   "before_window": [
+    24,
+    190
+   ],
+   "fix": "379068a8d5acab56af09b711ac2810863bb0c85e",
+   "id": "hist-379068a8d5",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "appauth",
+    "bounded",
+    "cache",
+    "exact",
+    "grant",
+    "match",
+    "reads",
+    "verify"
+   ],
+   "path": "fl4write/appauth.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_appauth.py"
+   ],
+   "verified": false
+  },
+  "hist-38de6d35e8": {
+   "after_lines": [
+    1,
+    118,
+    119,
+    120,
+    121,
+    122,
+    123,
+    131,
+    132,
+    133,
+    134,
+    155
+   ],
+   "after_window": [
+    35,
+    190
+   ],
+   "before_lines": [
+    1,
+    118,
+    125,
+    145
+   ],
+   "before_window": [
+    34,
+    179
+   ],
+   "fix": "38de6d35e841e0cb4c96a2f79e842929f54cc21e",
+   "id": "hist-38de6d35e8",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "appauth",
+    "cache",
+    "repository",
+    "scoped",
+    "tokens"
+   ],
+   "path": "fl4write/appauth.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_appauth.py"
+   ],
+   "verified": false
+  },
+  "hist-40d250c9b7": {
+   "after_lines": [
+    20,
+    21,
+    22,
+    23,
+    24,
+    25
+   ],
+   "after_window": [
+    181,
+    245
+   ],
+   "before_lines": [
+    19
+   ],
+   "before_window": [
+    181,
+    239
+   ],
+   "fix": "40d250c9b78d6c6c251c95ac6d498bac257a9ca8",
+   "id": "hist-40d250c9b7",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "dirty",
+    "exhaustive",
+    "finding",
+    "prompts",
+    "refuse",
+    "repair",
+    "sources"
+   ],
+   "path": "fl4write/exhaustive_fix.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_source_identity.py"
+   ],
+   "verified": false
+  },
+  "hist-46c27ef3a9": {
+   "after_lines": [
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    45,
+    46,
+    236,
+    237,
+    238,
+    239,
+    240,
+    241,
+    242
+   ],
+   "after_window": [
+    51,
+    406
+   ],
+   "before_lines": [
+    37,
+    38,
+    39,
+    40,
+    41,
+    43,
+    232
+   ],
+   "before_window": [
+    51,
+    396
+   ],
+   "fix": "46c27ef3a9a76f333f9df692de5186afc30f72fd",
+   "id": "hist-46c27ef3a9",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "executable",
+    "incomplete",
+    "intake",
+    "preserve",
+    "snapshots"
+   ],
+   "path": "fl4write/issues.py",
+   "repo": "",
+   "tests": [
+    "tests/test_issue_row_retry.py",
+    "tests/test_pack_executable.py"
+   ],
+   "verified": false
+  },
+  "hist-47ea58c2cf": {
+   "after_lines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    87,
+    88,
+    89
+   ],
+   "after_window": [
+    172,
+    283
+   ],
+   "before_lines": [
+    70
+   ],
+   "before_window": [
+    172,
+    264
+   ],
+   "fix": "47ea58c2cf7f4d1d1f269188ca71e05b5994c96b",
+   "id": "hist-47ea58c2cf",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "adapter",
+    "annotations",
+    "bounds",
+    "budget",
+    "containment",
+    "cycle",
+    "model",
+    "numeric",
+    "round",
+    "route",
+    "trees",
+    "validation"
+   ],
+   "path": "fl4write/cli.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-5452139539": {
+   "after_lines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    32,
+    37,
+    39,
+    51,
+    348,
+    349,
+    350,
+    351,
+    352
+   ],
+   "after_window": [
+    43,
+    396
+   ],
+   "before_lines": [
+    24,
+    29,
+    31,
+    43,
+    340,
+    341
+   ],
+   "before_window": [
+    43,
+    385
+   ],
+   "fix": "54521395392a3acada143360621d31d72789b9b5",
+   "id": "hist-5452139539",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "incomplete",
+    "listings",
+    "retain",
+    "retries"
+   ],
+   "path": "fl4write/issues.py",
+   "repo": "",
+   "tests": [
+    "tests/test_issue_retry_listing.py"
+   ],
+   "verified": false
+  },
+  "hist-56af12b79f": {
+   "after_lines": [
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    462,
+    466
+   ],
+   "after_window": [
+    100,
+    574
+   ],
+   "before_lines": [
+    2,
+    3,
+    4,
+    437,
+    441
+   ],
+   "before_window": [
+    100,
+    549
+   ],
+   "fix": "56af12b79f3724fa7d57741aed7bf833c24250b2",
+   "id": "hist-56af12b79f",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "generation",
+    "preserve",
+    "repair",
+    "replay",
+    "source"
+   ],
+   "path": "fl4write/exhaustive_fix.py",
+   "repo": "",
+   "tests": [
+    "tests/test_prepared_patch_replay.py"
+   ],
+   "verified": false
+  },
+  "hist-583653a15c": {
+   "after_lines": [
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    381,
+    382,
+    383,
+    384,
+    673,
+    674,
+    675,
+    676,
+    677,
+    678,
+    679,
+    680,
+    681,
+    682,
+    683,
+    684
+   ],
+   "after_window": [
+    107,
+    808
+   ],
+   "before_lines": [
+    48,
+    49,
+    376,
+    665,
+    666,
+    667
+   ],
+   "before_window": [
+    107,
+    791
+   ],
+   "fix": "583653a15c3eeec53ac4ecea3d5bf9d9267ad9ca",
+   "id": "hist-583653a15c",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "budget",
+    "containment",
+    "cycle",
+    "defers",
+    "drifted",
+    "forge",
+    "overrun",
+    "overrunning",
+    "persisted",
+    "phase",
+    "retro",
+    "round",
+    "severities",
+    "skips",
+    "sweep",
+    "verify_tests",
+    "vocab"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-60f2b7354f": {
+   "after_lines": [
+    1,
+    314,
+    333,
+    334,
+    335,
+    336,
+    342,
+    344,
+    499,
+    500,
+    505,
+    506,
+    514,
+    1753,
+    1754,
+    1755,
+    1756,
+    1757,
+    1758,
+    1759
+   ],
+   "after_window": [
+    38,
+    1809
+   ],
+   "before_lines": [
+    1,
+    314,
+    332,
+    339,
+    340,
+    495,
+    500,
+    508,
+    1746
+   ],
+   "before_window": [
+    37,
+    1796
+   ],
+   "fix": "60f2b7354f02cad818c5a8d6396810e44506da06",
+   "id": "hist-60f2b7354f",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "coverage",
+    "defects",
+    "lifecycle",
+    "repair",
+    "round",
+    "source"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_fix.py",
+    "tests/test_gauntlet_fixes.py",
+    "tests/test_quality_tranche.py",
+    "tests/test_round18.py"
+   ],
+   "verified": false
+  },
+  "hist-64cba66786": {
+   "after_lines": [
+    5,
+    6,
+    7,
+    8
+   ],
+   "after_window": [
+    184,
+    219
+   ],
+   "before_lines": [
+    5
+   ],
+   "before_window": [
+    184,
+    216
+   ],
+   "fix": "64cba66786cc0a51e76a7140519e3f7c59943df5",
+   "id": "hist-64cba66786",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "clock",
+    "epoch",
+    "tiers"
+   ],
+   "path": "fl4write/tiers.py",
+   "repo": "",
+   "tests": [
+    "tests/test_tiers.py"
+   ],
+   "verified": false
+  },
+  "hist-658b1ecd09": {
+   "after_lines": [
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45
+   ],
+   "after_window": [
+    97,
+    154
+   ],
+   "before_lines": [
+    38,
+    39,
+    40
+   ],
+   "before_window": [
+    97,
+    149
+   ],
+   "fix": "658b1ecd09864db85b636e77a5f9e463685c7c23",
+   "id": "hist-658b1ecd09",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "ancestor",
+    "bundle",
+    "compare",
+    "review"
+   ],
+   "path": "fl4write/exhaustive_evidence.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_repair.py"
+   ],
+   "verified": false
+  },
+  "hist-66c9f278f1": {
+   "after_lines": [
+    197,
+    209,
+    226,
+    1665,
+    1666
+   ],
+   "after_window": [
+    127,
+    1811
+   ],
+   "before_lines": [
+    197,
+    208,
+    225,
+    1664
+   ],
+   "before_window": [
+    127,
+    1809
+   ],
+   "fix": "66c9f278f117b28e3e902d45fe572be1b35b20b2",
+   "id": "hist-66c9f278f1",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "boundaries",
+    "forge",
+    "freshness",
+    "merge",
+    "postmerge",
+    "preserve"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_round18.py"
+   ],
+   "verified": false
+  },
+  "hist-6820374967": {
+   "after_lines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    23,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    58,
+    59,
+    60
+   ],
+   "after_window": [
+    107,
+    172
+   ],
+   "before_lines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    18,
+    19,
+    20,
+    21,
+    22,
+    42
+   ],
+   "before_window": [
+    107,
+    154
+   ],
+   "fix": "6820374967e79ef923edec540649e6d75f985aeb",
+   "id": "hist-6820374967",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "comments",
+    "first",
+    "fixpoint",
+    "scrub",
+    "whole"
+   ],
+   "path": "fl4write/scrub.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-6b97d2654a": {
+   "after_lines": [
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35
+   ],
+   "after_window": [
+    183,
+    232
+   ],
+   "before_lines": [
+    136
+   ],
+   "before_window": [
+    61,
+    268
+   ],
+   "fix": "6b97d2654a4ed297673add2bee35312be500cccd",
+   "id": "hist-6b97d2654a",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "adapter",
+    "anchor",
+    "annotations",
+    "cause",
+    "ci_watch",
+    "findings",
+    "github",
+    "level",
+    "mints",
+    "path_is_file",
+    "paths",
+    "regression",
+    "tests"
+   ],
+   "path": "fl4write/forges.py",
+   "repo": "",
+   "tests": [
+    "tests/test_ciwatch.py"
+   ],
+   "verified": false
+  },
+  "hist-6f1b36c5cc": {
+   "after_lines": [
+    57,
+    58
+   ],
+   "after_window": [
+    731,
+    813
+   ],
+   "before_lines": [
+    57
+   ],
+   "before_window": [
+    731,
+    812
+   ],
+   "fix": "6f1b36c5cc4cf6067d1c03114b8b68f2b5ffcde4",
+   "id": "hist-6f1b36c5cc",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "analyzer",
+    "events",
+    "include",
+    "slack_reliance"
+   ],
+   "path": "fl4write/analyzer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_truncated_grounding.py"
+   ],
+   "verified": false
+  },
+  "hist-727b9b4d58": {
+   "after_lines": [
+    29,
+    342,
+    347,
+    354,
+    359,
+    866,
+    1067,
+    1072,
+    1080,
+    1088,
+    1118,
+    1119,
+    1122,
+    1142,
+    1143,
+    1144,
+    1195,
+    1196,
+    1197,
+    1207,
+    1670,
+    1671
+   ],
+   "after_window": [
+    72,
+    1791
+   ],
+   "before_lines": [
+    28,
+    340,
+    344,
+    350,
+    354,
+    861,
+    1061,
+    1065,
+    1072,
+    1079,
+    1108,
+    1111,
+    1130,
+    1180,
+    1190,
+    1653
+   ],
+   "before_window": [
+    72,
+    1773
+   ],
+   "fix": "727b9b4d5815143cdb6e6f9b27c3609e44ace809",
+   "id": "hist-727b9b4d58",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "findings",
+    "project",
+    "repair",
+    "round",
+    "seven",
+    "whole"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_round17.py"
+   ],
+   "verified": false
+  },
+  "hist-73a482b8d4": {
+   "after_lines": [
+    25,
+    26
+   ],
+   "after_window": [
+    100,
+    142
+   ],
+   "before_lines": [
+    25
+   ],
+   "before_window": [
+    100,
+    141
+   ],
+   "fix": "73a482b8d483fb458637e6b57be646416028fecb",
+   "id": "hist-73a482b8d4",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "compact",
+    "matches",
+    "overlapping",
+    "reject",
+    "repair"
+   ],
+   "path": "fl4write/exhaustive_fix.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_fix.py"
+   ],
+   "verified": false
+  },
+  "hist-7719c99512": {
+   "after_lines": [
+    72,
+    73,
+    74,
+    75,
+    76,
+    77,
+    78,
+    79,
+    80,
+    81,
+    82
+   ],
+   "after_window": [
+    1792,
+    2006
+   ],
+   "before_lines": [
+    72
+   ],
+   "before_window": [
+    1792,
+    1996
+   ],
+   "fix": "7719c99512eabc6caad2371beca88a2c851f1f19",
+   "id": "hist-7719c99512",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "alerts",
+    "engine",
+    "merge",
+    "resume",
+    "stalled"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_fix_deadline_retry.py"
+   ],
+   "verified": false
+  },
+  "hist-786287149f": {
+   "after_lines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    28,
+    95,
+    96,
+    97
+   ],
+   "after_window": [
+    121,
+    217
+   ],
+   "before_lines": [
+    6,
+    73
+   ],
+   "before_window": [
+    116,
+    188
+   ],
+   "fix": "786287149f818351d45f8fa69e55c04ac49e8cb5",
+   "id": "hist-786287149f",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "across",
+    "bounded",
+    "carry",
+    "identity",
+    "reconcile",
+    "state",
+    "validated"
+   ],
+   "path": "fl4write/state.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-7ebed0763e": {
+   "after_lines": [
+    1,
+    345,
+    346,
+    347,
+    348,
+    349
+   ],
+   "after_window": [
+    29,
+    567
+   ],
+   "before_lines": [
+    1,
+    344
+   ],
+   "before_window": [
+    29,
+    562
+   ],
+   "fix": "7ebed0763e41b85d449c3201a894359d478408a3",
+   "id": "hist-7ebed0763e",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "_forge",
+    "behind",
+    "exhaustive_fix",
+    "residual",
+    "writeguard"
+   ],
+   "path": "fl4write/exhaustive_fix.py",
+   "repo": "",
+   "tests": [
+    "tests/test_writeguard.py"
+   ],
+   "verified": false
+  },
+  "hist-7f406d1b35": {
+   "after_lines": [
+    12,
+    13,
+    14,
+    15,
+    16,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25
+   ],
+   "after_window": [
+    571,
+    633
+   ],
+   "before_lines": [
+    12,
+    13,
+    14,
+    16
+   ],
+   "before_window": [
+    571,
+    624
+   ],
+   "fix": "7f406d1b35b7e484890bec44d7305eb5b49f922a",
+   "id": "hist-7f406d1b35",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "certify",
+    "dialects",
+    "exhaustive",
+    "fatal",
+    "junit",
+    "mixed",
+    "namespace",
+    "stays",
+    "uniform"
+   ],
+   "path": "fl4write/exhaustive.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive.py",
+    "tests/test_exhaustive_repair.py"
+   ],
+   "verified": false
+  },
+  "hist-826db89ad6": {
+   "after_lines": [
+    10,
+    11,
+    12,
+    13,
+    108,
+    109,
+    110,
+    111,
+    112,
+    113,
+    114,
+    268,
+    269,
+    270,
+    271,
+    272,
+    273,
+    274,
+    275,
+    276,
+    277,
+    278,
+    279
+   ],
+   "after_window": [
+    184,
+    499
+   ],
+   "before_lines": [
+    10,
+    105,
+    106,
+    260
+   ],
+   "before_window": [
+    184,
+    480
+   ],
+   "fix": "826db89ad64f12d857478ad5958bdcff9ce89eac",
+   "id": "hist-826db89ad6",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "clamps",
+    "count",
+    "quick",
+    "reliability",
+    "stale",
+    "trend"
+   ],
+   "path": "fl4write/reliability.py",
+   "repo": "",
+   "tests": [
+    "tests/test_reliability.py"
+   ],
+   "verified": false
+  },
+  "hist-85cac0363f": {
+   "after_lines": [
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    671,
+    672,
+    673,
+    674,
+    675,
+    676,
+    677,
+    678,
+    679,
+    680,
+    681,
+    682
+   ],
+   "after_window": [
+    1204,
+    2028
+   ],
+   "before_lines": [
+    27,
+    28,
+    660
+   ],
+   "before_window": [
+    1204,
+    2006
+   ],
+   "fix": "85cac0363faa4e72c4584e9b8bdb25793e258aad",
+   "id": "hist-85cac0363f",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "clean",
+    "engine",
+    "gated",
+    "guard",
+    "reconcile",
+    "retro"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_fix_deadline_retry.py",
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-8734a11d62": {
+   "after_lines": [
+    22,
+    23,
+    24,
+    25,
+    35,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44
+   ],
+   "after_window": [
+    164,
+    209
+   ],
+   "before_lines": [
+    22,
+    23,
+    33,
+    36,
+    37
+   ],
+   "before_window": [
+    164,
+    202
+   ],
+   "fix": "8734a11d6211a093fadb441b602c992cfc5fe1d5",
+   "id": "hist-8734a11d62",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "carry",
+    "context",
+    "count",
+    "lines",
+    "review",
+    "spans",
+    "types"
+   ],
+   "path": "fl4write/analyzer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_fix_deadline_retry.py",
+    "tests/test_grounding_holes.py"
+   ],
+   "verified": false
+  },
+  "hist-877f4219a1": {
+   "after_lines": [
+    18,
+    19,
+    52,
+    53,
+    54,
+    127,
+    129,
+    130,
+    140,
+    142,
+    143,
+    144
+   ],
+   "after_window": [
+    119,
+    264
+   ],
+   "before_lines": [
+    18,
+    19,
+    51,
+    53,
+    126,
+    128,
+    139,
+    141,
+    142
+   ],
+   "before_window": [
+    119,
+    262
+   ],
+   "fix": "877f4219a16ae1ced961a1ed342e6f49f0ac812c",
+   "id": "hist-877f4219a1",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "floor",
+    "gatekeeper",
+    "mutation",
+    "restore",
+    "score"
+   ],
+   "path": "fl4write/gatekeeper.py",
+   "repo": "",
+   "tests": [
+    "tests/test_mutation_pins_gatekeeper.py"
+   ],
+   "verified": false
+  },
+  "hist-886012b5d5": {
+   "after_lines": [
+    14,
+    15,
+    16,
+    17,
+    18,
+    47,
+    65
+   ],
+   "after_window": [
+    699,
+    792
+   ],
+   "before_lines": [
+    13,
+    42,
+    60
+   ],
+   "before_window": [
+    699,
+    787
+   ],
+   "fix": "886012b5d56c027be5b1a5084cc2700b1a81f5a7",
+   "id": "hist-886012b5d5",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "analyzer",
+    "diffs",
+    "ground",
+    "model",
+    "truncated"
+   ],
+   "path": "fl4write/analyzer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_truncated_grounding.py"
+   ],
+   "verified": false
+  },
+  "hist-89deb7cafd": {
+   "after_lines": [
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    29,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    380,
+    381,
+    382,
+    383,
+    384,
+    385,
+    387,
+    388,
+    389,
+    391,
+    652,
+    653,
+    654,
+    655
+   ],
+   "after_window": [
+    164,
+    854
+   ],
+   "before_lines": [
+    2,
+    5,
+    7,
+    10,
+    11,
+    12,
+    354,
+    356,
+    358,
+    619
+   ],
+   "before_window": [
+    164,
+    818
+   ],
+   "fix": "89deb7cafd124931bdabb2c65c45541368b0ebc9",
+   "id": "hist-89deb7cafd",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "analyzer",
+    "blocks",
+    "lines",
+    "reject",
+    "spans",
+    "ungroundable",
+    "visible"
+   ],
+   "path": "fl4write/analyzer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_grounding_holes.py"
+   ],
+   "verified": false
+  },
+  "hist-9269b4388b": {
+   "after_lines": [
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21
+   ],
+   "after_window": [
+    44,
+    64
+   ],
+   "before_lines": [
+    10,
+    11,
+    12
+   ],
+   "before_window": [
+    44,
+    55
+   ],
+   "fix": "9269b4388b43e34c305c0ada04f8476a61a07532",
+   "id": "hist-9269b4388b",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "centrally",
+    "close",
+    "failed",
+    "model",
+    "protect",
+    "responses",
+    "suite",
+    "transport",
+    "warning"
+   ],
+   "path": "fl4write/http_client.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes_part3.py",
+    "tests/test_lane1_transport_forgejo_docker.py",
+    "tests/test_mutation_pins_forges.py",
+    "tests/test_protected_policy_coverage.py",
+    "tests/test_ultraqa_wave6.py"
+   ],
+   "verified": false
+  },
+  "hist-986b5c546f": {
+   "after_lines": [
+    50,
+    51,
+    52
+   ],
+   "after_window": [
+    46,
+    107
+   ],
+   "before_lines": [
+    49
+   ],
+   "before_window": [
+    46,
+    104
+   ],
+   "fix": "986b5c546f58176b4a5a94bafaa11246bd1c767f",
+   "id": "hist-986b5c546f",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "exhaustive",
+    "findings"
+   ],
+   "path": "fl4write/analyzer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_unicode_diff_paths.py"
+   ],
+   "verified": false
+  },
+  "hist-9e2ea2e747": {
+   "after_lines": [
+    10,
+    11,
+    12,
+    13,
+    14,
+    25,
+    26,
+    28,
+    29,
+    30,
+    31,
+    32,
+    35,
+    36,
+    37
+   ],
+   "after_window": [
+    352,
+    397
+   ],
+   "before_lines": [
+    9,
+    20,
+    21,
+    23,
+    24,
+    26,
+    29,
+    30,
+    31,
+    32,
+    33
+   ],
+   "before_window": [
+    352,
+    393
+   ],
+   "fix": "9e2ea2e747c81544a91da9118d74f13eef280f8e",
+   "id": "hist-9e2ea2e747",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "chatter",
+    "chunk",
+    "consecutive",
+    "cross",
+    "detail",
+    "dropped",
+    "fatal",
+    "findings",
+    "killed",
+    "misquote",
+    "pinned",
+    "recon",
+    "round",
+    "rounds",
+    "shapeless",
+    "stays",
+    "tests",
+    "verbatim"
+   ],
+   "path": "fl4write/exhaustive.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_source_identity.py"
+   ],
+   "verified": false
+  },
+  "hist-9f47cd84c0": {
+   "after_lines": [
+    9,
+    10,
+    11,
+    12,
+    13,
+    26,
+    27,
+    28,
+    29,
+    30,
+    32,
+    49,
+    137,
+    138,
+    139,
+    140
+   ],
+   "after_window": [
+    65,
+    205
+   ],
+   "before_lines": [
+    9,
+    22,
+    23,
+    24,
+    25,
+    26,
+    28,
+    29,
+    46,
+    134
+   ],
+   "before_window": [
+    65,
+    199
+   ],
+   "fix": "9f47cd84c048f16922aa92c8ab9bc58fda0b1e10",
+   "id": "hist-9f47cd84c0",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "accounting",
+    "breadth",
+    "close",
+    "credential",
+    "heading",
+    "identity",
+    "lossless",
+    "render",
+    "round",
+    "route",
+    "rule_id",
+    "schema",
+    "scrub",
+    "single",
+    "source",
+    "validation",
+    "whole"
+   ],
+   "path": "fl4write/renderer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-a18e708156": {
+   "after_lines": [
+    39,
+    40,
+    41,
+    44
+   ],
+   "after_window": [
+    100,
+    156
+   ],
+   "before_lines": [
+    39,
+    42
+   ],
+   "before_window": [
+    100,
+    154
+   ],
+   "fix": "a18e708156abde4b3ec171f7a8376cae68e74b78",
+   "id": "hist-a18e708156",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "coercion",
+    "issues",
+    "numeric",
+    "rejects",
+    "strings",
+    "triage"
+   ],
+   "path": "fl4write/issues.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-a2f349ae0e": {
+   "after_lines": [
+    38,
+    39,
+    40,
+    41,
+    42
+   ],
+   "after_window": [
+    415,
+    472
+   ],
+   "before_lines": [
+    37
+   ],
+   "before_window": [
+    415,
+    467
+   ],
+   "fix": "a2f349ae0e2c6f8ee5b49ba59acf498c3bb4a1a8",
+   "id": "hist-a2f349ae0e",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "errors",
+    "gates",
+    "measurement",
+    "reliability"
+   ],
+   "path": "fl4write/reliability.py",
+   "repo": "",
+   "tests": [
+    "tests/test_reliability.py"
+   ],
+   "verified": false
+  },
+  "hist-a48bdb3db7": {
+   "after_lines": [
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    39,
+    40,
+    41,
+    42
+   ],
+   "after_window": [
+    1,
+    68
+   ],
+   "before_lines": [
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    28,
+    29,
+    30,
+    33
+   ],
+   "before_window": [
+    1,
+    59
+   ],
+   "fix": "a48bdb3db7be758fc8dfe0d58b55c391c8a1479b",
+   "id": "hist-a48bdb3db7",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "egress",
+    "paths",
+    "policy",
+    "protect",
+    "protected",
+    "split",
+    "tooling",
+    "trust"
+   ],
+   "path": "fl4write/mergepolicy.py",
+   "repo": "",
+   "tests": [
+    "tests/test_protected_policy_coverage.py"
+   ],
+   "verified": false
+  },
+  "hist-a5637818a1": {
+   "after_lines": [
+    75,
+    79,
+    92,
+    749,
+    753,
+    778
+   ],
+   "after_window": [
+    107,
+    900
+   ],
+   "before_lines": [
+    74,
+    77,
+    90,
+    746,
+    749,
+    774
+   ],
+   "before_window": [
+    107,
+    896
+   ],
+   "fix": "a5637818a1e679c7ee3a3ce9d3e316f69d514c2a",
+   "id": "hist-a5637818a1",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "claim",
+    "comments",
+    "counts",
+    "cycle",
+    "gatekeeper",
+    "longer",
+    "round"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-a56dbd5dac": {
+   "after_lines": [
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31
+   ],
+   "after_window": [
+    570,
+    612
+   ],
+   "before_lines": [
+    205
+   ],
+   "before_window": [
+    379,
+    597
+   ],
+   "fix": "a56dbd5dac95d4f645b7f0a2bcfb91d37d0952d5",
+   "id": "hist-a56dbd5dac",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "finding",
+    "identities",
+    "markers",
+    "positive",
+    "refused",
+    "round",
+    "scenario",
+    "single",
+    "unsafe"
+   ],
+   "path": "fl4write/analyzer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-a7a477827a": {
+   "after_lines": [
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16
+   ],
+   "after_window": [
+    310,
+    504
+   ],
+   "before_lines": [
+    1
+   ],
+   "before_window": [
+    310,
+    489
+   ],
+   "fix": "a7a477827a3373128f90c9215b487768fb363f4f",
+   "id": "hist-a7a477827a",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "analyzer",
+    "extreme",
+    "nesting",
+    "refuse",
+    "valueerror"
+   ],
+   "path": "fl4write/analyzer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-a7e3195f1c": {
+   "after_lines": [
+    15,
+    16,
+    17,
+    18,
+    19
+   ],
+   "after_window": [
+    819,
+    970
+   ],
+   "before_lines": [
+    15
+   ],
+   "before_window": [
+    819,
+    966
+   ],
+   "fix": "a7e3195f1c6e83fd6977d9f40217b574e41886be",
+   "id": "hist-a7e3195f1c",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "forgejo",
+    "forges",
+    "head_sha",
+    "rejects",
+    "string"
+   ],
+   "path": "fl4write/forges.py",
+   "repo": "",
+   "tests": [
+    "tests/test_retro_forgejo.py"
+   ],
+   "verified": false
+  },
+  "hist-a8d136f3b1": {
+   "after_lines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    50,
+    104,
+    105,
+    106,
+    147,
+    148,
+    149
+   ],
+   "after_window": [
+    29,
+    185
+   ],
+   "before_lines": [
+    43,
+    97,
+    138
+   ],
+   "before_window": [
+    27,
+    172
+   ],
+   "fix": "a8d136f3b1efeb5afdd86b3507a96f1805a52181",
+   "id": "hist-a8d136f3b1",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "changed",
+    "identity",
+    "kyanitelabs",
+    "login",
+    "rename",
+    "write"
+   ],
+   "path": "fl4write/forges.py",
+   "repo": "",
+   "tests": [
+    "tests/test_codesitter.py"
+   ],
+   "verified": false
+  },
+  "hist-afb609ccb5": {
+   "after_lines": [
+    35,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    440,
+    441,
+    442,
+    1370,
+    1371,
+    1372,
+    1373,
+    1374,
+    1376,
+    1377,
+    1378
+   ],
+   "after_window": [
+    334,
+    1754
+   ],
+   "before_lines": [
+    36,
+    38,
+    433,
+    1360,
+    1362
+   ],
+   "before_window": [
+    334,
+    1738
+   ],
+   "fix": "afb609ccb55e8074fc34e250eb4e55feb0766afa",
+   "id": "hist-afb609ccb5",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "aware",
+    "deadline",
+    "depth",
+    "engine",
+    "entries",
+    "rails",
+    "rechecks"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_ciwatch.py",
+    "tests/test_fix_deadline_retry.py",
+    "tests/test_fl4write.py",
+    "tests/test_gauntlet_fixes.py",
+    "tests/test_omnisweep.py",
+    "tests/test_quality_tranche.py",
+    "tests/test_round15.py"
+   ],
+   "verified": false
+  },
+  "hist-b1965e6080": {
+   "after_lines": [
+    100,
+    101,
+    102,
+    103,
+    598,
+    620
+   ],
+   "after_window": [
+    1101,
+    1796
+   ],
+   "before_lines": [
+    100,
+    594,
+    615
+   ],
+   "before_window": [
+    1101,
+    1791
+   ],
+   "fix": "b1965e6080c2a1aaaed5fe8b0263cfc118002124",
+   "id": "hist-b1965e6080",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "pruning",
+    "retain",
+    "retries",
+    "retro",
+    "unresolved"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_round17.py"
+   ],
+   "verified": false
+  },
+  "hist-b6057955de": {
+   "after_lines": [
+    1,
+    2,
+    9,
+    291,
+    292,
+    317,
+    318,
+    319,
+    320,
+    321,
+    371,
+    372,
+    388,
+    434,
+    435,
+    568,
+    596,
+    711,
+    1547
+   ],
+   "after_window": [
+    431,
+    1991
+   ],
+   "before_lines": [
+    1,
+    8,
+    290,
+    314,
+    364,
+    380,
+    426,
+    559,
+    587,
+    702,
+    1538
+   ],
+   "before_window": [
+    431,
+    1982
+   ],
+   "fix": "b6057955def88cae6b45f262f7e25bb1d6d31cc5",
+   "id": "hist-b6057955de",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "aware",
+    "deadline",
+    "drain",
+    "engine",
+    "merge",
+    "owned"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py",
+    "tests/test_quality_tranche.py",
+    "tests/test_round18.py"
+   ],
+   "verified": false
+  },
+  "hist-bb3625a18b": {
+   "after_lines": [
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    32,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    66,
+    69,
+    95,
+    96,
+    102,
+    104
+   ],
+   "after_window": [
+    116,
+    246
+   ],
+   "before_lines": [
+    16,
+    18,
+    21,
+    47,
+    50,
+    76,
+    82,
+    84
+   ],
+   "before_window": [
+    116,
+    226
+   ],
+   "fix": "bb3625a18be2416184df01806f2b0029cc65b78e",
+   "id": "hist-bb3625a18b",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "audit",
+    "completed",
+    "exact",
+    "identities",
+    "refresh",
+    "reports",
+    "retain"
+   ],
+   "path": "fl4write/gatekeeper.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gatekeeper_path_identity.py",
+    "tests/test_issue_pagination_param.py",
+    "tests/test_omni_clean_refresh.py"
+   ],
+   "verified": false
+  },
+  "hist-c0b514c8bc": {
+   "after_lines": [
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    54,
+    55,
+    56,
+    57,
+    58,
+    59,
+    60,
+    61,
+    62,
+    72,
+    74,
+    76
+   ],
+   "after_window": [
+    67,
+    149
+   ],
+   "before_lines": [
+    28,
+    29,
+    45,
+    55,
+    57,
+    59
+   ],
+   "before_window": [
+    67,
+    132
+   ],
+   "fix": "c0b514c8bc09bb14ee9e68dcf369f22057b3d030",
+   "id": "hist-c0b514c8bc",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "bools",
+    "comment",
+    "credentials",
+    "drops",
+    "escapes",
+    "false",
+    "headings",
+    "helper",
+    "labels",
+    "lines",
+    "longer",
+    "merge",
+    "paginated",
+    "redacts",
+    "render",
+    "round",
+    "single",
+    "strict",
+    "string",
+    "token",
+    "triage",
+    "truthy",
+    "verify_diff_tests"
+   ],
+   "path": "fl4write/issues.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-c4672b90b5": {
+   "after_lines": [
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17
+   ],
+   "after_window": [
+    29,
+    50
+   ],
+   "before_lines": [
+    7
+   ],
+   "before_window": [
+    29,
+    40
+   ],
+   "fix": "c4672b90b523b01eda3e889cfef3aa9c50ddbf69",
+   "id": "hist-c4672b90b5",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "controlled",
+    "guard",
+    "stream",
+    "telemetry"
+   ],
+   "path": "fl4write/telemetry.py",
+   "repo": "",
+   "tests": [
+    "tests/test_telemetry_instruments.py"
+   ],
+   "verified": false
+  },
+  "hist-c75392ff0d": {
+   "after_lines": [
+    31,
+    32,
+    33,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54
+   ],
+   "after_window": [
+    211,
+    374
+   ],
+   "before_lines": [
+    31,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51,
+    52
+   ],
+   "before_window": [
+    211,
+    372
+   ],
+   "fix": "c75392ff0dff8ff9bd4da5758c6f074c0264ff45",
+   "id": "hist-c75392ff0d",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "defer",
+    "reconcile",
+    "restart",
+    "state",
+    "triage",
+    "uncertain"
+   ],
+   "path": "fl4write/state.py",
+   "repo": "",
+   "tests": [
+    "tests/test_round15.py"
+   ],
+   "verified": false
+  },
+  "hist-ca0d964954": {
+   "after_lines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    36
+   ],
+   "after_window": [
+    142,
+    186
+   ],
+   "before_lines": [
+    29
+   ],
+   "before_window": [
+    142,
+    179
+   ],
+   "fix": "ca0d9649540c70e302bf78fb41d05c8d22015a0f",
+   "id": "hist-ca0d964954",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "identity",
+    "insensitive",
+    "publication",
+    "repository"
+   ],
+   "path": "fl4write/exhaustive_publication.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive.py"
+   ],
+   "verified": false
+  },
+  "hist-cae36ee4ff": {
+   "after_lines": [
+    26,
+    27,
+    28,
+    29,
+    149,
+    158,
+    515,
+    526
+   ],
+   "after_window": [
+    568,
+    1093
+   ],
+   "before_lines": [
+    25,
+    145,
+    154,
+    510,
+    520
+   ],
+   "before_window": [
+    568,
+    1087
+   ],
+   "fix": "cae36ee4ff061bc7ad256c91ece048af90540a7a",
+   "id": "hist-cae36ee4ff",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "audit",
+    "completed",
+    "evaluation",
+    "publish",
+    "readiness",
+    "verify"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_fl4write.py",
+    "tests/test_gauntlet_fixes.py",
+    "tests/test_planted_diffs.py",
+    "tests/test_round15.py"
+   ],
+   "verified": false
+  },
+  "hist-cc37fb30f1": {
+   "after_lines": [
+    7,
+    8,
+    9,
+    10
+   ],
+   "after_window": [
+    121,
+    131
+   ],
+   "before_lines": [
+    7
+   ],
+   "before_window": [
+    121,
+    128
+   ],
+   "fix": "cc37fb30f1dbd45038f928cec41bedab7ea92f8d",
+   "id": "hist-cc37fb30f1",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "across",
+    "carry",
+    "identity",
+    "reconcile",
+    "state",
+    "sweep"
+   ],
+   "path": "fl4write/state.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-cdf2b78fc3": {
+   "after_lines": [
+    24
+   ],
+   "after_window": [
+    300,
+    325
+   ],
+   "aliases": [
+    "hist-fef78d9245"
+   ],
+   "before_lines": [
+    23
+   ],
+   "before_window": [
+    300,
+    324
+   ],
+   "fix": "cdf2b78fc3a1689e646e3526472b515884988f81",
+   "id": "hist-cdf2b78fc3",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "exhaustive",
+    "findings"
+   ],
+   "path": "fl4write/exhaustive.py",
+   "repo": "",
+   "tests": [
+    "tests/test_generated_recon_identity.py"
+   ],
+   "verified": false
+  },
+  "hist-cfa70cf0cb": {
+   "after_lines": [
+    134,
+    135,
+    136,
+    137,
+    138,
+    139
+   ],
+   "after_window": [
+    378,
+    524
+   ],
+   "before_lines": [
+    134
+   ],
+   "before_window": [
+    378,
+    519
+   ],
+   "fix": "cfa70cf0cb58433e3dcac6701f08a6c6bbbe0d19",
+   "id": "hist-cfa70cf0cb",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "shadow",
+    "sweep",
+    "watermark"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_postmerge.py"
+   ],
+   "verified": false
+  },
+  "hist-d0cd7b1506": {
+   "after_lines": [
+    38,
+    39,
+    40,
+    42,
+    43
+   ],
+   "after_window": [
+    429,
+    480
+   ],
+   "before_lines": [
+    37,
+    38
+   ],
+   "before_window": [
+    429,
+    475
+   ],
+   "fix": "d0cd7b1506d6a9e12df20937bd37f7c0d42ce76e",
+   "id": "hist-d0cd7b1506",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "break",
+    "budget",
+    "calls",
+    "failed",
+    "reliability"
+   ],
+   "path": "fl4write/reliability.py",
+   "repo": "",
+   "tests": [
+    "tests/test_reliability.py"
+   ],
+   "verified": false
+  },
+  "hist-d0fbd43951": {
+   "after_lines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    39,
+    40,
+    60,
+    64,
+    66
+   ],
+   "after_window": [
+    331,
+    406
+   ],
+   "before_lines": [
+    1,
+    21,
+    26,
+    27,
+    28,
+    29,
+    31
+   ],
+   "before_window": [
+    331,
+    371
+   ],
+   "fix": "d0fbd4395147b64bc2af8623326018ad0516f045",
+   "id": "hist-d0fbd43951",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "bounds",
+    "ground",
+    "prompts",
+    "recon",
+    "transport",
+    "within"
+   ],
+   "path": "fl4write/exhaustive.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_source_identity.py"
+   ],
+   "verified": false
+  },
+  "hist-d25ef268e9": {
+   "after_lines": [
+    7,
+    8,
+    9,
+    10,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    33,
+    34,
+    37,
+    39,
+    40,
+    41,
+    147,
+    148,
+    149,
+    150,
+    151,
+    152,
+    153,
+    157,
+    158,
+    159,
+    160,
+    161,
+    162,
+    163,
+    166,
+    169
+   ],
+   "after_window": [
+    184,
+    354
+   ],
+   "before_lines": [
+    7,
+    14,
+    16,
+    17,
+    19,
+    21,
+    22,
+    23,
+    129,
+    133,
+    134,
+    135,
+    137,
+    140
+   ],
+   "before_window": [
+    184,
+    325
+   ],
+   "fix": "d25ef268e9a440c5ed4a9a86d4f7ce8edc545c9c",
+   "id": "hist-d25ef268e9",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "missing",
+    "outages",
+    "perfect",
+    "reliability",
+    "scores"
+   ],
+   "path": "fl4write/reliability.py",
+   "repo": "",
+   "tests": [
+    "tests/test_reliability.py"
+   ],
+   "verified": false
+  },
+  "hist-d3933b742c": {
+   "after_lines": [
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20
+   ],
+   "after_window": [
+    34,
+    80
+   ],
+   "before_lines": [
+    6,
+    9,
+    10,
+    11
+   ],
+   "before_window": [
+    34,
+    71
+   ],
+   "fix": "d3933b742c39c30d11f474a4702466c1c6f06710",
+   "id": "hist-d3933b742c",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "archives",
+    "empty",
+    "evidence",
+    "junit",
+    "parity",
+    "refuse",
+    "refused",
+    "sandbox",
+    "symlink",
+    "token"
+   ],
+   "path": "fl4write/exhaustive_sandbox.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_repair.py",
+    "tests/test_exhaustive_sandbox.py"
+   ],
+   "verified": false
+  },
+  "hist-d4fd2e3ba2": {
+   "after_lines": [
+    9,
+    10,
+    11,
+    12,
+    13,
+    14
+   ],
+   "after_window": [
+    37,
+    90
+   ],
+   "before_lines": [
+    9
+   ],
+   "before_window": [
+    37,
+    85
+   ],
+   "fix": "d4fd2e3ba275c912676f95856eb494ab7778b66b",
+   "id": "hist-d4fd2e3ba2",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "evidence",
+    "files",
+    "level",
+    "named"
+   ],
+   "path": "fl4write/exhaustive_evidence.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_repair.py"
+   ],
+   "verified": false
+  },
+  "hist-d59925c861": {
+   "after_lines": [
+    7,
+    8,
+    9,
+    10,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    92,
+    93,
+    248,
+    249,
+    250
+   ],
+   "after_window": [
+    220,
+    482
+   ],
+   "before_lines": [
+    6,
+    36,
+    37,
+    38,
+    39,
+    40,
+    43,
+    44,
+    45,
+    46,
+    47,
+    83,
+    238,
+    239
+   ],
+   "before_window": [
+    220,
+    471
+   ],
+   "fix": "d59925c861faeb026e7a4cdd3acfc333c78eab0a",
+   "id": "hist-d59925c861",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "bounds",
+    "counts",
+    "honest",
+    "legacy",
+    "reliability",
+    "shared",
+    "summary"
+   ],
+   "path": "fl4write/reliability.py",
+   "repo": "",
+   "tests": [
+    "tests/test_reliability.py"
+   ],
+   "verified": false
+  },
+  "hist-d61acaf675": {
+   "after_lines": [
+    1,
+    7,
+    274,
+    275,
+    276,
+    277,
+    278,
+    279
+   ],
+   "after_window": [
+    509,
+    812
+   ],
+   "before_lines": [
+    1,
+    8,
+    274
+   ],
+   "before_window": [
+    509,
+    807
+   ],
+   "fix": "d61acaf6759f41043e8be661ea6e7eb1a1ebb787",
+   "id": "hist-d61acaf675",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "analyzer",
+    "decision",
+    "instrument",
+    "reliance",
+    "slack",
+    "tighten"
+   ],
+   "path": "fl4write/analyzer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_truncated_grounding.py"
+   ],
+   "verified": false
+  },
+  "hist-d66ea88a01": {
+   "after_lines": [
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+   ],
+   "after_window": [
+    627,
+    666
+   ],
+   "before_lines": [
+    3,
+    4,
+    5
+   ],
+   "before_window": [
+    627,
+    663
+   ],
+   "fix": "d66ea88a0142c0c3c2bcafe81be73324be007e43",
+   "id": "hist-d66ea88a01",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "allow",
+    "embedded",
+    "evidence",
+    "exhaustive",
+    "junit",
+    "token"
+   ],
+   "path": "fl4write/exhaustive.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive.py"
+   ],
+   "verified": false
+  },
+  "hist-d736c8de0f": {
+   "after_lines": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    9,
+    10
+   ],
+   "after_window": [
+    88,
+    99
+   ],
+   "before_lines": [
+    1,
+    3
+   ],
+   "before_window": [
+    88,
+    92
+   ],
+   "fix": "d736c8de0fea90d5c96c2e375ece3ecc3079116e",
+   "id": "hist-d736c8de0f",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "contained",
+    "delegate",
+    "exhaustive",
+    "runner",
+    "single"
+   ],
+   "path": "fl4write/exhaustive.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive.py",
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-d7a3688ee1": {
+   "after_lines": [
+    45,
+    46,
+    47,
+    48
+   ],
+   "after_window": [
+    51,
+    100
+   ],
+   "before_lines": [
+    45
+   ],
+   "before_window": [
+    51,
+    97
+   ],
+   "fix": "d7a3688ee14759c0371563fe2083d582800a65b8",
+   "id": "hist-d7a3688ee1",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "forges",
+    "issues",
+    "markers",
+    "typed"
+   ],
+   "path": "fl4write/issues.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-d91df89391": {
+   "after_lines": [
+    17
+   ],
+   "after_window": [
+    21,
+    43
+   ],
+   "before_lines": [
+    17
+   ],
+   "before_window": [
+    21,
+    43
+   ],
+   "fix": "d91df89391db2c4211335b44e4e3c5d05ec65284",
+   "id": "hist-d91df89391",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "bounded",
+    "container",
+    "generated",
+    "helpers",
+    "inside",
+    "permit",
+    "tmpfs"
+   ],
+   "path": "fl4write/exhaustive_sandbox.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_sandbox.py"
+   ],
+   "verified": false
+  },
+  "hist-dc50689a03": {
+   "after_lines": [
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36
+   ],
+   "after_window": [
+    413,
+    460
+   ],
+   "before_lines": [
+    8,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "before_window": [
+    413,
+    439
+   ],
+   "fix": "dc50689a03719f0a4c825cbc696691600790ef3d",
+   "id": "hist-dc50689a03",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "analyze",
+    "analyzer",
+    "answers",
+    "attempt",
+    "count",
+    "cycle",
+    "deepinfra",
+    "distinct",
+    "exactly",
+    "failures",
+    "fallback",
+    "honestly",
+    "killed",
+    "labels",
+    "local",
+    "loops",
+    "mirror",
+    "model",
+    "payment",
+    "primary",
+    "reviews",
+    "route",
+    "routes",
+    "tests",
+    "unavailable"
+   ],
+   "path": "fl4write/executor.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-dd4dd7fc48": {
+   "after_lines": [
+    80,
+    81,
+    82,
+    83,
+    84,
+    85,
+    86,
+    87,
+    88,
+    89,
+    90,
+    91,
+    92,
+    93,
+    94,
+    95,
+    96,
+    97,
+    98,
+    99,
+    100,
+    101,
+    125,
+    126,
+    127,
+    128,
+    129,
+    130,
+    131,
+    132,
+    133,
+    134,
+    140
+   ],
+   "after_window": [
+    25,
+    165
+   ],
+   "before_lines": [
+    1,
+    82,
+    83,
+    84,
+    107,
+    114
+   ],
+   "before_window": [
+    23,
+    137
+   ],
+   "fix": "dd4dd7fc4802008fe6b6667396ca4bd4097bb30e",
+   "id": "hist-dd4dd7fc48",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "cycle",
+    "issues",
+    "owner",
+    "single",
+    "state",
+    "triaged",
+    "update"
+   ],
+   "path": "fl4write/issues.py",
+   "repo": "",
+   "tests": [
+    "tests/test_codesitter.py"
+   ],
+   "verified": false
+  },
+  "hist-e26fe69dee": {
+   "after_lines": [
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    53,
+    73,
+    81,
+    240,
+    241,
+    242,
+    279,
+    280,
+    281,
+    282,
+    283,
+    284,
+    285
+   ],
+   "after_window": [
+    212,
+    597
+   ],
+   "before_lines": [
+    9,
+    37,
+    57,
+    65,
+    224,
+    225,
+    262,
+    263
+   ],
+   "before_window": [
+    212,
+    575
+   ],
+   "fix": "e26fe69dee95e1625fc508f3254c6c399cae4355",
+   "id": "hist-e26fe69dee",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "construction",
+    "corrupt",
+    "envelope",
+    "executor",
+    "redact",
+    "redaction",
+    "refusal",
+    "round",
+    "slice",
+    "stream",
+    "telemetry",
+    "terra",
+    "tolerance",
+    "validation"
+   ],
+   "path": "fl4write/analyzer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-e52ed400a2": {
+   "after_lines": [
+    46
+   ],
+   "after_window": [
+    233,
+    385
+   ],
+   "before_lines": [
+    46
+   ],
+   "before_window": [
+    233,
+    385
+   ],
+   "fix": "e52ed400a222c07c849ba2d5e7b51f423903a1ab",
+   "id": "hist-e52ed400a2",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "exhaustive",
+    "findings"
+   ],
+   "path": "fl4write/issues.py",
+   "repo": "",
+   "tests": [
+    "tests/test_issue_deadline_clock.py"
+   ],
+   "verified": false
+  },
+  "hist-e60c61ec98": {
+   "after_lines": [
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51,
+    52,
+    60
+   ],
+   "after_window": [
+    352,
+    419
+   ],
+   "before_lines": [
+    31,
+    32,
+    33,
+    40
+   ],
+   "before_window": [
+    352,
+    399
+   ],
+   "fix": "e60c61ec98c96765a2ebf5cbd4365c854a8e0278",
+   "id": "hist-e60c61ec98",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "citations",
+    "content",
+    "correct",
+    "count",
+    "fabricated",
+    "fatal",
+    "grounding",
+    "image",
+    "joined",
+    "lines",
+    "match",
+    "multi",
+    "passed",
+    "pinned",
+    "quotes",
+    "readme",
+    "recon",
+    "skipped",
+    "stamped",
+    "stays",
+    "tests",
+    "upgrade"
+   ],
+   "path": "fl4write/exhaustive.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_source_identity.py"
+   ],
+   "verified": false
+  },
+  "hist-e87db37031": {
+   "after_lines": [
+    42,
+    44,
+    45,
+    46,
+    47,
+    48
+   ],
+   "after_window": [
+    312,
+    491
+   ],
+   "before_lines": [
+    42,
+    44
+   ],
+   "before_window": [
+    312,
+    487
+   ],
+   "fix": "e87db370311c5eaa3d8412f778e715a93c33a127",
+   "id": "hist-e87db37031",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "branch",
+    "branches",
+    "forgejo",
+    "heads",
+    "resolve"
+   ],
+   "path": "fl4write/exhaustive_fix.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_fix.py"
+   ],
+   "verified": false
+  },
+  "hist-ebc75f62e5": {
+   "after_lines": [
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ],
+   "after_window": [
+    89,
+    112
+   ],
+   "before_lines": [
+    16
+   ],
+   "before_window": [
+    89,
+    105
+   ],
+   "fix": "ebc75f62e588b18ca7b9a06161e6102c1abfdeb2",
+   "id": "hist-ebc75f62e5",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "absurd",
+    "magnitudes",
+    "renderer"
+   ],
+   "path": "fl4write/renderer.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-f53b7b1911": {
+   "after_lines": [
+    1,
+    60,
+    61,
+    62,
+    63,
+    64,
+    65,
+    66,
+    67,
+    68,
+    99,
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    108,
+    109
+   ],
+   "after_window": [
+    9,
+    117
+   ],
+   "before_lines": [
+    1,
+    59,
+    90
+   ],
+   "before_window": [
+    8,
+    97
+   ],
+   "fix": "f53b7b191166f63f266f0e49893847680037d8af",
+   "id": "hist-f53b7b1911",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "cleanup",
+    "contain",
+    "failures",
+    "honor",
+    "merge",
+    "timeout"
+   ],
+   "path": "fl4write/exhaustive_sandbox.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive.py",
+    "tests/test_exhaustive_fix.py",
+    "tests/test_exhaustive_sandbox.py"
+   ],
+   "verified": false
+  },
+  "hist-f5b994e43e": {
+   "after_lines": [
+    37,
+    38,
+    39,
+    40,
+    41,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    58
+   ],
+   "after_window": [
+    352,
+    426
+   ],
+   "before_lines": [
+    37,
+    38,
+    39,
+    40,
+    41,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51
+   ],
+   "before_window": [
+    352,
+    419
+   ],
+   "fix": "f5b994e43e50683b09c0693a61156d56f2cc3208",
+   "id": "hist-f5b994e43e",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "boundary",
+    "exhaustive",
+    "killing",
+    "quotes",
+    "rounds",
+    "spanning"
+   ],
+   "path": "fl4write/exhaustive.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive_source_identity.py"
+   ],
+   "verified": false
+  },
+  "hist-f762415891": {
+   "after_lines": [
+    15,
+    21,
+    22,
+    23,
+    24,
+    25,
+    37,
+    56
+   ],
+   "after_window": [
+    22,
+    80
+   ],
+   "before_lines": [
+    14,
+    19,
+    31,
+    50
+   ],
+   "before_window": [
+    22,
+    74
+   ],
+   "fix": "f7624158910358b4e5f81d615461e450704a4d50",
+   "id": "hist-f762415891",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "evaluation",
+    "isolated",
+    "model",
+    "preserve",
+    "selected"
+   ],
+   "path": "fl4write/exhaustive_sandbox.py",
+   "repo": "",
+   "tests": [
+    "tests/test_isolated_eval_route.py",
+    "tests/test_planted_diffs.py"
+   ],
+   "verified": false
+  },
+  "hist-ff2e580211": {
+   "after_lines": [
+    11,
+    12,
+    13,
+    14,
+    163,
+    164,
+    165,
+    166,
+    168,
+    281,
+    282,
+    283,
+    340,
+    341,
+    342,
+    343,
+    346,
+    359,
+    524,
+    525,
+    624,
+    627,
+    628,
+    629,
+    630,
+    631,
+    632,
+    633
+   ],
+   "after_window": [
+    409,
+    1041
+   ],
+   "before_lines": [
+    11,
+    12,
+    161,
+    163,
+    275,
+    332,
+    335,
+    348,
+    513,
+    611,
+    613
+   ],
+   "before_window": [
+    409,
+    1021
+   ],
+   "fix": "ff2e5802113a56f7805005a5d866377bfe393ca2",
+   "id": "hist-ff2e580211",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "acceptance",
+    "acted",
+    "allowlisted",
+    "ci_watch",
+    "compares",
+    "completion",
+    "cursor",
+    "escalation",
+    "field",
+    "hooray",
+    "inception",
+    "inclusive",
+    "nested",
+    "normalized",
+    "persisted",
+    "reactions",
+    "readiness",
+    "records",
+    "retro",
+    "round",
+    "since",
+    "state",
+    "successful",
+    "terra",
+    "validated",
+    "wired"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  },
+  "hist-ffb1bf712c": {
+   "after_lines": [
+    1,
+    106,
+    107,
+    108,
+    109,
+    110,
+    111,
+    163,
+    184,
+    185,
+    186,
+    218,
+    219,
+    220,
+    223,
+    224,
+    313,
+    314,
+    315,
+    316,
+    317,
+    318,
+    319,
+    320,
+    321,
+    322,
+    323,
+    324,
+    325,
+    859,
+    880
+   ],
+   "after_window": [
+    20,
+    940
+   ],
+   "before_lines": [
+    1,
+    105,
+    156,
+    176,
+    208,
+    211,
+    299,
+    833,
+    853
+   ],
+   "before_window": [
+    20,
+    913
+   ],
+   "fix": "ffb1bf712cb340f3199e8db43462ff2066a83db8",
+   "id": "hist-ffb1bf712c",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "baseline",
+    "exhaustive",
+    "green",
+    "measured",
+    "review",
+    "scope"
+   ],
+   "path": "fl4write/exhaustive.py",
+   "repo": "",
+   "tests": [
+    "tests/test_exhaustive.py"
+   ],
+   "verified": false
+  },
+  "hist-fffa2fc4d1": {
+   "after_lines": [
+    57,
+    58,
+    59,
+    60,
+    61,
+    62,
+    63
+   ],
+   "after_window": [
+    481,
+    551
+   ],
+   "before_lines": [
+    56
+   ],
+   "before_window": [
+    481,
+    544
+   ],
+   "fix": "fffa2fc4d14e32ecdb1be7b462d2eefc84897954",
+   "id": "hist-fffa2fc4d1",
+   "issue_key": null,
+   "language": "Python",
+   "mechanism_words": [
+    "candidate",
+    "error",
+    "fix_attempted",
+    "outcomes",
+    "phase",
+    "retries",
+    "round",
+    "stream",
+    "transient"
+   ],
+   "path": "fl4write/engine.py",
+   "repo": "",
+   "tests": [
+    "tests/test_gauntlet_fixes.py"
+   ],
+   "verified": false
+  }
+ },
+ "digest": "39ebbc0369f8240d2da00a28c3c38da24a6d88d08a2492699b18b75c4734c200",
+ "excluded": [
+  {
+   "id": "1725e4d6b9c18bff2647fb3704974a5986a23559",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "3855650128842d909e983a0bd152660dd08c8cde",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "aed16894bd86d2eeaa8c34a42877038ddc6448a8",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "bd81c03a619a6e16508cf8864763a804fdb1da42",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "30fc1b47c0831b5d394a6bf0a70c392407cba53d",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "27b5cdb1258216dfb0273e63d7b9c0247895e430",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "c8c2e68097d6f63c4869ae22d488d0481deb2867",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "0c4226af776e8aaf6d9295fc9f79afe2c369c22d",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "44b8e5d92959a23c5c69a22afb881dedfdfe2116",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "3173f82ee5c51cc35e1eff48313b60054c174fd4",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "b0a2e27afc387ca2ba9356e06f82422409cb6d65",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "49128af108065448d69985afe3941a43519f4b9b",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "0d0f9f4096e1568d1a0eccf700ba30d3c6b70d13",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "8fc1de51e66c043524dab8bc19e0c595e65f97bd",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "6af8898e7f5c6b1bd3a1b75dbb3283c6e44a51c2",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "302a93c5e45e602b091e8ab35e5918275e08eace",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "36c6173468e3a9654c6208a9f6a66f7ea0b4d8b6",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "0217dcb5863b658e1ea1e0c86161be91bf2f7a89",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "cc1e48663986ab50af07fd44fbded7f7aa0bc92a",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "b4524e9250937c226eb3c44cbb225abe27919c6b",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "29998665d561261ed0d6f2c5fdfc38b2de2c05bc",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "920452b399e133bf277ec2ff6c695ac4dee4f2cf",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "8cfb67352ea63c508511d7641a9c76c14998a6d2",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "816717ebf347865e333ec28dc69fb32e63e66e10",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "534a6274b334a0c43beb841999ecaa8a7e1150b7",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "a42dfe5a950407ca29ec2d0eb1f4553843e3ea5a",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "af9e8ead9cfcd9af27d65124d9c0f0b473b6494f",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "922acd0d07dd2d40db9b792e655fb74be3bd8411",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "6e73fed5c5c6c133988ce6f6d4f563fd611ec9c8",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "14919efa283096585622b3ccf37edb09e024c55c",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "c2069a80ac651a9ebc4dc0c44d00ec49f2046b24",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "3b6f7d8a1385c38ef3900955800abf1c602cb074",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "8efe32c45873644fbd38f996846dcf9520ef3b81",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "ef23e5a72f0c490df3a6eeba07d5267b2ad9f564",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "0a8fec02d43761932f7678a1332218109b7d89a9",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "f95ecf7295ebeb38557efe736203bb58e8668f04",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "286ae6bf7c524c2731ef3b6cc91564c21e80e8fd",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "06a59bca26016776a18df61ed4002d26f9fe10b8",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "1c71709a8a47495174671f5bc56409966e3cdcbc",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "eb6c5e875e1602195681f9f06fa298acf95ad446",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "fbdcdafa0af17a488c8ee7f48f712354f6413679",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "e55d67bf0e76bf88bed88fb328335c0871d323db",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "62a120db76ef4e6e0068f588e493ce3aebb9be67",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "1211857f5df4c665b09fd95e9729aee69e03c599",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "33d3d1028442e099371fc9baa9c6b92ebadf35b6",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "6b0b3ad803438982d44287717b0f18813d63c87a",
+   "reason": "too large (>80 changed lines across source)"
+  },
+  {
+   "id": "hist-0978f4ba88",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-e274db938d",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-f3cd8c3244",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-dc1fa66c6e",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-2c355e2f34",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-c3c0dcb6e3",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-75eca6d8ce",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-82f60638a6",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-49e0649662",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-8b8934a849",
+   "reason": "changed lines outside window"
+  },
+  {
+   "id": "hist-a5d56df0f0",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-c49d788f71",
+   "reason": "IndentationError: unexpected indent (<unknown>, line 1)"
+  },
+  {
+   "id": "hist-3221b67ee3",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-cfa6ed82dc",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-7ef26048ef",
+   "reason": "credential/host material in after"
+  },
+  {
+   "id": "hist-d06797e40f",
+   "reason": "IndentationError: unexpected indent (<unknown>, line 1)"
+  },
+  {
+   "id": "hist-352218db98",
+   "reason": "credential/host material in before"
+  },
+  {
+   "id": "hist-16b9e7b525",
+   "reason": "credential/host material in after"
+  },
+  {
+   "id": "hist-75d7a6f556",
+   "reason": "changed lines outside window"
+  },
+  {
+   "id": "hist-fef78d9245",
+   "reason": "same code as hist-cdf2b78fc3 (collapsed)"
+  },
+  {
+   "id": "hist-f9034e3e34",
+   "reason": "after body is a before body (same code labelled clean and defective)"
+  },
+  {
+   "id": "hist-ca2003a630",
+   "reason": "after body is a before body (same code labelled clean and defective)"
+  },
+  {
+   "id": "hist-acb05a76ce",
+   "reason": "after body is a before body (same code labelled clean and defective)"
+  }
+ ],
+ "schema": "fl4write.reliability-corpus-history/v1",
+ "source": "fl4write"
+}

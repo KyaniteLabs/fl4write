@@ -1,0 +1,97 @@
+_OMNI_CARRY: tuple[tuple[str, tuple], ...] = (
+    ("omni_issue", (int,)), ("omni_published", (bool,)),
+    ("omni_complete", (bool,)), ("omni_findings", (list,)),
+    ("omni_cursor", (str, int)), ("omni_head", (str,)),
+    ("omni_total", (int,)), ("omni_report_version", (int,)),
+    ("omni_pub_fail", (int,)), ("omni_scope_pending", (list,)),
+    ("omni_scanned_total", (int,)),
+)
+
+
+def _carry_omni_identity(data: object) -> dict[str, Any]:
+    carried: dict[str, Any] = {}
+    if not isinstance(data, dict):
+        return carried
+    for key, kinds in _OMNI_CARRY:
+        value = data.get(key)
+        if any(type(value) is kind for kind in kinds):
+            carried[key] = value
+    return carried
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    """Load or reconcile. Corrupt/unknown-version state -> bounded reconcile:
+    keep the repo identity, forget per-PR memory (open PRs with unknown
+    last_reviewed_sha re-review once — that is the bounded cost). Transient
+    I/O errors ABORT the cycle (StateIOError) — discarding memory on a flaky
+    read is silent data loss."""
+    data: Any = None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            # valid JSON of the wrong shape (list/str/int — hand-edited or a
+            # foreign file at the path): same bounded reconcile, never an
+            # AttributeError crash mid-cycle (UltraQA round 1, ADV-07)
+            log.warning("state %s is %s, not an object; bounded reconcile", path, type(data).__name__)
+        elif (isinstance(data.get("version"), int)
+              and not isinstance(data.get("version"), bool)
+              and data.get("version") == STATE_VERSION):
+            # MECE round-6 (luna-max F6-C019): True == 1 — boolean versions
+            # must not pass the int check (bounded reconcile instead)
+            prs = data.get("prs")
+            if isinstance(prs, dict):
+                # MECE round-2 (terra F2-003): nested PR records must be sane —
+                # a null record crashed needs_review; a non-numeric key crashed
+                # prune_closed. Drop malformed entries (bounded reconcile).
+                bad = [k for k, v in prs.items()
+                       if not isinstance(v, dict)
+                       or parse_number_key(k) is None]
+                if bad:
+                    log.warning("state %s: dropping %d malformed PR records (bounded reconcile)",
+                                path, len(bad))
+                    data = dict(data)
+                    data["prs"] = {k: v for k, v in prs.items() if k not in bad}
+                # F11-C009 (reopened F5-204): record VALUES are consumed by
+                # raw int() — normalize fix_depth and the per-PR failure maps
+                _prs = data["prs"]
+                _dirty = False
+                for _rec in _prs.values():
+                    if not isinstance(_rec, dict):
+                        continue
+                    _fd = _rec.get("fix_depth")
+                    if _fd is not None and (isinstance(_fd, bool)
+                                            or not isinstance(_fd, int)):
+                        log.warning("state %s: non-int fix_depth dropped", path)
+                        _rec.pop("fix_depth", None)
+                        _dirty = True
+                    _mf = _rec.get("model_failures")
+                    if _mf is not None:
+                        if not isinstance(_mf, dict):
+                            log.warning("state %s: non-dict PR model_failures dropped", path)
+                            _rec.pop("model_failures", None)
+                            _dirty = True
+                        else:
+                            _kept = {k: x for k, x in _mf.items()
+                                     if isinstance(x, int) and not isinstance(x, bool)}
+                            if len(_kept) != len(_mf):
+                                log.warning("state %s: dropping non-int PR model_failures", path)
+                                _rec["model_failures"] = _kept
+                                _dirty = True
+                if _dirty:
+                    data = dict(data)
+                    data["prs"] = _prs
+                return _normalize_aux(data)
+            log.warning("state %s version ok but shape wrong; bounded reconcile", path)
+        else:
+            log.warning("state %s has unknown version %r; bounded reconcile", path, data.get("version"))
+    except FileNotFoundError:
+        pass
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        # MECE round-5 (sol F5-004): invalid UTF-8 escaped load_state as an
+        # uncaught UnicodeDecodeError — same corrupt-state reconcile as bad JSON
+        log.warning("state %s corrupt (%s); bounded reconcile — per-PR memory lost", path, exc)
+    except OSError as exc:
+        raise StateIOError(f"state {path} unreadable ({exc}) — aborting cycle, will retry") from exc
+    fresh = json.loads(json.dumps(_FRESH_STATE))
+    fresh.update(_carry_omni_identity(data))
+    return fresh

@@ -1,6 +1,7 @@
 """Explicit local desk decisions, bound to immutable recon evidence."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -237,8 +238,9 @@ def apply_decision(directory: Path, head: str, common: dict, artifacts: Path, pe
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp_name, target)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
+    except BaseException:  # fl4write: allow-MP1: unlinks temp file (OSError suppressed) then bare re-raise preserves guard identity
+        with contextlib.suppress(OSError):
+            Path(tmp_name).unlink(missing_ok=True)
         raise
     common.update(recon_evidence_bundle=recon, adjudication_sha256=hashlib.sha256(raw).hexdigest(),
                   valid_finding_count=len(active))

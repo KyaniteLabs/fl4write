@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import time
+import contextlib
 
 STATUS = Path("/control/status.json")
 REPORT = "/evidence/report.xml"
@@ -111,11 +112,12 @@ def _supervise(command, env, uid, gid, timeout):
             # the host never trusts evidence the test uid can still write.
             if process is not None:
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    os.killpg(process.pid, signal.SIGKILL)  # fl4write: allow-MP1: ProcessLookupError/PermissionError caught immediately below without replacing an in-flight guard
                 except (ProcessLookupError, PermissionError):
                     pass
                 process.wait()
-            _kill_uid_stragglers(uid)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                _kill_uid_stragglers(uid)
     except OSError:
         result = {"kind": "deferred", "reason": "test process unavailable"}
     return result

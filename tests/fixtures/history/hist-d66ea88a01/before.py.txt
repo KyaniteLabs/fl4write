@@ -1,0 +1,37 @@
+def _test(command: list[str], tree: Path, evidence: Path, timeout: int, *, isolation="process", image=None,
+          model_proxy=None):
+    argv = [str(evidence) if x == "{junit}" else x for x in command]
+    if str(evidence) not in argv:
+        raise NonGreen("test command requires standalone {junit}")
+    cleanup_note = ""
+    if isolation == "docker":
+        from .exhaustive_sandbox import SandboxCleanupPending, SandboxUnavailable, run_isolated
+
+        try:
+            options = {"model_proxy": model_proxy} if model_proxy is not None else {}
+            done = run_isolated(command, tree, evidence, timeout, image, **options)
+        except SandboxCleanupPending as exc:
+            # P2c: the report is already written, so the run's own verdict
+            # stands — an unresolved container cleanup must not reclassify a
+            # red suite as a deferral. The reason rides alongside the verdict.
+            done, cleanup_note = exc.result, str(exc)
+        except SandboxUnavailable as exc:
+            raise Deferred(str(exc)) from exc
+    elif isolation == "process":
+        home = tempfile.mkdtemp(prefix="fl4write-exhaustive-test-")
+        try:
+            done = _run(argv, tree, timeout, _sandbox_env_for(home))
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+    else:
+        raise Deferred("unknown test isolation mode")
+    ids, green, digest = _junit(evidence)
+    if done.returncode or not green:
+        reason = f"full suite not green (exit={done.returncode})"
+        if cleanup_note:
+            reason = f"{reason}; {cleanup_note}"
+        raise NonGreen(reason, {"test_ids": sorted(ids), "junit_sha256": digest})
+    if cleanup_note:
+        # A green run whose container was never cleaned up cannot certify.
+        raise Deferred(cleanup_note)
+    return ids, digest

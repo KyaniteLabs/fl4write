@@ -52,6 +52,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
 from . import forge_urls, git_client, http_client, writeguard
 from .config import ForgeBinding, RepoConfig
 from .forges import ForgeError
@@ -162,6 +164,8 @@ def _sandbox_env_for(home: str) -> dict[str, str]:
         if _need_user_site and real_user is not None and real_user.is_dir():
             prev = out.get("PYTHONPATH")
             out["PYTHONPATH"] = str(real_user) + (os.pathsep + prev if prev else "")
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 — sandbox user-site probe never blocks
         log.debug("user-site pytest probe skipped: %s", type(exc).__name__)
     for k in list(out):
@@ -400,7 +404,7 @@ def _push_token_env(workdir: Path, token: str) -> dict[str, str]:
     try:
         helper.write_text("#!/bin/sh\nprintf '%s\\n' " + shlex.quote(token) + "\n")
         helper.chmod(stat.S_IRUSR | stat.S_IXUSR)
-    except BaseException:
+    except BaseException:  # fl4write: allow-MP1: removes temp askpass dir (ignore_errors=True) then bare re-raise preserves guard identity
         shutil.rmtree(askpass_dir, ignore_errors=True)
         raise
     env = _sandbox_env()
@@ -514,6 +518,8 @@ def _pytest_evidence(argv: list[str], cwd: Path, timeout: int,
                         counts["errors"], counts["disabled"], counts["ignored"])
             return False, result
         return green, result
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except (JUnitParseError, Exception) as exc:  # noqa: BLE001 — evidence failure is a gate failure
         log.warning("pytest junit evidence unreadable (%s) — treating as failure", exc)
         return False, result

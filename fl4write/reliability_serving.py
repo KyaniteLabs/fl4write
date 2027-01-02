@@ -14,6 +14,9 @@ import json
 import os
 from pathlib import Path
 
+from .telemetry import TelemetryCustodyError
+from .writeguard import OutOfBoundsWrite
+
 
 # ---------------------------------------------------------------------------
 # watchtower-effective/v1 canonical hashing
@@ -78,6 +81,8 @@ def _gather_local_serving_state():
         if not route_text:
             raise ValueError("empty route file")
         route_hash = route_text.split()[0]
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 — local serving probe reports unavailable
         return {'unavailable': True,
                 'reason': f'route read failed: {exc}',
@@ -91,6 +96,8 @@ def _gather_local_serving_state():
              '-p', 'DropInPaths', '-p', 'MainPID'], text=True)
         props = dict(line.split('=', 1) for line in props_raw.splitlines() if '=' in line)
         pid = int(props['MainPID'])
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 — systemctl probe reports unavailable
         return {'unavailable': True,
                 'reason': f'systemctl failed: {exc}',
@@ -124,6 +131,8 @@ def _gather_local_serving_state():
                    .decode(errors='replace').split('\x00') if '=' in x)
         exe_sha = _sha256_file(proc / 'exe')
         start_ticks = int(stat[19])
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 — procfs probe reports unavailable
         return {'unavailable': True,
                 'reason': f'/proc read failed: {exc}',
@@ -170,6 +179,8 @@ def _gather_local_serving_state():
                         'sha256': _sha256_file(live[0])},
         }
         manifest_sha256 = _sha256_dict(manifest)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception as exc:  # noqa: BLE001 — manifest build reports unavailable
         return {'unavailable': True,
                 'reason': f'manifest build failed: {exc}',

@@ -9,6 +9,7 @@ import shutil
 import stat
 import tempfile
 from typing import Any
+import contextlib
 
 
 class EvidenceError(ValueError):
@@ -96,11 +97,13 @@ def seal_bundle(source: Path, destination: Path) -> dict[str, str]:
         return {"path": str(target), "sha256": digest}
     finally:
         if temporary.exists():
-            for path in temporary.rglob("*"):
-                if path.is_dir():
-                    path.chmod(0o700)
-            temporary.chmod(0o700)
-            shutil.rmtree(temporary)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                for path in temporary.rglob("*"):
+                    if path.is_dir():
+                        path.chmod(0o700)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                temporary.chmod(0o700)
+                shutil.rmtree(temporary)
 
 
 def _verified_manifest(reference: Any) -> tuple[Path, Path, dict[str, Any]]:

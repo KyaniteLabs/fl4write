@@ -1,0 +1,93 @@
+def main() -> int:
+    _install_sigterm_handler()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    unknown = _unknown_flags(sys.argv)
+    if unknown:
+        print(f"unknown flag(s): {', '.join(unknown)} — refusing to run (typo guard)",
+              file=sys.stderr)
+        return 2
+    if len(sys.argv) < 2:
+        print("usage: python3 -m fl4write.cli <config.yaml> [--live]", file=sys.stderr)
+        return 2
+    live = "--live" in sys.argv
+    run_fixes = "--fixes" in sys.argv
+    run_issues = "--issues" in sys.argv
+    # MECE round-2 (glm F2-107): the config path may appear after flags —
+    # take the first NON-flag argument instead of blind argv[1]
+    config_path = next((a for a in sys.argv[1:] if not a.startswith("--")), None)
+    if not config_path:
+        print("usage: python3 -m fl4write.cli <config.yaml> [--live]", file=sys.stderr)
+        return 2
+    config = load_config(config_path)
+    if "--omni" in sys.argv:
+        # One-shot prelaunch kick: a NORMAL run_cycle (CycleLock, deadline,
+        # one-state-owner all preserved) with the per-cycle file cap raised —
+        # repeated capped cycles under the same lock, never a side door.
+        # (audit A10: this used to reload the config right after, discarding
+        # the override — the flag was dead.)
+        config = config.model_copy(update={
+            "omnisweep": config.omnisweep.model_copy(update={"enabled": True, "max_files_per_cycle": 50}),
+        })
+    if live:
+        config = config.model_copy(update={"shadow": False})
+    # Diff getter is FORGE-AWARE: GitHub-primary keeps the gh-CLI path;
+    # Forgejo-primary uses the adapter's native .diff endpoint (the gh path
+    # 404s there — every PR would defer forever, the dead-adapter failure).
+    primary_binding = next(b for b in config.forges.values() if b.role == "primary")
+    if "api.github.com" in primary_binding.api_base:
+        diff_getter = make_get_diff(config.repo)
+    else:
+        from .forges import adapter_for as _af
+
+        native = _af(primary_binding)
+
+        def diff_getter(pr: PullRequest):  # noqa: E731 - closure over adapter
+            return native.get_pr_diff(config.repo, pr.number)
+    # GitHub App auth: every github.com interaction signed as fl4write[bot].
+    # Installation resolved PER REPO — the app has separate org and user
+    # installations and a token from the wrong one 404s. MECE round-2 (glm
+    # F2-105): Forgejo-primary repos skipped entirely — minting for a repo
+    # with no GH installation failed + fell back to PAT EVERY cycle (noise +
+    # wrong login on the FJ surface).
+    if "api.github.com" in primary_binding.api_base:
+        try:
+            from .appauth import install_token_to_env
+
+            install_token_to_env(repo=config.repo)
+            # MECE round-3 (terra F3-003): adapters read the token under the
+            # BINDING's token_env name (e.g. CODESITTER_GITHUB_TOKEN in fleet
+            # configs, GHT in tests) — mirror the minted token there or the
+            # adapter runs unauthenticated
+            for binding in config.forges.values():
+                if binding.token_env and not os.environ.get(binding.token_env):
+                    os.environ[binding.token_env] = os.environ.get("CODESITTER_GITHUB_TOKEN", "")
+            config = config.model_copy(update={"bot_login": "fl4write[bot]"})
+        except Exception as exc:
+            print(f"WARNING: GitHub App auth failed ({exc}); falling back to PAT", file=sys.stderr)
+            config = config.model_copy(update={"bot_login": "simongonzalezdc"})
+    _org_model_keys()
+    state_path = Path.home() / ".fl4write" / f"{config.repo.replace('/', '__')}.state.json"
+    budget_s = int(os.environ.get("FL4WRITE_CYCLE_BUDGET_S", "840"))
+    report = run_cycle(
+        config,
+        state_path,
+        get_diff=diff_getter,
+        run_fixes=run_fixes,
+        run_issues=run_issues,
+        deadline=time.monotonic() + budget_s,
+    )
+    # Config-presence surveillance (learning 16) — FORGE-AWARE (2026-09-01):
+    # the old gh-only probe 404'd every cycle on Forgejo-primary repos and
+    # fired false "adoption lost" alerts, live-observed on the 23:00 cycle.
+    _probe_adoption(config, native if "api.github.com" not in primary_binding.api_base else None)
+    from . import telemetry as _tel
+    _cal = _tel.calibration_snapshot()
+    if _cal:
+        print(f"calibration: {_cal}")
+    for model, st in _tel.route_stats().items():
+        print(f"route {model}: {st['ok']}/{st['calls']} ok, parse_fail={st['parse_fail']}, "
+              f"lat={st['latency_s']:.0f}s, tok_in={st['prompt_tokens']}, tok_out={st['completion_tokens']}")
+    for a in report.alerts:
+        print(f"ALERT: {a}")
+    print(format_cycle_line(report, config))
+    return 0

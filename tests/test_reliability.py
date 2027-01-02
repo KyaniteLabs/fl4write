@@ -47,6 +47,7 @@ def _offline_config() -> cfg.RepoConfig:
         "review": {"tests": "Changes to logic ship with tests; tests stay green.",
                    "security": "Flag injection, traversal, unsafe subprocess."},
         "severity_vocab": ["Critical", "Major", "Minor", "Nit"],
+        "gatekeeper": False,  # the gate path is pinned in test_grader_honesty; on, it reaches the network
     })
 
 
@@ -139,9 +140,14 @@ class TestCorpus:
 # ---------------------------------------------------------------------------
 
 def _rec(cid, cls, sig, flag, action, sevs):
-    return {"case_id": cid, "defect_class": cls, "kind": "defect" if cls else "clean",
-            "signature": sig, "flag": flag, "actionable": action,
-            "severity_counts": sevs, "findings": [], "error": ""}
+    rec = {"case_id": cid, "defect_class": cls, "kind": "defect" if cls else "clean",
+           "signature": sig, "flag": flag, "actionable": action,
+           "severity_counts": sevs, "findings": [], "error": ""}
+    if cls:  # a synthetic defect record caught the planted defect iff it is actionable
+        for bar in ("any", "actionable"):
+            rec.update({f"planted_hit_{bar}": action, f"planted_hit_{bar}_model": action,
+                        f"planted_hit_{bar}_static": False})
+    return rec
 
 
 SIG_A = [["general", "Major", "a.py", 2]]
@@ -527,6 +533,47 @@ class TestResponseCache:
                         temperature=0.9)
         assert ResponseCache.key(r1, "s", "p") != ResponseCache.key(r2, "s", "p")
 
+    def test_thinking_controls_change_the_key_only_when_set(self):
+        """GH #53: the template-driven controls change the reply, so they must
+        change the key — or the harness serves one control's recorded replies
+        to the other. Unset, the key stays byte-identical: no recorded
+        response on disk is invalidated."""
+        import hashlib
+        from fl4write.config import ModelRoute
+        base = ModelRoute(endpoint="http://m/v1/chat/completions", model="t")
+        on = base.model_copy(update={"chat_template_kwargs": {"enable_thinking": True}})
+        off = base.model_copy(update={"chat_template_kwargs": {"enable_thinking": False}})
+        capped = base.model_copy(update={"reasoning_budget": 2048})
+        assert len({ResponseCache.key(r, "s", "p") for r in (base, on, off, capped)}) == 4
+        legacy = hashlib.sha256()
+        for part in ("http://m/v1/chat/completions", "t", repr(base.temperature), repr(base.seed),
+                     repr(base.max_tokens), repr(base.thinking),
+                     hashlib.sha256(b"s").hexdigest(), hashlib.sha256(b"p").hexdigest()):
+            legacy.update(f"{len(part.encode())}:".encode() + part.encode() + b"\x00")
+        assert ResponseCache.key(base, "s", "p") == legacy.hexdigest()
+
+    def test_cache_never_serves_one_thinking_control_to_another(self, monkeypatch, tmp_path):
+        import fl4write.analyzer as an
+        from fl4write.config import ModelRoute
+        base = ModelRoute(endpoint="http://m/v1/chat/completions", model="t")
+
+        def fake(route, prompt, mode="pr", system=None):
+            thinking = route.chat_template_kwargs["enable_thinking"]
+            return json.dumps({"findings": [], "enable_thinking": thinking})
+
+        monkeypatch.setattr(an, "_call_model", fake)
+        cache = ResponseCache(tmp_path / "c")
+        uninstall = install_cached_call(cache)
+        try:
+            on = base.model_copy(update={"chat_template_kwargs": {"enable_thinking": True}})
+            off = base.model_copy(update={"chat_template_kwargs": {"enable_thinking": False}})
+            assert '"enable_thinking": true' in an._call_model(on, "p")
+            # a hit here fabricates the thinking-on/off comparison from one route's replies
+            assert '"enable_thinking": false' in an._call_model(off, "p")
+        finally:
+            uninstall()
+        assert cache.real_calls == 2 and cache.hits == 0
+
 
 # ---------------------------------------------------------------------------
 # offline runner through the REAL product path
@@ -589,7 +636,8 @@ class TestRunnerOffline:
         config = _offline_config().model_copy(update={"signature_vote_n": 1})
         cache_dir = tmp_path / "rel-cache"
         det_ids = corpus.DETERMINISM_SAMPLE
-        n_cases = len(corpus.DEFECT_CASES) + len(corpus.CLEAN_CASES)
+        v2_defects, v2_cleans, _ = rel._corpus_sets("v2")  # the default corpus is the frozen v2
+        n_cases = len(v2_defects) + len(v2_cleans)
 
         r1 = rel.run_measurement(config, runs=2, determinism_ids=det_ids,
                                  cache_dir=cache_dir, out_dir=tmp_path / "out")
@@ -611,7 +659,7 @@ class TestRunnerOffline:
         assert report["determinism"]["mean_agreement"] == 1.0  # canned model is stable
         assert report["recall"]["recall_any"] == 1.0  # canned model flags everything
         assert report["false_positives"]["actionable_fp_rate"] == 1.0  # ...clean too
-        assert report["calibration"]["table"]["Major"]["tp"] == n_cases - len(corpus.CLEAN_CASES)
+        assert report["calibration"]["table"]["Major"]["tp"] == len(v2_defects)
 
     def test_measurement_records_model_unavailability(self, monkeypatch, tmp_path):
         import fl4write.analyzer as an
@@ -654,7 +702,10 @@ class TestRunnerOffline:
 class TestConfigAndGates:
     def test_cli_recall_gate_catches_miss_within_class(self, monkeypatch, tmp_path, capsys):
         cases = [dict(case, defect_class="shared") for case in corpus.DEFECT_CASES[:2]]
-        monkeypatch.setattr(corpus, "DEFECT_CASES", cases)
+        # the CLI's default corpus is the frozen v2 (test_grader_honesty pins that)
+        from fl4write import reliability_corpus_v2 as corpus_v2
+        monkeypatch.setattr(corpus_v2, "FROZEN_DEFECT_CASES_V2", cases)
+        monkeypatch.setattr(corpus_v2, "FROZEN_CLEAN_CASES_V2", [])
         monkeypatch.setattr(corpus, "DETERMINISM_SAMPLE", [cases[0]["id"]])
         monkeypatch.setattr(rel, "build_config", lambda *a, **k: _offline_config())
 
@@ -668,7 +719,7 @@ class TestConfigAndGates:
         rc = rel.main(["--config", "unused.yaml", "--runs", "2", "--out", str(tmp_path),
                        "--cache-dir", "none", "--min-recall", "0.75"])
         assert rc == 1
-        assert "recall 50.0% < 75.0%" in capsys.readouterr().err
+        assert "planted-defect actionable recall 50.0% < 75.0%" in capsys.readouterr().err
 
     @pytest.mark.parametrize("failed_lane", ["determinism", "recall", "clean", None])
     def test_cli_rejects_measurement_errors_despite_passing_metrics(
@@ -676,6 +727,7 @@ class TestConfigAndGates:
         monkeypatch.setattr(rel, "build_config", lambda *a, **k: _offline_config())
         calls = 0
         det_calls = 2 * len(corpus.DETERMINISM_SAMPLE)
+        n_defects = len(rel._corpus_sets("v2")[0])  # the default corpus is the frozen v2
 
         def sample(case, config):
             nonlocal calls
@@ -683,17 +735,18 @@ class TestConfigAndGates:
             cls = case.get("defect_class", "")
             lane = "determinism" if calls <= det_calls else ("recall" if cls else "clean")
             record = _rec(case["id"], cls, SIG_A if cls else SIG_C,
-                          "defect" if cls else "clean", bool(cls),
-                          {"Major": 1} if cls else {})
+                          "defect" if cls else "clean", bool(cls), {"Major": 1} if cls else {})
             # Determinism errors hit only the first run of each pair, so the
             # surviving runs still agree (metrics stay green, isolating the
             # error gate); one failed recall/clean case likewise leaves the
-            # configured numeric bars green.
+            # configured numeric bars green (an errored defect case is a
+            # labelled miss, like _error_record emits).
             det_err = lane == "determinism" and (calls % 2 == 1)
             if lane == failed_lane and (det_err or calls == det_calls + 1
-                                        or calls == det_calls + len(corpus.DEFECT_CASES) + 1):
+                                        or calls == det_calls + n_defects + 1):
                 record.update(flag="error", actionable=False, signature=[],
-                              severity_counts={}, error="route unavailable")
+                              severity_counts={}, error="route unavailable",
+                              planted_hit_any=False, planted_hit_actionable=False)
             return record
 
         monkeypatch.setattr(rel, "_guarded_run", sample)

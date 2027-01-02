@@ -14,6 +14,7 @@ the public names below.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shlex
 import shutil
@@ -22,6 +23,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from .writeguard import OutOfBoundsWrite
 from . import writeguard
 from .config import RepoConfig
 from .models import Finding, PullRequest
@@ -160,6 +162,8 @@ class _VerifyRecorder:
                       unverified=True, unverified_kind=kind, reason=str(reason)[:80], **extra)
         except TelemetryCustodyError:
             raise
+        except OutOfBoundsWrite:
+            raise
         except Exception as exc:  # noqa: BLE001 — telemetry never blocks
             log.debug("verify_tests telemetry emit failed: %s", type(exc).__name__)
 
@@ -224,12 +228,15 @@ def verify_diff_tests(pr: PullRequest, config: RepoConfig, test_files: list[str]
             rec.unverified(f"infra: {type(exc).__name__}")
         except TelemetryCustodyError:
             raise
+        except OutOfBoundsWrite:
+            raise
         except Exception as exc:  # noqa: BLE001 — telemetry never blocks
             log.debug("verify_tests infra telemetry emit failed: %s", type(exc).__name__)
         return None
     finally:
         for e in verify_askpass:  # MECE round-1 (luna F1-04): drop on every path
-            _ex._drop_askpass(e)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                _ex._drop_askpass(e)
         shutil.rmtree(workdir, ignore_errors=True)
         # F13-B001: the per-run disposable test HOME dies with the attempt
         if vhome is not None:

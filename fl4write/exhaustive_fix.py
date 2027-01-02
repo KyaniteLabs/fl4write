@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -53,6 +54,7 @@ from .exhaustive_fix_patch import (  # noqa: F401 — re-exports
 )
 
 
+log = logging.getLogger("fl4write.exhaustive_fix")
 _NoRedirect = http_client.NoRedirectHandler  # back-compat alias
 _STDLIB_URLOPEN = urllib.request.urlopen
 _NO_REDIRECT_OPENER = http_client._NO_REDIRECT_OPENER
@@ -436,8 +438,9 @@ def _receipt(path: Path, result: dict) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp_name, path / _RECEIPT)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
+    except BaseException:  # fl4write: allow-MP1: unlinks temp file (OSError suppressed) then bare re-raise preserves guard identity
+        with contextlib.suppress(OSError):
+            Path(tmp_name).unlink(missing_ok=True)
         raise
 
 
@@ -454,7 +457,12 @@ def _protected_decision(forge, config: RepoConfig, number: int, head: str):
         files = forge.changed_files(config.repo, number)
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception:  # noqa: BLE001 — unreadable changed-file list = fail closed
+    except Exception as exc:  # noqa: BLE001 — unreadable changed-file list = fail closed
+        # GH #56: the refusal is recorded downstream, but the CAUSE used to
+        # vanish; a merge refused for no visible reason reads like a policy
+        # decision rather than a transport failure
+        log.warning("changed-file list unreadable for %s#%s (%s: %s) — merge treated as protected",
+                    config.repo, number, type(exc).__name__, exc)
         files = None
     return mergepolicy.decide(repo=config.repo, pr=number, head=head,
                               changed_files=files, gate_policy=config.gate)
@@ -855,7 +863,7 @@ def attempt_fix_with_regression_pin(
             return recovered
         files, regressions = _prepared_patch(config, reviewed_head, findings, repo, evidence_dir,
                                              test_command, persist=False)
-        workspace = tempfile.TemporaryDirectory(prefix="fl4write-exhaustive-fix-")
+        workspace = tempfile.TemporaryDirectory(prefix="fl4write-exhaustive-fix-", ignore_cleanup_errors=True)
         fixed, test_ids, junit_hash, _ = _prove_patch(
             repo, reviewed_head, files, regressions, test_command,
             evidence_dir, verify_suite, test_timeout, work_root=Path(workspace.name))
@@ -880,7 +888,7 @@ def attempt_fix_with_regression_pin(
         return result
     finally:
         if workspace is not None:
-            workspace.cleanup()
+            workspace.cleanup()  # fl4write: allow-MP1: TemporaryDirectory(ignore_cleanup_errors=True): rmtree errors are ignored, so this cleanup cannot raise or replace an in-flight guard
 
 
 __all__ = ["attempt_fix_with_regression_pin"]

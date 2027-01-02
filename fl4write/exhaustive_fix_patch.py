@@ -12,16 +12,23 @@ carries the E1 outbound push guard.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable
 
 from .config import RepoConfig
+from .telemetry import TelemetryCustodyError
+from .writeguard import OutOfBoundsWrite
+
+log = logging.getLogger("fl4write.exhaustive_fix_patch")
 
 _MAX_PATCH_FILE_BYTES = 1_000_000
 
@@ -270,8 +277,21 @@ def _verify_unchanged(command, tree, junit, timeout, verify_suite, paths):
     try:
         return verify_suite(command, tree, junit, timeout)
     finally:
-        if _source_hashes(tree, paths) != before:
-            raise FixError("test execution mutated source or regression files")
+        in_flight = sys.exception()
+        try:
+            mutated = _source_hashes(tree, paths) != before  # fl4write: allow-MP1: FixError/OSError caught immediately below without replacing an in-flight guard
+        except (FixError, OSError) as exc:
+            if in_flight is not None:
+                log.warning("source integrity check failed while unwinding %s: %s", type(in_flight).__name__, exc)  # fl4write: allow-MP1: type().__name__ logging on caught in-flight exception cannot raise
+            else:
+                raise FixError(f"source integrity check failed after test execution: {exc}") from exc  # fl4write: allow-MP1: reached only when no exception is in flight (in_flight is None above)
+        else:
+            if mutated:
+                if in_flight is not None:
+                    log.warning("test execution mutated source or regression files while unwinding %s",
+                                type(in_flight).__name__)  # fl4write: allow-MP1: type().__name__ logging on caught in-flight exception cannot raise
+                else:
+                    raise FixError("test execution mutated source or regression files")  # fl4write: allow-MP1: reached only when no exception is in flight (in_flight is None above)
 
 
 def _assert_not_overwriting_existing_test(path: str, tracked: set[str], regressions: set[str]) -> None:
@@ -286,6 +306,8 @@ def _verify_red_pin(test_command: list[str], pin_only: Path, red_path: Path,
                     watched: set[str], baseline_ids: set[str]) -> set[str]:
     try:
         _verify_unchanged(test_command, pin_only, red_path, test_timeout, verify_suite, watched)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise  # the law: these propagate as themselves, never wrapped into a FixError
     except Exception as exc:
         from .exhaustive_core import NonGreen, _junit
         from .junit_parse import read_safe_xml_root
@@ -405,8 +427,9 @@ def _save_prepared_patch(config, reviewed_head, findings, evidence_dir: Path,
             stream.flush()
             os.fsync(stream.fileno())
         temporary.replace(path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
+    except BaseException:  # fl4write: allow-MP1: unlinks temp file (OSError suppressed) then bare re-raise preserves guard identity
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
         raise
 
 

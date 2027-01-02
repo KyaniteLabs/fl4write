@@ -1,0 +1,208 @@
+class ForgeAdapter:
+    name = "base"
+    page_size_param = "per_page"  # Gitea/Forgejo uses `limit`
+
+    def __init__(self, binding: ForgeBinding):
+        self.binding = binding
+        self.base = binding.api_base.rstrip("/")
+
+    def _headers(self) -> dict[str, str]:
+        h = {"Accept": "application/json", "User-Agent": USER_AGENT}
+        token = os.environ.get(self.binding.token_env, "")
+        if token:
+            h["Authorization"] = f"token {token}"
+        return h
+
+    def _call(self, method: str, path: str, payload: dict[str, Any] | None = None,
+              _retry: bool = True) -> Any:
+        """One API call. GETs retry ONCE on throttle/transient (403/429/5xx),
+        honoring Retry-After up to 30s; POSTs never blind-retry (double-post
+        risk). Every failure names the forge, method, and path."""
+        req = urllib.request.Request(
+            f"{self.base}{path}",
+            data=json.dumps(payload).encode() if payload is not None else None,
+            headers={**self._headers(), "Content-Type": "application/json"},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read().decode()
+                return json.loads(body) if body else {}
+        except urllib.error.HTTPError as exc:
+            if method == "GET" and _retry and exc.code in (403, 429, 500, 502, 503, 504):
+                wait = 0.0
+                if exc.headers and exc.headers.get("Retry-After"):
+                    try:
+                        wait = min(float(exc.headers["Retry-After"]), 30.0)
+                    except ValueError:
+                        pass
+                time.sleep(wait)
+                return self._call(method, path, payload, _retry=False)
+            raise ForgeError(f"{self.name} {method} {path}: HTTP {exc.code}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if method == "GET" and _retry:
+                time.sleep(1)
+                return self._call(method, path, payload, _retry=False)
+            raise ForgeError(f"{self.name} {method} {path}: {exc}") from exc
+
+    def _call_text(self, method: str, path: str, _retry: bool = True) -> str:
+        """One API call returning RAW TEXT (the Gitea .diff endpoint is
+        text/plain — json.loads would crash on it). Same retry/throttle
+        semantics as _call."""
+        req = urllib.request.Request(
+            f"{self.base}{path}", headers=self._headers(), method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.read().decode()
+        except urllib.error.HTTPError as exc:
+            if method == "GET" and _retry and exc.code in (403, 429, 500, 502, 503, 504):
+                time.sleep(1)
+                return self._call_text(method, path, _retry=False)
+            raise ForgeError(f"{self.name} {method} {path}: HTTP {exc.code}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if method == "GET" and _retry:
+                time.sleep(1)
+                return self._call_text(method, path, _retry=False)
+            raise ForgeError(f"{self.name} {method} {path}: {exc}") from exc
+
+    # Subclass responsibilities -------------------------------------------
+    def list_open_prs(self, repo: str) -> list[PullRequest]:  # pragma: no cover - interface
+        raise NotImplementedError
+
+    def list_merged_prs(self, repo: str, since_iso: str) -> list[PullRequest]:  # pragma: no cover - interface
+        """PRs merged AFTER since_iso (exclusive), oldest first. The post-merge
+        sweep's discovery mechanism — a merged PR is invisible to list_open_prs."""
+        raise NotImplementedError
+
+    bot_login: str = "fl4write[bot]"
+
+    def _paginated(self, path: str, page_size: int, max_pages: int = 10) -> list[dict]:
+        """Page through until a short page (finding 6: PRs/comments past
+        page one must not be invisible)."""
+        out: list[dict] = []
+        for page in range(1, max_pages + 1):
+            batch = self._call(
+                "GET", f"{path}{'&' if '?' in path else '?'}page={page}&{self.page_size_param}={page_size}"
+            )
+            if not isinstance(batch, list):
+                raise ForgeError(f"paginated {path}: unexpected shape")
+            out.extend(batch)
+            if len(batch) < page_size:
+                break
+        return out
+
+    def reaction_summary(self, repo: str, comment_id: int) -> dict[str, dict[str, int]] | None:
+        """Reactions on one of OUR comments: {content: {login: 1}} — best-effort,
+        returns None when the forge/repo has the endpoint disabled."""
+        try:
+            rows = self._paginated(f"/repos/{repo}/issues/comments/{comment_id}/reactions", page_size=100)
+        except ForgeError:
+            return None
+        out: dict[str, dict[str, int]] = {}
+        for r in rows if isinstance(rows, list) else []:
+            content = r.get("content")
+            login = ((r.get("user") or {}).get("login") or "?")
+            if content:
+                out.setdefault(content, {})[login] = 1
+        return out
+
+    # CI-watch surface. None everywhere = "cannot query" (the step degrades,
+    # never crashes the cycle). check-runs (Actions/GHA) only in v1; commit
+    # statuses API not polled.
+    def head_check_runs(self, repo: str) -> tuple[str, list[dict]] | None:  # pragma: no cover - interface
+        """(default-branch HEAD sha, check-run dicts) or None unqueryable."""
+        raise NotImplementedError
+
+    def get_pr_diff(self, repo: str, number: int) -> tuple[set[str], str] | None:  # pragma: no cover - interface
+        """(changed-file set, unified diff text) or None when unfetchable.
+        GitHub uses the gh-CLI path in cli.make_get_diff; adapters without a
+        native endpoint must return None, never a fake empty diff."""
+        raise NotImplementedError
+
+    def path_exists(self, repo: str, path: str) -> bool | None:
+        """Does `path` exist on the CURRENT default branch? True/False, or
+        None when unqueryable (the retro freshness gate fails OPEN on None —
+        keep the finding, a dropped real finding is worse than a stale one)."""
+        from urllib.parse import quote
+
+        try:
+            self._call("GET", f"/repos/{repo}/contents/{quote(path, safe='')}")
+            return True
+        except ForgeError as exc:
+            if "HTTP 404" in str(exc):
+                return False
+            return None
+
+    def check_annotations(self, repo: str, check_run_id: int) -> list[dict] | None:
+        """Annotations for one check-run: [{path, start_line, message, level}]."""
+        try:
+            rows = self._paginated(f"/repos/{repo}/check-runs/{check_run_id}/annotations", page_size=50)
+        except ForgeError:
+            return None
+        out = []
+        for a in rows if isinstance(rows, list) else []:
+            out.append({
+                "path": a.get("path") or "",
+                "start_line": a.get("start_line") or a.get("line") or 0,
+                "message": a.get("message") or "",
+                "level": a.get("annotation_level") or "",
+            })
+        return out
+
+    # Omnisweep surface (issue-backed report + tree discovery). None/False
+    # everywhere = degrade (findings live in state; the report retries).
+    def open_issue(self, repo: str, title: str, body: str) -> int | None:  # pragma: no cover - interface
+        """Create an issue; return its number, or None when creation failed."""
+        raise NotImplementedError
+
+    def update_issue(self, repo: str, number: int, body: str) -> bool:  # pragma: no cover - interface
+        """Edit an issue body in place (edit-in-place never re-notifies)."""
+        raise NotImplementedError
+
+    def list_tree_files(self, repo: str) -> tuple[list[tuple[str, int]], bool] | None:
+        """([(path, size_bytes), ...], truncated) for the default-branch HEAD,
+        or None when unqueryable. One recursive git-trees call; `truncated`
+        flags GitHub's 100k-entry/7MB cap — the caller must ALERT on it."""
+        try:
+            branch = self._call("GET", f"/repos/{repo}").get("default_branch") or "main"
+            head = self._call("GET", f"/repos/{repo}/commits/{branch}")
+            sha = head.get("sha") or ""
+            if not sha:
+                return None
+            tree = self._call("GET", f"/repos/{repo}/git/trees/{sha}?recursive=1")
+            files = [
+                (e.get("path") or "", int(e.get("size") or 0))
+                for e in (tree.get("tree") or [])
+                if e.get("type") == "blob"
+            ]
+            return files, bool(tree.get("truncated"))
+        except ForgeError:
+            return None
+
+    def get_file(self, repo: str, path: str, ref: str) -> str | None:
+        """File content at an exact ref, or None when unfetchable. Refuses
+        non-base64/empty responses (the >1MB vacuous-premise law — the model
+        must never 'review' or fix an empty file it didn't get)."""
+        import base64
+        from urllib.parse import quote
+
+        try:
+            data = self._call("GET", f"/repos/{repo}/contents/{quote(path, safe='')}?ref={quote(ref, safe='')}")
+        except ForgeError:
+            return None
+        if data.get("encoding") != "base64" or not data.get("content"):
+            return None
+        try:
+            return base64.b64decode(data["content"]).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+    def get_persistent_comment(self, repo: str, number: int) -> tuple[int, str] | None:  # id, body  # pragma: no cover
+        raise NotImplementedError
+
+    def create_comment(self, repo: str, number: int, body: str) -> int:  # pragma: no cover
+        raise NotImplementedError
+
+    def update_comment(self, repo: str, number: int, comment_id: int, body: str) -> None:  # pragma: no cover
+        raise NotImplementedError

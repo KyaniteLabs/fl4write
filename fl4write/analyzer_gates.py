@@ -3,16 +3,19 @@
 Pure text gates (self-contradiction, failure-claim and coverage-gap scans)
 plus the deterministic post-grounding severity ceilings: the testing-quality
 Critical ceiling (L1-B5), the coverage-note ceiling, the secrets literal
-gate (L1-B3) and the no-scenario Critical demotion (L1-B1). They log on the
-analyzer's logger so the audit trail is unchanged; ``fl4write.analyzer``
+gate (L1-B3), the no-scenario Critical demotion (L1-B1) and the
+source-contradiction ceiling, which reads a newly added file's syntax tree.
+They log on the analyzer's logger so the audit trail is unchanged; ``fl4write.analyzer``
 re-exports the names tests and siblings import.
 """
 
 from __future__ import annotations
 
+import ast
 import logging
 import math
 import re
+from typing import NamedTuple
 
 from . import scrub
 from .config import RepoConfig
@@ -198,6 +201,7 @@ def apply_severity_ceilings(
     _apply_testing_critical_ceiling(findings, config)
     _apply_coverage_note_ceiling(findings)
     _apply_speculative_import_ceiling(findings, mode)
+    _apply_source_contradiction_ceiling(findings, path_texts)
     verified_secrets = _apply_secrets_gate(findings, mode, path_texts, diff_text)
     _apply_scenario_gate(findings, verified_secrets)
 
@@ -256,6 +260,419 @@ def _apply_speculative_import_ceiling(findings: list[Finding], mode: str) -> Non
             f.severity = "Minor"
             log.info("demoted speculative unchanged-import finding->Minor: %s:%s",
                      scrub.inline(f.path, 200), f.line)
+
+
+# ---------------------------------------------------------------------------
+# Source-contradiction ceiling (2026-12-31 v3 replay: the Major false
+# positives on the clean cases named code the cited file does not have —
+# `resp.read()` beside `resp.read(65536)`, "without a timeout" beside
+# `timeout=30`, "overrides nothing (`pass`)" beside a class that overrides
+# its method). Grounding checks WHERE a finding points; nothing checked WHAT
+# it says. The same sentences are true on the defect twins, so no wording can
+# separate them — only the source can. The proof reads the WHOLE of a newly
+# added Python file through its syntax tree and answers ONE claim about ONE
+# named subject. A modified file shows a fragment, and a fragment that lacks
+# the code proves nothing about the file; nor does a call the file never
+# makes, a value computed elsewhere, or a claim the message shares with
+# another. Whatever the proof cannot establish positively stays untouched.
+# ---------------------------------------------------------------------------
+
+# An illustration or a hedge makes a sentence a "what if", not a claim about
+# the source: nothing under it is checked.
+_HEDGE_RE = re.compile(
+    r"\b(?:scenario|example|eg|ie|such as|for instance|suppose|imagine|hypothetical|"
+    r"if|as in|say|consider|assume|could|might|may)\b")
+# Every absence a sentence can assert, each one claim: a phrase that names
+# the missing thing ("without a timeout", "no size limit") or a bare absence
+# word ("never checks", "overrides nothing").
+_ABSENCE_RE = re.compile(
+    r"\b(?:without|lacking|missing|no)\s+(?:(?:an|a|any|the|effective|explicit|further|additional)\s+)?`?"
+    r"([A-Za-z_][A-Za-z0-9_]*)`?(\s+[A-Za-z_][A-Za-z0-9_]*)?"
+    r"|\b(?:no|nothing|none|never|empty|no-?op|does nothing|overrides nothing|skips?|omits?|ignores?|lacks?)\b")
+# "no encoding validation": the head is not the first word, and the phrase names
+# no single thing the source could hold. A function word ends a one-word phrase.
+_NOT_A_HEAD_RE = re.compile(r"\s+(?:in|on|at|of|for|to|from|by|with|before|after|when|where|while|"
+                            r"is|are|was|were|be|and|or|but|so|that|which|as|into|onto|per|via|than|then)\b")
+# The claim that a call is unbounded: the form a dropped bound takes.
+_UNBOUNDED_RE = re.compile(r"\b(?:entire|whole|unbounded|unlimited)\b")
+_BOUND_WORD_RE = re.compile(r"\b(?:size|cap|limit|bound|max|chunk|bytes?)\b")
+# A single absence keyword shared across a compound list ("without timeout or
+# auth", "without timeout, retries, or backoff", "no size limit or rate limit")
+# asserts multiple absences — abstain instead of refuting one.
+_COMPOUND_TAIL_RE = re.compile(
+    r"^(?:\s*,\s*(?:(?:an?|the|any)\s+)?"
+    r"(?!(?:so|which|that|because|leaving|causing|making|allowing|resulting|preventing|breaking|exposing|turning|"
+    r"and|or|but|then|when|where|while|since|thus|therefore|hence|meaning|otherwise)\b)[a-z_][a-z0-9_]*"
+    r"|\s+(?:and|or)\s+(?:(?:an?|the|any)\s+)?[a-z_][a-z0-9_]*)"
+)
+_CODE_NAME_RE = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
+_BACKTICKED_RE = re.compile(rf"`({_CODE_NAME_RE})`")
+_BACKTICK_SPAN_RE = re.compile(r"`[^`]*`")
+_CALL_WRITTEN_RE = re.compile(rf"(?<![A-Za-z0-9_])({_CODE_NAME_RE})\(")
+_BARE_NAME_RE = re.compile(rf"(?<![A-Za-z0-9_])({_CODE_NAME_RE})")
+_EMPTY_CALL_RE = re.compile(rf"(?<![A-Za-z0-9_])({_CODE_NAME_RE})\(\s*\)")
+# A bare identifier is a name only when it looks like one: dotted, snake_case, CamelCase.
+_CODE_LIKE_RE = re.compile(r"_|\.|[a-z][A-Z]")
+# A parenthetical read as a quote of the source: one call whose arguments are
+# literal non-negative integers, `range(1, 10)`, backticked or not.
+_QUOTED_CALL_RE = re.compile(rf"`?({_CODE_NAME_RE})\s*\(\s*(\d+(?:\s*,\s*\d+)*)\s*\)`?")
+_NEW_FILE_HUNK_RE = re.compile(r"^@@ -0,0 \+1,(\d+) @@")
+# What a proof reads as "inside a loop": the statement loops, and each clause
+# and body of a comprehension, whose element is evaluated once per iteration.
+_LOOPS = (ast.For, ast.AsyncFor, ast.While, ast.comprehension,
+          ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _sentences(message: str) -> list[str]:
+    # "e.g." ends in a period: keep its sentence together and let the hedge
+    # scan see it as a word.
+    plain = message.replace("e.g.", " eg ").replace("i.e.", " ie ")
+    return [s for s in re.split(r"(?<=[.!?])\s+", plain) if s.strip()]
+
+
+def _paren_spans(text: str) -> list[tuple[int, str]]:
+    """Where each balanced (...) group opens and what it holds; an unclosed one yields nothing."""
+    out: list[tuple[int, str]] = []
+    stack: list[int] = []
+    for i, ch in enumerate(text):
+        if ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            open_at = stack.pop()
+            out.append((open_at, text[open_at + 1:i]))
+    return out
+
+
+class _Quote(NamedTuple):
+    open_at: int
+    name: str
+    ints: tuple[int, ...] | None  # None for `pass`: a body, not a call
+
+
+def _quotes(low: str) -> list[_Quote]:
+    """The parentheticals of a sentence that quote code: a call over literal
+    integers, or the one bare identifier that can only be a body, `pass`."""
+    out: list[_Quote] = []
+    for open_at, body in _paren_spans(low):
+        text = body.strip()
+        if text == "`pass`":
+            out.append(_Quote(open_at, "pass", None))
+            continue
+        m = _QUOTED_CALL_RE.fullmatch(text)
+        if m:
+            try:
+                ints = tuple(int(n) for n in m.group(2).split(","))
+            except ValueError:
+                continue  # more digits than int() reads: the message is untrusted text
+            out.append(_Quote(open_at, m.group(1), ints))
+    return out
+
+
+class _Claim(NamedTuple):
+    form: str  # "call": a guard missing or a bound dropped; "class"; "loop"
+    sentence: str
+    subject: str = ""
+    guard: str | None = None
+    unbounded: bool = False
+    quoted: tuple[int, ...] = ()
+
+
+def _subjects(sentence: str, guard: str | None) -> list[str]:
+    """The code names a sentence mentions, once each, without the guard it
+    calls absent. A bare identifier counts only when it looks like code: a
+    plain English word is not a name."""
+    names = _BACKTICKED_RE.findall(sentence)
+    names += [m.group(1) for m in _CALL_WRITTEN_RE.finditer(sentence)]
+    plain = _BACKTICK_SPAN_RE.sub(" ", sentence)
+    names += [m.group(1) for m in _BARE_NAME_RE.finditer(plain) if _CODE_LIKE_RE.search(m.group(1))]
+    return [n for n in dict.fromkeys(names) if n != guard]
+
+
+def _call_claim(sent: str, low: str, mark: re.Match[str], head: str | None) -> _Claim | None:
+    subjects = _subjects(sent, head)
+    if len(subjects) != 1:
+        return None
+    tail = (low[mark.end(1):] if head is not None else low[mark.end():]).lstrip("`")
+    if _COMPOUND_TAIL_RE.match(tail):
+        return None
+    subject = subjects[0]
+    written_empty = any(m.group(1) == subject for m in _EMPTY_CALL_RE.finditer(sent))
+    unbounded = (
+        written_empty
+        and head is None
+        and bool(_UNBOUNDED_RE.search(low))
+        and bool(_BOUND_WORD_RE.search(mark.group(0)))
+    )
+    return _Claim("call", sent, subject, guard=head, unbounded=unbounded)
+
+
+def _claim(message: str) -> _Claim | None:
+    """The one checkable claim a message makes, or None: none, several (one
+    refuted claim would not answer the others), or a hedged what-if."""
+    absences: list[tuple[str, str, re.Match[str], str | None]] = []
+    quotes: list[tuple[str, str, _Quote]] = []
+    for sent in _sentences(message):
+        low = sent.lower()
+        quotes += [(sent, low, q) for q in _quotes(low)]
+        for m in _ABSENCE_RE.finditer(low):
+            head = m.group(1)
+            one_word = head and (not m.group(2) or _NOT_A_HEAD_RE.match(m.group(2)))
+            absences.append((sent, low, m, head if one_word else None))
+    if not absences:
+        # a quoted call stands alone; `pass` explains an absence and needs one
+        if quotes and quotes[0][2].ints is not None and not _HEDGE_RE.search(quotes[0][1]):
+            return _Claim("loop", quotes[0][0], quotes[0][2].name, quoted=quotes[0][2].ints)
+        return None
+    if len(absences) > 1:
+        return None
+    sent, low, mark, head = absences[0]
+    if _HEDGE_RE.search(low):
+        return None
+    explained = [q for s, _, q in quotes if s == sent and not low[mark.end():q.open_at].strip()]
+    if len(quotes) != len(explained):
+        return None  # a quote that does not explain the absence is a second claim
+    if explained:
+        q = explained[0]
+        return _Claim("class", sent) if q.ints is None else _Claim("loop", sent, q.name, quoted=q.ints)
+    return _call_claim(sent, low, mark, head)
+
+
+def _dotted(node: ast.AST) -> str | None:
+    """`a.b.c` for a name or a chain of attributes on one; None for any other expression."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    return ".".join([node.id, *reversed(parts)]) if isinstance(node, ast.Name) else None
+
+
+def _int_args(call: ast.Call) -> tuple[int, ...] | None:
+    """The non-negative integer literals a call passes and nothing else; None
+    when any argument is a keyword, a name, a negative number or a `*` spread."""
+    if call.keywords:
+        return None
+    out: list[int] = []
+    for arg in call.args:
+        if type(arg) is not ast.Constant or type(arg.value) is not int or arg.value < 0:
+            return None
+        out.append(arg.value)
+    return tuple(out) if out else None
+
+
+class _FileProof:
+    """What one complete Python file lets a proof check: every call by the
+    name it is called under and whether it sits inside a loop, every name
+    taken as a value, the loops that run over a named call, the classes and
+    how many methods each defines. Built in one walk with an explicit stack;
+    nothing here recurses, however deep the tree is."""
+
+    __slots__ = ("sites", "values", "leaves", "loops", "classes", "has_pass")
+
+    def __init__(self, tree: ast.AST) -> None:
+        self.sites: dict[str, list[tuple[ast.Call, bool]]] = {}
+        self.values: set[str] = set()
+        self.leaves: dict[str, int] = {}
+        self.loops: dict[str, list[tuple[int, ...] | None]] = {}
+        self.classes: dict[str, list[int]] = {}
+        self.has_pass = False
+        # (node, sits inside a loop, is the function a call invokes)
+        stack: list[tuple[ast.AST, bool, bool]] = [(tree, False, False)]
+        while stack:
+            node, in_loop, called = stack.pop()
+            if isinstance(node, ast.Pass):
+                self.has_pass = True
+            elif isinstance(node, ast.Call):
+                name = _dotted(node.func)
+                if name:
+                    self.sites.setdefault(name, []).append((node, in_loop))
+                if isinstance(node.func, ast.Attribute):
+                    self.leaves[node.func.attr] = self.leaves.get(node.func.attr, 0) + 1
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                call = node.iter
+                if isinstance(call, ast.Call) and (name := _dotted(call.func)):
+                    self.loops.setdefault(name, []).append(_int_args(call))
+            elif isinstance(node, ast.ClassDef):
+                methods = sum(isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)) for b in node.body)
+                self.classes.setdefault(node.name, []).append(methods)
+            elif isinstance(node, ast.Attribute) and not called:
+                name = _dotted(node)
+                if name:
+                    self.values.add(name)
+            elif isinstance(node, ast.Name) and not called:
+                self.values.add(node.id)
+            if isinstance(node, _LOOPS):
+                in_loop = True
+            if isinstance(node, ast.Call):
+                stack.append((node.func, in_loop, True))
+                stack += [(arg, in_loop, False) for arg in node.args]
+                stack += [(keyword.value, in_loop, False) for keyword in node.keywords]
+            else:
+                stack += [(child, in_loop, False) for child in ast.iter_child_nodes(node)]
+
+
+def _new_file_source(path_text: str) -> str | None:
+    """The whole of a file the change creates, or None unless the text is
+    exactly one complete hunk added to nothing: a modified file shows a
+    fragment and a truncated diff part of a hunk, and neither is the file."""
+    lines = path_text.split("\n")
+    start = next((i for i, line in enumerate(lines) if line[:1] in ("-", "+", "@", " ", "\\")), None)
+    if start is None or len(lines) < start + 3:
+        return None
+    old, new, hunk = lines[start:start + 3]
+    counted = _NEW_FILE_HUNK_RE.match(hunk)
+    if old != "--- /dev/null" or not new.startswith("+++ ") or new == "+++ /dev/null" or not counted:
+        return None
+    added = lines[start + 3:]
+    if added and added[-1].startswith("\\"):
+        added = added[:-1]  # "\ No newline at end of file"
+    try:
+        declared = int(counted.group(1))
+    except ValueError:
+        return None  # more digits than int() reads: no file has that many lines
+    if len(added) != declared or not all(line[:1] == "+" for line in added):
+        return None
+    return "\n".join(line[1:] for line in added) + "\n"
+
+
+def _file_proof(path_text: str) -> _FileProof | None:
+    """The proof handle for a file the change creates whole, or None: the
+    text is not one complete hunk from nothing, does not parse, or is nested
+    too deep to read safely. Nothing is executed."""
+    source = _new_file_source(path_text)
+    if source is None:
+        return None
+    try:
+        return _FileProof(ast.parse(source))
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return None
+
+
+def _sites(proof: _FileProof, subject: str) -> list[tuple[ast.Call, bool]] | None:
+    """Every call of ``subject`` in the file; None unless the file calls it
+    and no other call could be meant: it is not taken as a value (an alias,
+    a partial) and the same method name is not called on another object."""
+    sites = proof.sites.get(subject)
+    if not sites or subject in proof.values:
+        return None
+    if "." in subject and proof.leaves.get(subject.rpartition(".")[2]) != len(sites):
+        return None
+    return sites
+
+
+# A guard that names a time limit is on only as a literal finite positive number
+_TIME_LIMIT_GUARDS = frozenset({"timeout", "read_timeout", "connect_timeout", "deadline"})
+
+
+def _guard_on(call: ast.Call, guard: str) -> bool:
+    """The call passes ``guard`` as its OWN keyword, set to a literal that is
+    on for what the guard names: a time limit as a finite positive number of
+    seconds, any other guard as a flag, literally True. None or False or zero
+    switch it off; so does a negative or infinite number, a string (what it
+    means, `'disabled'` or `'utf-8'`, is not the tree's to read), a bool
+    passed as a time, and a value computed elsewhere (a name, a call,
+    f(timeout=...))."""
+    for keyword in call.keywords:
+        if keyword.arg == guard:
+            value = keyword.value.value if type(keyword.value) is ast.Constant else None
+            if guard in _TIME_LIMIT_GUARDS:
+                if type(value) is int:  # an integer is always finite
+                    return value > 0
+                return type(value) is float and math.isfinite(value) and value > 0
+            return value is True
+    return False
+
+
+# The methods whose first positional argument is a bound on a read; for any
+# other call that argument may be an identifier or a count of something else
+_BOUNDED_READS = frozenset({"read", "recv"})
+
+
+def _bounded(call: ast.Call) -> bool:
+    """The call is a read or a recv method whose first positional argument is a
+    literal positive integer: the bound a reading of the call as `name()` says
+    is missing. `loader.fetch(7)` passes an identifier, not a limit."""
+    if not isinstance(call.func, ast.Attribute) or call.func.attr not in _BOUNDED_READS:
+        return False
+    first = call.args[0] if call.args else None
+    return type(first) is ast.Constant and type(first.value) is int and first.value > 0
+
+
+def _extent(name: str, args: tuple[int, ...]) -> int | None:
+    """How far `for _ in name(args)` runs, where that is knowable: a `range`
+    by the count of its iterations, a one-argument call by the value it is given."""
+    if name == "range":
+        if len(args) == 1:
+            return args[0]
+        return args[1] - args[0] if len(args) == 2 and args[1] >= args[0] else None
+    return args[0] if len(args) == 1 else None
+
+
+def _prove_class(proof: _FileProof, sentence: str) -> str | None:
+    """Exactly one class the sentence names is defined in the file, defined
+    once, and it overrides a method; and the file holds no `pass` at all."""
+    named = [name for name in proof.classes if re.search(rf"\b{re.escape(name)}\b", sentence)]
+    if len(named) != 1 or proof.has_pass or len(proof.classes[named[0]]) != 1 or not proof.classes[named[0]][0]:
+        return None
+    return f"class overrides: {named[0]}"
+
+
+def _prove_loop(proof: _FileProof, name: str, quoted: tuple[int, ...]) -> str | None:
+    """The file's one loop over ``name`` runs a different number of times
+    than the quoted call does, and the quoted call is nowhere in the file."""
+    loops = proof.loops.get(name, [])
+    if len(loops) != 1 or loops[0] is None or loops[0] == quoted:
+        return None
+    if any(_int_args(call) == quoted for call, _ in proof.sites.get(name, [])):
+        return None  # the quote is real code somewhere: not a misquote
+    extent = _extent(name, loops[0])
+    if extent is None or extent == _extent(name, quoted):
+        return None
+    return f"loop bound differs: {name}({', '.join(map(str, loops[0]))})"
+
+
+def _prove(claim: _Claim, proof: _FileProof) -> str | None:
+    """Why the complete file contradicts the claim, or None."""
+    if claim.form == "class":
+        return _prove_class(proof, claim.sentence)
+    if claim.form == "loop":
+        return _prove_loop(proof, claim.subject, claim.quoted)
+    sites = _sites(proof, claim.subject)
+    if not sites:
+        return None
+    # every call of that name carries the guard: beside an unguarded twin, the
+    # claim is true of the twin, and mixed evidence proves nothing
+    if claim.guard is not None:
+        return f"guard present: {claim.guard}" if all(_guard_on(call, claim.guard) for call, _ in sites) else None
+    # no call sits inside a loop: a bound per call does not bound what a loop accumulates
+    if claim.unbounded and all(not in_loop and _bounded(call) for call, in_loop in sites):
+        return f"bound dropped: {claim.subject}()"
+    return None
+
+
+def _apply_source_contradiction_ceiling(findings: list[Finding], path_texts: dict[str, str]) -> None:
+    """A Major/Critical whose one checkable claim the whole of its newly
+    added file contradicts is not a defect claim -> Minor. It still renders.
+    A file's syntax tree is derived once per hunk, not per finding: fifty
+    findings on a 300 KB hunk cost a second otherwise; a finding with no
+    checkable claim costs no parse at all."""
+    proofs: dict[str, _FileProof | None] = {}
+    for f in findings:
+        if f.severity not in ("Critical", "Major"):
+            continue
+        claim = _claim(f.message)
+        if claim is None:
+            continue
+        path_text = path_texts.get(f.path, "")
+        if path_text not in proofs:
+            proofs[path_text] = _file_proof(path_text) if f.path.endswith(".py") else None
+        proof = proofs[path_text]
+        if proof is None:
+            continue  # no complete new Python file for this path: nothing is proven
+        reason = _prove(claim, proof)
+        if reason:
+            f.severity = "Minor"
+            log.info("demoted finding->Minor (hunk contradicts claim, %s): %s:%s",
+                     reason, scrub.inline(f.path, 200), f.line)
 
 
 def _entropy(s: str) -> float:

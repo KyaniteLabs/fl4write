@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import sys
 import textwrap
 from collections import Counter
@@ -71,9 +72,10 @@ def _diff_fallback_lines(chunk: str) -> tuple[str, set[int], list[tuple[int, lis
     return "\n".join(out_lines), added, hunks
 
 
-def _scan_fallback(chunk: str, path: str) -> tuple[list[StaticFinding], set[int]]:
+def _scan_fallback(chunk: str, path: str, guard_exceptions: tuple[str, ...] = (),
+                  guard_bases: tuple[str, ...] = ()) -> tuple[list[StaticFinding], set[int]]:
     content, added, hunks = _diff_fallback_lines(chunk)
-    hits = static_checks.scan_text(content, path)
+    hits = static_checks.scan_text(content, path, guard_exceptions=guard_exceptions, guard_bases=guard_bases)
     if not path.endswith(".py"):
         return hits, added
     try:
@@ -84,7 +86,7 @@ def _scan_fallback(chunk: str, path: str) -> tuple[list[StaticFinding], set[int]
     seen = {(h.pattern_id, h.path, h.line, h.message) for h in hits}
     for start_line, hlines in hunks:
         dedented = textwrap.dedent("\n".join(hlines))
-        for sf in static_checks.scan_text(dedented, path):
+        for sf in static_checks.scan_text(dedented, path, guard_exceptions=guard_exceptions, guard_bases=guard_bases):
             if sf.pattern_id == "MP9":
                 continue
             shifted = replace(sf, line=start_line + sf.line - 1)
@@ -111,6 +113,9 @@ def scan_diff(
     whole_file: bool = False,
 ) -> list[Finding]:
     """Scan changed files in a unified diff for MP1-MP9 findings."""
+    guard_exc = tuple(getattr(config, "static_guard_exceptions", ()) or ())
+    guard_bases = tuple(getattr(config, "static_guard_bases", ()) or ())
+
     from .analyzer import _diff_line_spans  # noqa: PLC0415
     from .diff_texts import _diff_path_texts  # noqa: PLC0415
 
@@ -124,9 +129,9 @@ def scan_diff(
             continue
         loaded = file_loader(path) if file_loader is not None else None
         if loaded is not None:
-            hits, allowed_lines = static_checks.scan_text(loaded, path), None
+            hits, allowed_lines = static_checks.scan_text(loaded, path, guard_exceptions=guard_exc, guard_bases=guard_bases), None
         else:
-            hits, allowed_lines = _scan_fallback(chunk, path)
+            hits, allowed_lines = _scan_fallback(chunk, path, guard_exc, guard_bases)
         for sf in hits:
             if not whole_file:
                 in_span = any(lo <= sf.line <= hi for lo, hi in spans.get(path, []))
@@ -163,6 +168,8 @@ def run_comorbidity_audit(
     *,
     include_tests_code: bool = False,
     max_rounds: int = 4,
+    guard_exceptions: tuple[str, ...] = (),
+    guard_bases: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Run recursive twin-hunting rounds until no new metapatterns or findings emerge."""
     resolved = Path(root).resolve()
@@ -171,7 +178,7 @@ def run_comorbidity_audit(
     rounds_run = 0
     for round_no in range(1, max(1, max_rounds) + 1):
         rounds_run = round_no
-        batch = scan_repo(resolved, include_tests_code=include_tests_code, patterns=active)
+        batch = scan_repo(resolved, include_tests_code=include_tests_code, patterns=active, guard_exceptions=guard_exceptions, guard_bases=guard_bases)
         added = 0
         triggered: set[str] = set()
         for item in batch:
@@ -241,6 +248,32 @@ def to_sarif(scorecard: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _proposed_law(repo_dir: Path) -> tuple[str, ...]:
+    """What the audited tree's own ``fl4write*.yaml`` proposes as its guard law.
+    A proposal only: the tree under audit must not be able to relax its own
+    gate (audit E: `static_guard_exceptions: [Exception]` silenced MP1). The
+    law that is applied comes from the operator — ``--guard-exceptions`` or
+    FL4WRITE_GUARD_EXCEPTIONS — and any difference is reported."""
+    import yaml  # noqa: PLC0415
+
+    for cfg_path in sorted(repo_dir.glob("fl4write*.yaml")):
+        try:
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError):
+            continue
+        law = data.get("static_guard_exceptions") if isinstance(data, dict) else None
+        if isinstance(law, (list, tuple)) and law:
+            return tuple(str(x) for x in law)
+    return ()
+
+
+def operator_law(cli_value: str | None, env: str = "FL4WRITE_GUARD_EXCEPTIONS") -> tuple[str, ...]:
+    raw = cli_value if cli_value is not None else os.environ.get(env, "")
+    law = tuple(x.strip() for x in raw.split(",") if x.strip())
+    broad = {"Exception", "BaseException", "BaseExceptionGroup", "ExceptionGroup"}
+    return tuple(x for x in law if x.split(".")[-1] not in broad)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run recursive MP1-MP9 comorbidity audit.")
     parser.add_argument("repo_dir", type=Path, help="Directory to audit")
@@ -253,11 +286,23 @@ def main(argv: list[str] | None = None) -> int:
         default="high",
         help="Exit 1 when findings at or above this severity exist (default: high/major)",
     )
+    parser.add_argument("--guard-exceptions", default=None,
+                        help="the operator's guard law for MP1 (comma-separated); default FL4WRITE_GUARD_EXCEPTIONS. "
+                             "The audited tree's own fl4write*.yaml is a proposal and is reported, never applied")
+    parser.add_argument("--guard-bases", default=None,
+                        help="classes that catch a guard by ancestry (comma-separated); default FL4WRITE_GUARD_BASES")
     args = parser.parse_args(argv)
     if not args.repo_dir.exists():
         print(f"comorbidity error: directory not found: {args.repo_dir}", file=sys.stderr)
         return 2
-    scorecard = run_comorbidity_audit(args.repo_dir, include_tests_code=args.include_tests)
+    law = operator_law(args.guard_exceptions)
+    proposal = _proposed_law(args.repo_dir)
+    if proposal and set(proposal) != set(law):
+        print(f"comorbidity: audited tree proposes guard law {list(proposal)}; operator law {list(law)} is applied",
+              file=sys.stderr)
+    bases = operator_law(args.guard_bases, env="FL4WRITE_GUARD_BASES")
+    scorecard = run_comorbidity_audit(args.repo_dir, include_tests_code=args.include_tests,
+                                      guard_exceptions=law, guard_bases=bases)
     fmt = "json" if args.json else args.format
     if fmt == "sarif":
         print(json.dumps(to_sarif(scorecard), indent=2, sort_keys=True))

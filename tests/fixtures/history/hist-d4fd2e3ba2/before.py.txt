@@ -1,0 +1,49 @@
+def seal_bundle(source: Path, destination: Path) -> dict[str, str]:
+    """Copy completed evidence; the archive is the authority for the source tree."""
+    destination.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix=".sealing-", dir=destination))
+    entries = {}
+    try:
+        for path in sorted(source.rglob("*")):
+            relative = path.relative_to(source)
+            if relative.parts[0] == "tree":
+                continue
+            if path.is_symlink():
+                raise EvidenceError("evidence contains a symlink")
+            if path.is_dir():
+                continue
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise EvidenceError("evidence contains a nonregular file")
+            raw = path.read_bytes()
+            target = temporary / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            target.chmod(0o400)
+            entries[relative.as_posix()] = hashlib.sha256(raw).hexdigest()
+        if not {"head.tar", "manifest.json"} <= entries.keys():
+            raise EvidenceError("evidence lacks its reviewed archive")
+        raw_manifest = _canonical({"version": 1, "files": entries})
+        digest = hashlib.sha256(raw_manifest).hexdigest()
+        manifest = temporary / "bundle.json"
+        manifest.write_bytes(raw_manifest)
+        manifest.chmod(0o400)
+        for path in sorted(temporary.rglob("*"), reverse=True):
+            if path.is_dir():
+                path.chmod(0o500)
+        target = destination / digest
+        if target.exists():
+            verify_bundle({"path": str(target), "sha256": digest})
+        else:
+            temporary.chmod(0o500)
+            temporary.rename(target)
+        return {"path": str(target), "sha256": digest}
+    finally:
+        if temporary.exists():
+            for path in temporary.rglob("*"):
+                if path.is_dir():
+                    path.chmod(0o700)
+            temporary.chmod(0o700)
+            shutil.rmtree(temporary)

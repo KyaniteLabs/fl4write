@@ -23,6 +23,8 @@ import urllib.request
 from datetime import datetime
 from typing import Any
 
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
 from .config import ForgeBinding
 from .forge_urls import is_github_base as _is_github_base  # Cycle-2 leaf re-export
 from . import http_client
@@ -502,6 +504,8 @@ class ForgeAdapter:
                 head_ref=head_ref if isinstance(head_ref, str) else "",
                 base_ref=base_ref if isinstance(base_ref, str) else "",
             )
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:  # noqa: BLE001 — pydantic rejection of a
             # still-odd row degrades THIS row; the listing survives
             log.warning("%s PR row rejected (%s): %s", self.name, exc, _log_row(self.name, "", p))

@@ -1,0 +1,23 @@
+def container_command(command: list[str], tree: Path, image: str, name: str, timeout: int) -> list[str]:
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image or ""):
+        raise SandboxUnavailable("test image must be an immutable local image SHA-256")
+    if not tree.is_dir() or "," in str(tree.resolve()):
+        raise SandboxUnavailable("test tree is unavailable or has an unsupported mount path")
+    if not command or any(not isinstance(arg, str) or "\x00" in arg for arg in command):
+        raise SandboxUnavailable("test command must be fixed argv")
+    if "{junit}" not in command:
+        raise SandboxUnavailable("isolated test command requires standalone {junit}")
+    argv = ["/evidence/report.xml" if arg == "{junit}" else arg for arg in command]
+    uid = os.getuid() or 65534
+    gid = os.getgid() if os.getuid() else 65534
+    return [
+        "docker", "run", "--detach", "--name", name, "--network", "none", "--read-only",
+        "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
+        "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
+        "--tmpfs", "/tmp:rw,nosuid,size=268435456,mode=1777",
+        "--tmpfs", "/evidence:rw,nosuid,noexec,size=16777216,mode=1777",
+        "--tmpfs", "/control:rw,nosuid,noexec,size=65536,mode=0700",
+        "--mount", f"type=bind,src={tree.resolve()},dst=/work,readonly",
+        "--workdir", "/work", "--user", "0:0", "--entrypoint", "/usr/local/bin/python3",
+        image, "-I", WORKER, "run", str(uid), str(gid), str(timeout), json.dumps(argv),
+    ]

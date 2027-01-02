@@ -666,8 +666,11 @@ class TestMECERound12Ops:
         readme = (REPO_ROOT / "README.md").read_text()
         # The README's validation history was replaced with current evidence
         # (commit 71c14ac); the stale "round-13 desk pass" provenance label is
-        # no longer present. Pin the current honest status line instead.
-        assert "Round 14 remains open" in readme
+        # no longer present. The "round 14" counter that replaced it went the
+        # same way once the round ledger left the tree: pin the counter that
+        # has one home now, 0 of 3 clean whole-project rounds.
+        assert "Round 14" not in readme
+        assert "Clean whole-project rounds: **0 of 3**" in readme
         assert "no exhaustive certification is" in readme
 
 

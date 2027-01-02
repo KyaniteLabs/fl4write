@@ -202,6 +202,40 @@ class TestDocTruthStamp:
         assert len(vdt.STAMP.findall((ROOT / "README.md").read_text(encoding="utf-8"))) == 1
 
 
+class TestRelativeLinks:
+    """A relative link in a tracked top-level or docs/ markdown file must
+    resolve to a tracked path. Three links pointed at reports that had been
+    removed from the tree, and nothing noticed."""
+
+    LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+    SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+    @classmethod
+    def broken_links(cls, tracked: set[str], rel: str, root: Path = ROOT) -> list[str]:
+        found = []
+        for raw in cls.LINK.findall((root / rel).read_text(encoding="utf-8")):
+            target = raw.split("#", 1)[0]
+            if not target or cls.SCHEME.match(target):
+                continue
+            resolved = os.path.normpath(os.path.join(os.path.dirname(rel), target)).rstrip("/")
+            if resolved not in tracked and not any(p.startswith(resolved + "/") for p in tracked):
+                found.append(target)
+        return found
+
+    def test_checker_reports_a_dangling_link_and_leaves_schemes_and_anchors_alone(self, tmp_path):
+        (tmp_path / "a.md").write_text(
+            "[gone](docs/gone.md) [url](https://example.invalid/x) [anchor](#x) "
+            "[there](docs/there.md#top) [dir](docs) [mail](mailto:a@example.invalid)\n", encoding="utf-8")
+        assert self.broken_links({"a.md", "docs/there.md"}, "a.md", tmp_path) == ["docs/gone.md"]
+
+    def test_relative_links_resolve_to_tracked_paths(self):
+        tracked = set(subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True,
+                                     check=True).stdout.split("\0")) - {""}
+        current = sorted(p for p in tracked if p.endswith(".md") and ("/" not in p or p.startswith("docs/")))
+        broken = {rel: self.broken_links(tracked, rel) for rel in current}
+        assert {rel: targets for rel, targets in broken.items() if targets} == {}
+
+
 def _req_name(spec: str) -> str:
     return re.split(r"[<>=!~\[; ]", spec, maxsplit=1)[0].strip().lower().replace("_", "-")
 

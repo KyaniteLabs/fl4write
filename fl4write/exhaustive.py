@@ -398,7 +398,7 @@ def _repo_supplied_config(config_path: Path, repo: Path) -> bool:
     an endpoint of the repository's choosing."""
     try:
         return config_path.resolve().is_relative_to(repo.resolve())
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError):  # the only things path resolution raises; the guards (RuntimeError subclasses) propagate
         return True  # unresolvable path: treat as untrusted, never as trusted
 
 

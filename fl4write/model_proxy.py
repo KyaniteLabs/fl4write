@@ -164,7 +164,7 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             return
         try:
             super().process_request(request, client_address)
-        except BaseException:
+        except BaseException:  # fl4write: allow-MP1: admission release then bare raise; the release is a semaphore and cannot raise
             self.admissions.release()
             raise
 
@@ -237,6 +237,22 @@ class ModelProxy:
                 self.children.discard(child)
 
     @staticmethod
+    def _json_strict_equal(got, expected, *, allow_int_float: bool = False) -> bool:
+        if type(got) is not type(expected):
+            if allow_int_float and type(got) in (int, float) and type(expected) in (int, float):
+                return got == expected
+            return False
+        if isinstance(expected, dict):
+            return set(got) == set(expected) and all(
+                ModelProxy._json_strict_equal(got[k], v) for k, v in expected.items()
+            )
+        if isinstance(expected, list):
+            return len(got) == len(expected) and all(
+                ModelProxy._json_strict_equal(g, e) for g, e in zip(got, expected, strict=True)
+            )
+        return got == expected
+
+    @staticmethod
     def _matches_chat_payload(route, payload) -> bool:
         expected = {"model": route.model, "temperature": route.temperature,
                     "max_tokens": route.max_tokens}
@@ -246,15 +262,19 @@ class ModelProxy:
             expected["thinking"] = {"type": route.thinking}
         if route.reasoning_effort is not None:
             expected["reasoning_effort"] = route.reasoning_effort
+        # GH #53: template-driven thinking controls are bound to the selected
+        # route like the rest — an isolated caller cannot switch thinking back
+        # on (or off) by adding or changing these keys in its payload
+        if route.chat_template_kwargs is not None:
+            expected["chat_template_kwargs"] = route.chat_template_kwargs
+        if route.reasoning_budget is not None:
+            expected["reasoning_budget"] = route.reasoning_budget
         if route.json_mode:
             expected["response_format"] = {"type": "json_object"}
         return (isinstance(payload, dict)
                 and set(payload) == set(expected) | {"messages"}
                 and all(
-                    (payload[k] == v and (
-                        type(payload[k]) is type(v)
-                        or (k == "temperature" and type(payload[k]) in (int, float) and type(v) in (int, float))
-                    ))
+                    ModelProxy._json_strict_equal(payload[k], v, allow_int_float=(k == "temperature"))
                     for k, v in expected.items()
                 ))
 
@@ -298,7 +318,7 @@ class ModelProxy:
         try:
             result = self._forward(value["payload"], route.endpoint, key)
             _encode(result, MAX_RESPONSE)
-        except BaseException:
+        except BaseException:  # fl4write: allow-MP1: failure counter then bare raise; the counter is under a lock and cannot raise
             with self.lock:
                 self.failed += 1
             raise
@@ -328,6 +348,7 @@ class ModelProxy:
                     self.request.settimeout(FRAME_TIMEOUT_S)
                     sent = True
                     _send(self.request, response, MAX_FRAME)
+                # fl4write: allow-MP1: the proxy answers THIS client with an error frame; socket code holds no custody and the guards cannot be raised here
                 except Exception as exc:  # noqa: BLE001 — per-connection proxy error response
                     if not sent:
                         try:
@@ -339,7 +360,7 @@ class ModelProxy:
                     with owner.lock:
                         owner.streams.discard(self.request)
                         owner.handlers.discard(threading.current_thread())
-        self.directory = tempfile.TemporaryDirectory(prefix="fl4write-model-proxy-", dir="/tmp")
+        self.directory = tempfile.TemporaryDirectory(prefix="fl4write-model-proxy-", dir="/tmp", ignore_cleanup_errors=True)
         self.socket_path = Path(self.directory.name) / "model.sock"
         server: _Server | None = None
         try:
@@ -350,7 +371,7 @@ class ModelProxy:
             Path(self.directory.name).chmod(0o711)
             self.thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
             self.thread.start()
-        except BaseException:
+        except BaseException:  # fl4write: allow-MP1: close the server then re-raise below; server_close errors are swallowed by the inner try
             if server is not None:
                 try:
                     server.server_close()
@@ -388,7 +409,7 @@ class ModelProxy:
                     self.server.server_close()
                 finally:
                     self.thread.join(timeout=1)
-                    self.directory.cleanup()
+                    self.directory.cleanup()  # fl4write: allow-MP1: TemporaryDirectory(ignore_cleanup_errors=True): rmtree errors are ignored, so this cleanup cannot raise or replace an in-flight guard
         for handler in handlers:
             handler.join(timeout=1)
         if any(handler.is_alive() for handler in handlers):
@@ -410,6 +431,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--provider"]:
     except urllib.error.URLError as exc:
         code = "provider_timeout" if isinstance(exc.reason, TimeoutError) else "transport_error"
         result = _error_response(ProxyError(code=code))
+    # fl4write: allow-MP1: the provider subprocess answers its parent with a JSON error frame; the guards cannot be raised by socket or HTTP code
     except Exception as exc:  # noqa: BLE001 — subprocess boundary returns JSON error response
         result = _error_response(exc)
     sys.stdout.buffer.write(_encode(result, MAX_FRAME))

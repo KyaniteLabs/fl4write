@@ -1,0 +1,85 @@
+{
+ "builder": "tools/build-swift-corpus.py",
+ "built_cases": 337,
+ "by_language": {
+  "Swift": 337
+ },
+ "by_repo": {
+  "Quick/Nimble": 25,
+  "apple/swift-algorithms": 5,
+  "apple/swift-argument-parser": 26,
+  "apple/swift-asn1": 3,
+  "apple/swift-async-algorithms": 6,
+  "apple/swift-collections": 39,
+  "apple/swift-format": 40,
+  "apple/swift-log": 6,
+  "apple/swift-markdown": 9,
+  "apple/swift-numerics": 4,
+  "apple/swift-service-context": 1,
+  "apple/swift-tools-support-core": 9,
+  "jpsim/Yams": 19,
+  "kylef/PathKit": 4,
+  "mxcl/PromiseKit": 7,
+  "pointfreeco/swift-parsing": 4,
+  "swiftlang/swift-syntax": 103,
+  "swiftlang/swift-testing": 27
+ },
+ "defect_lane": "unproven",
+ "digest": "938c1136862f4777a0d8e6b2fabcc117634299a2b92285a7454f55cf31f99217",
+ "excluded": {
+  "after body is a before body": 7,
+  "declaration larger than the window cap": 30,
+  "fix without a test": 543,
+  "same code as Quick__Nimble-54e39a4642 (collapsed)": 1,
+  "same code as swiftlang__swift-syntax-afbe222e8d (collapsed)": 1,
+  "same code as swiftlang__swift-syntax-cca4252a71 (collapsed)": 1,
+  "too large (>80 changed lines across source)": 55,
+  "window unchanged": 14
+ },
+ "proof_sample": {
+  "fail_before_pass_after": 0,
+  "note": "two samples (10 + 12) across two window generations: every fix's own test passes on the parent tree",
+  "pass_on_parent_too": 12,
+  "sampled": 12
+ },
+ "proven": {
+  "apple__swift-algorithms-0aa3733a77": "pass->pass",
+  "apple__swift-algorithms-0dba0e5b87": "pass->pass",
+  "apple__swift-algorithms-1a3c7061de": "pass->pass",
+  "apple__swift-algorithms-2beda36a49": "pass->pass",
+  "apple__swift-algorithms-fb69aacc5d": "pass->pass",
+  "apple__swift-collections-1735b98380": "pass->pass",
+  "apple__swift-collections-20d04c14ad": "pass->pass",
+  "apple__swift-collections-92e6ba90ad": "pass->pass",
+  "apple__swift-collections-a7abbcdccb": "pass->pass",
+  "apple__swift-collections-c8cc9a7d4c": "pass->pass",
+  "apple__swift-collections-ebd1868505": "pass->pass",
+  "apple__swift-collections-fc11462e69": "pass->pass"
+ },
+ "source": {
+  "kind": "git-mined",
+  "repos": [
+   "apple/swift-algorithms",
+   "apple/swift-collections",
+   "apple/swift-atomics",
+   "apple/swift-numerics",
+   "apple/swift-argument-parser",
+   "apple/swift-log",
+   "apple/swift-async-algorithms",
+   "apple/swift-asn1",
+   "apple/swift-http-types",
+   "apple/swift-service-context",
+   "kylef/PathKit",
+   "jpsim/Yams",
+   "apple/swift-format",
+   "apple/swift-tools-support-core",
+   "Quick/Nimble",
+   "mxcl/PromiseKit",
+   "swiftlang/swift-syntax",
+   "swiftlang/swift-testing",
+   "apple/swift-markdown",
+   "pointfreeco/swift-parsing"
+  ],
+  "selection": "fix-subject commits that change a non-test .swift file and a test, <= 80 changed lines"
+ }
+}

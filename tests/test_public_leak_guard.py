@@ -14,7 +14,7 @@ _IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 _FORBIDDEN_PATTERNS = (
     ("ssh-user", re.compile(r"\bssh\s+simon@", re.IGNORECASE)),
     ("hostname", re.compile(r"\b(?:nucbox|simons-mac(?:book-air|-mini)?|Mac\.lan)\b", re.IGNORECASE)),
-    ("home-path", re.compile(r"/(?:home|Users)/simon(?:/|\b)")),
+    ("home-path", re.compile(r"/(?:home|Users)/simon[A-Za-z0-9._-]*(?:/|\b)")),
     ("sinter-path", re.compile(r"\.sinter/")),
     ("raw-pem", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
 )

@@ -1,0 +1,12 @@
+def _path() -> Path:
+    global _STREAM
+    if _STREAM is None:
+        _STREAM = Path(os.environ.get(
+            "FL4WRITE_TELEMETRY",
+            Path.home() / ".fl4write" / "telemetry.jsonl",
+        ))
+        try:
+            _STREAM.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    return _STREAM

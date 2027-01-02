@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import json
 import os
@@ -14,6 +15,9 @@ import tempfile
 import tomllib
 from pathlib import Path
 from typing import Any
+
+from fl4write.telemetry import TelemetryCustodyError
+from fl4write.writeguard import OutOfBoundsWrite
 
 GATEKEEPER_MODULE = "fl4write/gatekeeper.py"
 GATEKEEPER_MIN_SCORE = 99.0
@@ -91,8 +95,9 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
+    except BaseException:  # fl4write: allow-MP1: unlinks temp file (OSError suppressed) then bare re-raise preserves guard identity
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
 
 
@@ -183,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         hits = all_security_files() if args.all else changed_security_files(_git_changed_files(args.base))
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise  # the law: these propagate as themselves, never reported as a tool error
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
         print(f"diff-mutmut ERROR: {exc}", file=sys.stderr)
         return 1
@@ -199,6 +206,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return _execute(hits, args.baseline, write=args.write, summary_out=args.summary_out)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise  # the law: these propagate as themselves, never reported as a tool error
     except (OSError, subprocess.SubprocessError, KeyError, ValueError, RuntimeError) as exc:
         print(f"diff-mutmut ERROR: {exc}", file=sys.stderr)
         return 1

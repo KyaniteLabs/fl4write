@@ -1,0 +1,65 @@
+def _model_patch(config: RepoConfig, reviewed_head: str,
+                 findings: list[dict], tree: Path) -> tuple[dict[str, str], set[str]]:
+    from .analyzer import _call_model
+    from .law import SYSTEM_PROMPT_ADDENDUM
+
+    bounded = json.dumps(findings, sort_keys=True)
+    if len(bounded.encode()) > 256_000:
+        raise FixError("findings exceed the bounded model prompt")
+    sources: dict[str, str] = {}
+    source_bytes = 0
+    paths = set()
+    for finding in findings:
+        if not isinstance(finding, dict) or "path" not in finding:
+            raise FixError("every finding must name a source path")
+        paths.add(_safe_path(finding["path"]))
+    # README may contain machine-checked suite counts or execution instructions.
+    readme = tree / "README.md"
+    if readme.is_file() and not readme.is_symlink():
+        paths.add("README.md")
+    # Cycle-6: the model must see exactly the reviewed bytes — uncommitted
+    # edits in a finding file at the reviewed HEAD used to flow into the
+    # prompt while proofs ran against clean clones. Fail closed.
+    dirty = _git(["status", "--porcelain", "--", *sorted(paths)], tree)
+    if dirty.strip():
+        raise FixError("finding sources have uncommitted changes at the reviewed head")
+    for path in sorted(paths):
+        target = tree / path
+        if target.is_symlink() or not target.is_file():
+            raise FixError(f"finding source is not a regular file: {path}")
+        resolved = target.resolve()
+        if not str(resolved).startswith(str(tree.resolve()) + os.sep):
+            raise FixError(f"finding source escapes repository: {path}")
+        try:
+            content = resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise FixError(f"finding source is unreadable text: {path}") from exc
+        source_bytes += len(content.encode())
+        if source_bytes > 512_000:
+            raise FixError("finding sources exceed the bounded model prompt")
+        sources[path] = content
+    prompt = json.dumps({
+        "repo": config.repo,
+        "reviewed_head": reviewed_head,
+        "findings": findings,
+        "sources": sources,
+        "repository_laws": config.review,
+        "instruction": "Use exact old/new replacements for supplied existing files; complete contents for new regression files.",
+        "verification": "Preserve existing tests and their assertions. If adding tests changes machine-checked README counts, update those counts as part of the repair.",
+    }, sort_keys=True)
+    system = (
+        "You are a bounded code repairer. Return JSON only: "
+        '{"files":[{"path":"existing.py","edits":[{"old":"exact unique source fragment",'
+        '"new":"replacement"}],"regression":false},'
+        '{"path":"tests/test_fix.py","content":"complete new test file contents",'
+        '"regression":true}]}. Each row has exactly three keys: path, regression, '
+        'and either edits or content. Never add other keys or combine edits and content. '
+        'Use edits for ALL supplied existing files, including README; use content only '
+        'for new files. The regression value must be a JSON boolean. '
+        'Edits apply sequentially and each old fragment must match exactly once. '
+        'Include multiple files, at least one regression '
+        "test and at least one implementation file. Never return commands, diffs, "
+        "symlinks, binary data, deletions, or paths outside the repository.\n\n"
+        + SYSTEM_PROMPT_ADDENDUM
+    )
+    return _parse_patch(_call_model(config.model, prompt, system=system), sources)

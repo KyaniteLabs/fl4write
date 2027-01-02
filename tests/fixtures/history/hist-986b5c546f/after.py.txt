@@ -1,0 +1,62 @@
+def _git_diff_path(line: str) -> str | None:
+    """New-file path from a `diff --git a/.. b/..` header, handling git's
+    C-quoted paths for spaces/specials (MECE round-2, luna F2-002: quoted
+    headers used to yield no path, disabling grounding and per-path secret
+    anchoring for files with spaces)."""
+    # F13-A11 (reopened F4-002): decode ONE complete quoted pathname token —
+    # rstrip('"') trimmed real content characters (a file named foo\" lost
+    # its quote and its secrets finding was demoted). Scan for the closing
+    # quote honoring backslash escapes, then ast-decode the whole token.
+    i = line.rfind(" b/")  # F14-A01: unquoted paths may contain spaces —
+    # the LAST ' b/' token is the new-file side (git quotes only when needed)
+    if line.startswith("diff --git a/"):
+        # A literal ' b/' may occur inside BOTH filenames. For a normal
+        # same-path diff, the equal halves identify the actual separator.
+        old_start = len("diff --git a/")
+        for match in re.finditer(" b/", line):
+            if line[old_start:match.start()] == line[match.end():]:
+                i = match.start()
+                break
+    quoted = False
+    if i != -1:
+        tok = line[i + 3:]
+    else:
+        j = line.find('"b/')
+        if j == -1:
+            return None
+        quoted = True
+        tok = line[j + 3:]
+    if quoted:
+        out = []
+        backslashes = 0
+        for ch in tok:
+            if ch == "\\":
+                backslashes += 1
+                out.append(ch)
+                continue
+            if ch == '"' and backslashes % 2 == 0:
+                tok = "".join(out)
+                break
+            backslashes = 0
+            out.append(ch)
+        else:
+            return None  # unterminated quoted token
+    else:
+        # Git leaves ordinary spaces unquoted. The header has already
+        # selected the new-file side; whitespace here belongs to the path.
+        tok = tok.rstrip("\r\n")
+        if not tok:
+            return None
+        # F21-001: unquoted literal Unicode paths are already decoded text.
+        # Return them directly; only the quoted branch decodes C escapes.
+        return tok
+    try:
+        import ast as _ast
+        decoded = _ast.literal_eval('"' + tok + '"')
+        if isinstance(decoded, str):
+            # git octal-escapes non-ASCII bytes (caf\303\251.py): ast yields
+            # latin-1 chars; re-decode as utf-8 for the true name
+            return decoded.encode("latin-1", "replace").decode("utf-8", "replace")
+    except (ValueError, SyntaxError, UnicodeError):
+        pass
+    return tok

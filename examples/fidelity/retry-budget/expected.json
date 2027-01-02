@@ -1,0 +1,125 @@
+{
+  "checklist": false,
+  "confidence": 0.6,
+  "coverage": 1.0,
+  "diff": {
+    "chars_seen": 2833,
+    "chars_total": null,
+    "paths_seen": 7,
+    "truncated": false
+  },
+  "extraction": "sentences",
+  "group": {
+    "id": "retry-work",
+    "requirements_total": 7,
+    "slice": "claimed"
+  },
+  "limits": [
+    "Lexical evidence only: a term match in added lines shows the requirement's words appeared, not that the behaviour works.",
+    "Prose and inferred requirements are extracted by sentence heuristics, never by a model here; the extraction method is reported per verdict.",
+    "Confidence is an uncalibrated prior from source and coverage, not a measured probability.",
+    "Scope creep is a list, never a penalty; it does not change the score.",
+    "Never blocks, never files issues, never feeds the gate, the fix lane or merge policy."
+  ],
+  "missed": [
+    "r6"
+  ],
+  "not_claimed_here": [
+    "r7"
+  ],
+  "reason": null,
+  "request": {
+    "chars": 766,
+    "truncated": false
+  },
+  "requirements": [
+    {
+      "claimed": true,
+      "evidence": [
+        "billing/client.py@hunk-1",
+        "billing/config.py@hunk-1",
+        "tests/billing/test_client.py@hunk-1"
+      ],
+      "id": "r1",
+      "kind": "positive",
+      "note": "0/0 anchors and 5/5 keywords in added lines",
+      "quote": "The HTTP client must retry on 429 and 503 with exponential backoff.",
+      "verdict": "met",
+      "weight": "must"
+    },
+    {
+      "claimed": true,
+      "evidence": [
+        "billing/client.py@hunk-1",
+        "billing/config.py@hunk-1",
+        "tests/billing/test_client.py@hunk-1"
+      ],
+      "id": "r2",
+      "kind": "positive",
+      "note": "1/1 anchors and 3/5 keywords in added lines",
+      "quote": "Retries must respect the `Retry-After` header when the upstream sends one.",
+      "verdict": "met",
+      "weight": "must"
+    },
+    {
+      "claimed": true,
+      "evidence": [
+        "billing/client.py@hunk-1",
+        "billing/config.py@hunk-1",
+        "tests/billing/test_client.py@hunk-1"
+      ],
+      "id": "r3",
+      "kind": "positive",
+      "note": "1/1 anchors and 5/5 keywords in added lines",
+      "quote": "A retry budget must cap attempts at `max_retries` per call (default 3).",
+      "verdict": "met",
+      "weight": "must"
+    },
+    {
+      "claimed": true,
+      "evidence": [
+        "billing/client.py@hunk-1",
+        "tests/billing/test_client.py@hunk-1",
+        "billing/config.py@hunk-1"
+      ],
+      "id": "r4",
+      "kind": "positive",
+      "note": "0/0 anchors and 3/6 keywords in added lines",
+      "quote": "The client should log every retry at warning level with the attempt number.",
+      "verdict": "partial",
+      "weight": "should"
+    },
+    {
+      "claimed": true,
+      "evidence": [
+        "billing/client.py@hunk-1",
+        "billing/config.py@hunk-1",
+        "tests/billing/test_client.py@hunk-1"
+      ],
+      "id": "r5",
+      "kind": "positive",
+      "note": "1/1 anchors and 4/4 keywords in added lines",
+      "quote": "New configuration must live under the existing `http` section.",
+      "verdict": "met",
+      "weight": "must"
+    },
+    {
+      "claimed": true,
+      "evidence": [],
+      "id": "r6",
+      "kind": "positive",
+      "note": "no added line carries any of its terms",
+      "quote": "A `retry_total` counter must be exported for monitoring.",
+      "verdict": "dropped",
+      "weight": "must"
+    }
+  ],
+  "schema": "fl4write.fidelity-verdict/v1",
+  "scope_creep": [
+    "webhooks/sender.py"
+  ],
+  "score": 77,
+  "signature": "sha256:4e6ed82b67c93aed127ffb37f6d49e4a4e18415b57a282a58908ed82ae523cb8",
+  "source": "linked",
+  "status": "scored"
+}

@@ -183,8 +183,23 @@ def test_failing_call_surfaces_serial_error_semantics(tmp_path, concurrency):
     request = _request(tmp_path, lines=3, max_calls=6, tokens=6 * route.max_tokens,
                        concurrency=concurrency)
     calls = []
+    # Parallel: hold every call until the whole window is in flight. Without the
+    # barrier the failing chunk can raise while the pool is still starting its
+    # third thread, and the failing shutdown then cancels that call before it
+    # began (cancel_futures): the count below depends on thread scheduling.
+    window = threading.Barrier(3, timeout=15) if concurrency else None
+
+    def model(*args):
+        start = json.loads(args[1])['start_line']
+        calls.append(start)
+        if window is not None:
+            window.wait()
+        if start == 2:
+            raise TimeoutError('fixture outage')
+        return '{"findings": []}'
+
     with pytest.raises(exhaustive.Deferred) as exc:
-        exhaustive._worker(request, _model(calls, fail_at={2}))
+        exhaustive._worker(request, model)
     assert 'model unavailable or returned unusable output: fixture outage' in str(exc.value)
     value = _checkpoint_value(tmp_path)
     if concurrency is None:

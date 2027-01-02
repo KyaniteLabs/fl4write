@@ -1,0 +1,153 @@
+def run_issues_cycle(config: RepoConfig, st: dict[str, Any], forge: ForgeAdapter,
+                    deadline: float | None = None) -> dict[str, int]:
+    """One issues-triage cycle for one repo. Returns a summary dict.
+
+    Mutates the ENGINE-OWNED state dict (single owner per cycle: the engine
+    loads once and saves once — a lane doing its own load+save here caused a
+    lost update that wiped last_triaged_number every cycle, re-triaging all
+    open issues and email-storming maintainers).
+    """
+    try:  # F7-B002: lane-boundary normalization — JSON persistence makes
+        # ints strings and corrupt values crash the comparisons below.
+        # F13-B004: bools and non-finite JSON (1e309 -> inf) must not become
+        # a watermark — int(True)==1 would skip issue #1 forever
+        _wm = st.get("last_triaged_number")
+        if isinstance(_wm, bool) or not isinstance(_wm, (int, float, str)):
+            last_num = 0
+        else:
+            last_num = int(float(_wm)) if float(_wm) == float(_wm) \
+                and float(_wm) not in (float("inf"), float("-inf")) else 0
+    except (TypeError, ValueError, OverflowError):
+        last_num = 0
+    summary = {"triaged": 0, "skipped": 0, "errors": 0, "quarantined": 0}
+
+    try:
+        _retry_raw = st.get("issues_retry", [])
+        # F13-B003: guarded per-entry parse — str(x).isdigit() accepts
+        # Unicode digits ('²') that int() then refuses with ValueError
+        retry = set()
+        for x in (_retry_raw if isinstance(_retry_raw, list) else []):
+            try:
+                if isinstance(x, bool):
+                    continue
+                n = int(x)
+                if n > 0:
+                    retry.add(n)
+            except (TypeError, ValueError, OverflowError):
+                continue
+        new_issues = collect_new_issues(forge, config.repo, last_num, retry=retry)
+    except ForgeError as exc:
+        log.warning("issues collect failed for %s: %s", config.repo, exc)
+        return summary
+
+    # MECE round-1 (luna F1-07): a failed triage must RETRY — a later
+    # success used to advance the watermark past it forever
+    for issue in new_issues:
+        if deadline is not None and deadline - time.monotonic() < 5:
+            # F12-C004: the lane honors the cycle deadline — remaining issues
+            # stay un-triaged (watermark holds) rather than overrunning
+            log.warning("issues cycle deadline reached — %d issue(s) deferred", len(new_issues))
+            break
+        num = issue.get("number", 0)
+        # F14-B004: an attacker-planted marker must not schedule recurring
+        # MODEL triage — quarantine before the LLM call (own-marker issues
+        # still flow to the normal update path below)
+        try:
+            foreign_marker = not config.shadow and num > 0 \
+                and _foreign_triage_exists(forge, config.repo, num) \
+                and find_existing_triage(forge, config.repo, num, config.bot_login) is None
+        except ForgeError as exc:
+            log.warning("issue #%s: marker inspection unavailable: %s", num, exc)
+            summary["errors"] += 1
+            retry.add(num)
+            continue
+        if foreign_marker:
+            summary["quarantined"] += 1
+            log.warning(
+                "issue #%s: foreign triage marker quarantined pre-triage "
+                "(no model spend)", num)
+            q = st.setdefault("issues_foreign_quarantined", [])
+            if num not in q:
+                q.append(num)
+                if len(q) > 200:
+                    q.pop(0)
+            if not config.shadow:
+                retry.add(num)
+            continue
+        try:
+            triage = triage_issue(issue, config)
+        except Exception as exc:  # noqa: BLE001 - F11-B003 belt: one hostile
+            # issue must degrade THIS issue, never abort the whole lane
+            log.warning("issues triage crashed for #%s (contained): %s", num, exc)
+            summary["errors"] += 1
+            if not config.shadow:
+                retry.add(num)  # F12-B008: shadow never mutates the live belt
+            continue
+        if triage is None:
+            summary["errors"] += 1
+            if not config.shadow:
+                retry.add(num)  # F12-B008: shadow never mutates the live belt
+            continue
+
+        if config.shadow:
+            summary["triaged"] += 1
+            # SHADOW NEVER ADVANCES THE WATERMARK (LEARNINGS #2 class): a
+            # shadow-triaged issue must still get its live triage later.
+            # F12-B008: shadow also NEVER mutates the live retry belt — the
+            # old code discarded retry membership BEFORE this branch, so a
+            # successful shadow triage erased the retry and the issue became
+            # permanently invisible to the live cutover (below watermark)
+            continue
+        if num in retry:
+            retry.discard(num)
+        try:  # MECE round-1 (luna F1-13): remote ops must never escape the
+            # lane — a forge hiccup degrades THIS issue, not the whole cycle
+            body = render_triage_comment(num, triage, config)
+            existing = find_existing_triage(forge, config.repo, num, config.bot_login)
+            if existing:
+                forge.update_comment(config.repo, num, existing[0], body)
+            elif _foreign_triage_exists(forge, config.repo, num):
+                # Marker present but not ours (identity change, cross-host run,
+                # or an ATTACKER planting the public marker): NEVER post a
+                # second copy (email-storm law) and NEVER advance the
+                # watermark over it — F8-009/F10-B003: quarantine instead.
+                # The quarantine is a STRUCTURED report state (summary +
+                # cycle alert), not just a log line, and the recorded list is
+                # bounded so an attacker flooding markers cannot grow state
+                # without limit.
+                summary["quarantined"] += 1
+                log.warning(
+                    "issue #%s: foreign triage marker quarantined (no duplicate, "
+                    "watermark NOT advanced)", num)
+                q = st.setdefault("issues_foreign_quarantined", [])
+                if num not in q:
+                    q.append(num)
+                    if len(q) > 200:
+                        q.pop(0)  # bounded state: oldest quarantine forgotten
+                retry.add(num)  # stays collected: per-cycle visibility, and
+                # the watermark can never bury it while the marker exists
+                continue
+            else:
+                forge.create_comment(config.repo, num, body)
+            summary["triaged"] += 1
+        except (ForgeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            log.warning("issues triage post failed for #%s (contained): %s", num, exc)
+            summary["errors"] += 1
+            # MECE round-5 (terra F5-001): a LATER success in this same cycle
+            # advances the watermark past this number — without the retry-set
+            # membership the failed issue is then permanently skipped. The
+            # watermark-stays rule alone only covers the LAST-processed case.
+            retry.add(num)
+            continue
+
+        last_num = max(last_num, num)
+        st["last_triaged_number"] = last_num  # F7-B002: int-normalized write
+
+    # F12-B009 (reopened F10-B003): the retry set must stay BOUNDED like the
+    # quarantine list — closed/permanently-marked issues used to accumulate
+    # forever. Entries at or below the watermark that were NOT collected this
+    # cycle are gone/closed: garbage-collect them; cap the remainder.
+    _collected = {int(i.get("number", 0)) for i in new_issues}
+    retry = {r for r in retry if r > last_num or r in _collected}
+    st["issues_retry"] = sorted(retry)[-200:]
+    return summary

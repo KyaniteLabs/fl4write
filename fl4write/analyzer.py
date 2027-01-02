@@ -36,7 +36,9 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from dataclasses import dataclass
+from typing import Any
 
+from .writeguard import OutOfBoundsWrite
 from . import http_client, scrub, writeguard
 from .capabilities import RISK_SEVERITY_MAP
 from .config import ModelRoute, RepoConfig
@@ -49,6 +51,13 @@ from .diff_texts import _diff_path_texts, _git_diff_path as _git_diff_path, _spl
 from .analyzer_json import _MAX_DECODE_ATTEMPTS as _MAX_DECODE_ATTEMPTS
 from .analyzer_json import _extract_json as _extract_json
 from .analyzer_json import extract_json as extract_json
+# Model-reply leaf (same re-export contract): the payload asserts, the
+# truncation classification and the reply extractor.
+from .analyzer_reply import _MAX_MODEL_RESPONSE_BYTES as _MAX_MODEL_RESPONSE_BYTES
+from .analyzer_reply import _ModelBadPayload as _ModelBadPayload
+from .analyzer_reply import _ModelTruncated as _ModelTruncated
+from .analyzer_reply import _extract_model_output as _extract_model_output
+from .analyzer_reply import _raised_budget as _raised_budget
 from .analyzer_gates import (
     _CONTRACTIONS as _CONTRACTIONS,
     _CONTRADICT_TERMINAL as _CONTRADICT_TERMINAL,
@@ -66,9 +75,13 @@ from .analyzer_gates import (
 
 log = logging.getLogger("fl4write.analyzer")
 
+# Set by a measurement harness to keep every live exchange — the reasoning
+# trace a template-driven server returns beside the content, which the
+# reviewer itself never persists. None in the product.
+_RESPONSE_RECORDER: Any = None
+
 MAX_DIFF_CHARS = 60_000
 MAX_FILE_BYTES = 200_000
-_MAX_MODEL_RESPONSE_BYTES = 4 * 1024 * 1024
 _CONTEXT_OVERFLOW_MARKERS = (
     "exceed_context_size",
     "context_length_exceeded",
@@ -82,10 +95,6 @@ _NoRedirect = http_client.NoRedirectHandler
 
 def _urlopen(req: urllib.request.Request, timeout: float = 180):
     return http_client.urlopen(req, timeout=timeout, module_urlopen=_ORIG_URLOPEN)
-
-
-class _ModelBadPayload(RuntimeError):
-    """The model endpoint physically answered, but returned an unusable payload."""
 
 
 def _diff_line_spans(diff_text: str) -> dict[str, list[tuple[int, int]]]:
@@ -226,43 +235,48 @@ def _model_payload(route: ModelRoute, prompt: str, mode: str = "pr", system: str
         payload["thinking"] = {"type": route.thinking}
     if route.reasoning_effort is not None:
         payload["reasoning_effort"] = route.reasoning_effort
+    # GH #53: template-driven thinking controls. ABSENT when unset, so a
+    # default route keeps a byte-identical request; the kwargs ride as a copy.
+    if route.chat_template_kwargs is not None:
+        payload["chat_template_kwargs"] = dict(route.chat_template_kwargs)
+    if route.reasoning_budget is not None:
+        payload["reasoning_budget"] = route.reasoning_budget
     if route.json_mode:
         payload["response_format"] = {"type": "json_object"}
     return payload
 
 
-def _extract_model_output(route: ModelRoute, data: dict) -> tuple[str, dict]:
-    if route.protocol == "systemone":
-        from .systemone import decode_flag_response
-
-        try:
-            return decode_flag_response(data, route.screen_threshold)
-        except ValueError as exc:
-            raise _ModelBadPayload(f"route {route.model}: {exc} (payload-assert failed)") from exc
-    choices = data.get("choices")
-    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
-    msg = choice.get("message")
-    content = msg.get("content", "") if isinstance(msg, dict) else ""
-    usage = data.get("usage")
-    if not isinstance(usage, dict):
-        usage = {}
-    if not isinstance(content, str):
-        # F10-A01: truthy non-string content (numbers, dicts) crashed the
-        # JSON scan with an uncaught TypeError and skipped the fallback
-        raise _ModelBadPayload("model returned non-string content (payload-assert failed)")
-    if not content:
-        # F9-001: outcome events must carry ok — the caller emits ok=False;
-        # an inconclusive event used to default 'healthy' in calibration
-        raise _ModelBadPayload("model returned empty content (payload-assert failed)")
-    if choice.get("finish_reason") == "length":
-        raise _ModelBadPayload(
-            f"route {route.model}: completion truncated at max_tokens={route.max_tokens} "
-            "(finish_reason=length) — raise max_tokens or split the diff"
-        )
-    return content, usage
+def _post_model_request(route: ModelRoute, payload: dict, headers: dict, proxy: str | None) -> dict:
+    """One exchange with the route (or the budget proxy): the decoded JSON envelope."""
+    if proxy:
+        from .model_proxy import request
+        return request(proxy, route.endpoint, payload)
+    req = urllib.request.Request(route.endpoint, data=json.dumps(payload).encode(), headers=headers, method="POST")
+    try:
+        with _urlopen(req, timeout=180) as resp:
+            try:
+                raw_bytes = resp.read(_MAX_MODEL_RESPONSE_BYTES + 1)
+            except TypeError:
+                raw_bytes = resp.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            detail = f"{exc} {getattr(exc, '_fl4write_body_snippet', '')}".lower()
+            if any(marker in detail for marker in _CONTEXT_OVERFLOW_MARKERS):
+                raise _ModelBadPayload(
+                    f"route {route.model}: context_overflow (HTTP 400) — "
+                    "lower model.max_diff_chars or use a larger-context fallback"
+                ) from exc
+        raise
+    if len(raw_bytes) > _MAX_MODEL_RESPONSE_BYTES:
+        raise _ModelBadPayload(f"route {route.model}: response exceeds {_MAX_MODEL_RESPONSE_BYTES} bytes")
+    try:
+        return json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except ValueError as exc:
+        raise _ModelBadPayload(f"route {route.model}: invalid JSON response: {exc}") from exc
 
 
-def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | None = None) -> str:
+def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | None = None,
+                *, retry_truncation: bool = True) -> str:
     proxy = os.environ.get("FL4WRITE_MODEL_PROXY_SOCKET")
     key = os.environ.get(route.key_env, "") if route.key_env else ""
     if route.key_env and not key and not proxy:
@@ -273,39 +287,52 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
     headers = {"Content-Type": "application/json", "User-Agent": "fl4write/0.4"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    payload = _model_payload(route, prompt, mode, system)
 
-    _t0 = time.monotonic()
-    if proxy:
-        from .model_proxy import request
-        data = request(proxy, route.endpoint, payload)
-    else:
-        req = urllib.request.Request(route.endpoint, data=json.dumps(payload).encode(), headers=headers, method="POST")
+    # GH #53: a reasoning model can spend the whole completion budget on
+    # reasoning_content and answer with empty final content. That is a budget
+    # truncation, not an outage — retry ONCE with a raised budget before the
+    # route is judged unusable. Callers that account for every call themselves
+    # (the exhaustive recon) opt out with retry_truncation=False. The budget
+    # proxy carries no retry either: it admits only the route's exact payload
+    # and would refuse the raised budget before charging it.
+    budget = route.max_tokens
+    truncation: _ModelTruncated | None = None  # evidence from a truncated first attempt
+    for attempt in (0, 1):
+        payload = _model_payload(route, prompt, mode, system)
+        if budget != route.max_tokens and route.protocol != "systemone":
+            payload["max_tokens"] = budget
+        _t0 = time.monotonic()
         try:
-            with _urlopen(req, timeout=180) as resp:
-                try:
-                    raw_bytes = resp.read(_MAX_MODEL_RESPONSE_BYTES + 1)
-                except TypeError:
-                    raw_bytes = resp.read()
-        except urllib.error.HTTPError as exc:
-            if exc.code == 400:
-                detail = f"{exc} {getattr(exc, '_fl4write_body_snippet', '')}".lower()
-                if any(marker in detail for marker in _CONTEXT_OVERFLOW_MARKERS):
-                    raise _ModelBadPayload(
-                        f"route {route.model}: context_overflow (HTTP 400) — "
-                        "lower model.max_diff_chars or use a larger-context fallback"
-                    ) from exc
+            data = _post_model_request(route, payload, headers, proxy)
+            if not isinstance(data, dict):
+                raise _ModelBadPayload("model returned non-object JSON envelope (payload-assert failed)")
+            content, _usage = _extract_model_output(route, data, budget)
+        except _ModelTruncated as exc:
+            raised = _raised_budget(budget)
+            # exactly one retry; none when no budget headroom is left, and none
+            # through the budget proxy — announcing one there would report the
+            # proxy's refusal as a truncation at a budget that was never tried
+            if attempt or not retry_truncation or proxy or route.protocol == "systemone" or raised <= budget:
+                raise
+            log.warning("route %s: completion truncated at max_tokens=%s — retrying once with max_tokens=%s",
+                        route.model, budget, raised)
+            budget = raised
+            truncation = exc
+            continue
+        except (OutOfBoundsWrite, TelemetryCustodyError):
             raise
-        if len(raw_bytes) > _MAX_MODEL_RESPONSE_BYTES:
-            raise _ModelBadPayload(f"route {route.model}: response exceeds {_MAX_MODEL_RESPONSE_BYTES} bytes")
-        try:
-            data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-        except ValueError as exc:
-            raise _ModelBadPayload(f"route {route.model}: invalid JSON response: {exc}") from exc
+        except Exception as retry_exc:  # noqa: BLE001 — see below
+            # The route ANSWERED (HTTP 200) on the first attempt and the
+            # completion was cut off at the budget. If the raised-budget retry
+            # then fails for another reason (transport, 429, 5xx), raising only
+            # the retry's error would read as "no route answered" and park the
+            # cycle as a plane outage for a provider that answered. Re-raise
+            # the truncation with the retry error chained as its cause.
+            if truncation is not None and not isinstance(retry_exc, _ModelTruncated):
+                raise truncation from retry_exc
+            raise
+        break
     _lat = max(0.0, time.monotonic() - _t0)
-    if not isinstance(data, dict):
-        raise _ModelBadPayload("model returned non-object JSON envelope (payload-assert failed)")
-    content, _usage = _extract_model_output(route, data)
     # success recorded ONLY after every validation passed (Sol#6: empty/
     # truncated responses used to count ok, then count again as failures)
     from . import telemetry as _tel_ok
@@ -317,6 +344,14 @@ def _call_model(route: ModelRoute, prompt: str, mode: str = "pr", system: str | 
                  latency_s=round(_lat, 2),
                  prompt_tokens=_usage.get("prompt_tokens"),
                  completion_tokens=_usage.get("completion_tokens"))
+    if _RESPONSE_RECORDER is not None:
+        try:
+            _RESPONSE_RECORDER({"model": route.model, "mode": mode, "system": system,
+                                "prompt": prompt, "envelope": data})
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
+        except Exception as exc:  # noqa: BLE001 — a recorder must never break a review
+            log.warning("response recorder failed (%s: %s) — review unaffected", type(exc).__name__, exc)
     return content
 
 
@@ -361,6 +396,15 @@ class ModelPlaneDown(ModelUnavailable):
     with zero analysis ever produced: evo-x2-ec#5 burned 2/3 of its cap on
     the 2026-11-20 18:00 cycle while the plane was down). Subclass of
     ModelUnavailable so existing catch sites degrade exactly as before."""
+
+
+class ModelTruncated(ModelUnavailable):
+    """Every model route FAILED and at least one ANSWERED with a completion
+    cut off by the token budget (GH #53), and none produced a usable answer.
+    Not a dead model: the review lanes count it in ``model_truncated`` and
+    retry under the ordinary cap, never in ``model_unavailable``. Subclass of
+    ModelUnavailable so a catch site that has not learned the distinction
+    still degrades safely (defer, don't crash)."""
 
 
 def _line_outside_diff(
@@ -439,12 +483,14 @@ def _model_routes(config: RepoConfig) -> list[ModelRoute]:
 def _sample_findings_envelope(pr: PullRequest, routes: list[ModelRoute], prompt: str,
                               mode: str, slot: int) -> dict:
     """Call each route in order until one answers with a parseable findings
-    envelope. Raises ModelPlaneDown when no route physically answered and
-    ModelUnavailable when every answer was unusable."""
+    envelope. Raises ModelPlaneDown when no route physically answered,
+    ModelTruncated when every route failed and a completion was cut off at
+    the token budget, and ModelUnavailable when every answer was unusable."""
     from . import telemetry as _tel
 
     last_err: Exception | None = None
     answered_any = False  # t_0a2166a1: did ANY route physically answer?
+    truncated_err: _ModelTruncated | None = None  # GH #53: answered but cut off at the budget
     for route in routes:
         max_attempts = 1 + int(getattr(route, "malformed_retries", 0))
         for attempt in range(max_attempts):
@@ -457,6 +503,8 @@ def _sample_findings_envelope(pr: PullRequest, routes: list[ModelRoute], prompt:
                 # reached the fallback)
                 if isinstance(exc, _ModelBadPayload):
                     answered_any = True
+                if isinstance(exc, _ModelTruncated) and truncated_err is None:
+                    truncated_err = exc
                 _tel.record_route(route.model, ok=False, latency_s=0.0, parse_ok=not isinstance(exc, _ModelBadPayload))
                 _tel.emit("model_call", model=route.model, ok=False,
                           error=str(exc)[:120])
@@ -491,6 +539,12 @@ def _sample_findings_envelope(pr: PullRequest, routes: list[ModelRoute], prompt:
     # per-(PR, SHA) cap law.
     if not answered_any:
         raise ModelPlaneDown(f"model plane down — no route answered: {last_err}")
+    if truncated_err is not None:
+        # GH #53: every route failed and at least one answer was cut off at
+        # the token budget — surface the actionable cause, not model-down.
+        raise ModelTruncated(
+            f"every model route failed and at least one completion was truncated at the token "
+            f"budget — not a dead model: {truncated_err}")
     raise ModelUnavailable(f"all model routes failed: {last_err}")
 
 
@@ -625,6 +679,8 @@ def _ground_finding(item: object, g: _Grounding) -> tuple[Finding | None, str | 
     """(grounded, scrubbed finding, None) or (None, drop reason)."""
     try:
         f = _parse_finding(item)
+    except (OutOfBoundsWrite, TelemetryCustodyError):
+        raise
     except Exception:  # noqa: BLE001 — malformed findings are dropped, logged
         # MECE round-6 (terra F6-003): redact BEFORE the length slice —
         # slicing first leaked truncated credential prefixes into logs
@@ -803,6 +859,7 @@ def analyze(
     sigs: list[tuple[tuple[str, str, str, int], ...]] = []
     last_err: Exception | None = None
     plane_down = 0  # t_0a2166a1: samples where NO route answered at all
+    truncated = 0  # GH #53: samples that ANSWERED but were cut off at the token budget
     for slot in range(n):
         try:
             doc = _analyze_once(pr, diff_files, diff_text, config, mode, slot=slot)
@@ -810,6 +867,8 @@ def analyze(
             last_err = exc
             if isinstance(exc, ModelPlaneDown):
                 plane_down += 1
+            elif isinstance(exc, ModelTruncated):
+                truncated += 1
             continue
         docs.append(doc)
         sigs.append(tuple(verdict_signature(doc.findings)))
@@ -820,6 +879,15 @@ def analyze(
         if plane_down == n:
             raise ModelPlaneDown(
                 f"model plane down — all {n} signature-vote samples dead: {last_err}")
+        if truncated > 0 and (plane_down + truncated) == n:
+            # GH #53: every sample that answered was cut off at the token
+            # budget (even if others hit a transient outage) — the plane is
+            # not dead, so surface the truncation class the review lane keys on.
+            detail = (f"all {n} signature-vote samples truncated"
+                      if truncated == n
+                      else f"{truncated}/{n} signature-vote samples truncated ({plane_down} plane-down)")
+            raise ModelTruncated(
+                f"{detail} — not a dead model: {last_err}")
         raise ModelUnavailable(f"all {n} signature-vote samples failed: {last_err}")
 
     counts = Counter(sigs)

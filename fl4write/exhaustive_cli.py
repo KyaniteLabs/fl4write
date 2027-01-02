@@ -7,6 +7,8 @@ import shlex
 import sys
 from pathlib import Path
 
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
 from . import scrub
 from .exhaustive_core import DEFAULT_CHUNK_CHARS
 
@@ -56,6 +58,8 @@ def main() -> int:
     if len(sys.argv) == 3 and sys.argv[1] == "--trusted-worker":
         try:
             return _ex._worker(Path(sys.argv[2]))
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:  # noqa: BLE001 — CLI worker boundary formats error cleanly
             print(scrub.inline(str(exc), 300), file=sys.stderr)
             return 2

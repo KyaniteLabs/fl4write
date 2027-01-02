@@ -27,16 +27,19 @@ scheduler ALSO prints the aggregate plan line for runner.log.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
 import urllib.request
 from pathlib import Path
 
+from .writeguard import OutOfBoundsWrite
 from . import forge_urls, http_client, scrub, writeguard
 from .telemetry import TelemetryCustodyError
 from .timestamps import parse_iso
 
+log = logging.getLogger("fl4write.tiers")
 TIER_CADENCE_S = {"hot": 3600, "warm": 4 * 3600, "cold": 24 * 3600}
 STATE_DIR = Path.home() / ".fl4write"
 _MAX_PROBE_BYTES = 4 * 1024 * 1024
@@ -193,7 +196,11 @@ def _probe_pushed(owner_type: str, owner: str, token_env: str = "CODESITTER_GITH
         return out
     except (writeguard.OutOfBoundsWrite, TelemetryCustodyError):
         raise
-    except Exception:  # noqa: BLE001 — probe failure never blocks scheduling
+    except Exception as exc:  # noqa: BLE001 — probe failure never blocks scheduling
+        # GH #56: an empty result reads as "no pushes" and silently reorders
+        # the cadence; schedule anyway, but say why the probe was empty
+        log.warning("pushed_at probe failed (%s: %s) — scheduling on stale timestamps",
+                    type(exc).__name__, exc)
         return {}
 
 
@@ -327,6 +334,8 @@ def main() -> int:
                 parked += 1
                 continue
             parsed.append((f, c.repo, github))
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:  # noqa: BLE001 — a bad config cycles anyway
             alerts.append(
                 f"config {f} unparseable ({scrub.redact_credentials(str(exc))[:60]}) — scheduled hot as fallback"

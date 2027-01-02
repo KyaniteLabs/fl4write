@@ -13,6 +13,7 @@ fixture-gated restricted paths are reported as BLOCKED, never as PASS.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -141,8 +142,9 @@ def run_entry(e: dict, env: dict, evidence_dir: Path) -> tuple[str, list[str]]:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp_path, target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
+    except BaseException:  # fl4write: allow-MP1: unlinks temp file (OSError suppressed) then bare re-raise preserves guard identity
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
 
     status = "PASS" if not fails else "FAIL"

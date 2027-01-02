@@ -14,6 +14,7 @@ it at CALL time, so a patch on the executor module still reaches this code.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -23,6 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .writeguard import OutOfBoundsWrite
 from . import scrub, writeguard
 from .config import ForgeBinding, RepoConfig
 from .fixlane import FixLaneBlocked
@@ -100,6 +102,8 @@ class _FixAttempt:
                       status=status.value, reason=reason[:80],
                       latency_s=round(time.monotonic() - self._t0, 1))
         except TelemetryCustodyError:
+            raise
+        except OutOfBoundsWrite:
             raise
         except Exception as exc:  # noqa: BLE001 — telemetry never aborts the attempt
             log.debug("fix_attempt telemetry emit failed: %s", type(exc).__name__)
@@ -246,7 +250,8 @@ class _FixAttempt:
             # sibling temp dirs and survived EXCEPTION paths (timeouts etc.) —
             # always drop every helper created this attempt, then the workdir.
             for e in self.askpass_envs:
-                _ex._drop_askpass(e)
+                with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                    _ex._drop_askpass(e)
             shutil.rmtree(workdir, ignore_errors=True)
 
     def _checkout_head(self, workdir: Path, token: str) -> dict[str, Any] | None:
@@ -395,7 +400,8 @@ class _FixAttempt:
                 push_cmd = ["git", "push", "-q", "--", self.fetch_url, f"HEAD:refs/heads/{branch}"]
             push2 = _ex._run(push_cmd, cwd=workdir, timeout=120, env=push2_env)
         finally:
-            _ex._drop_askpass(push2_env)
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                _ex._drop_askpass(push2_env)
         if push2.returncode != 0:
             return self.finish(FixStatus.ERROR, f"push failed: {scrub.redact_credentials(push2.stderr[-100:])}")
         return None

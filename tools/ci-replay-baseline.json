@@ -1,6 +1,16 @@
 {
-  "replay_clean_crit_major_findings": 6,
+  "replay_clean_actionable_fp_cases": 3,
+  "replay_clean_actionable_fp_cases_model": 3,
+  "replay_clean_actionable_fp_cases_pre_ceiling": 5,
+  "replay_clean_actionable_fp_cases_static": 0,
+  "replay_clean_cases": 9,
+  "replay_clean_crit_major_findings": 4,
+  "replay_clean_critical_findings": 0,
+  "replay_gate": "pre-gatekeeper (offline; the fixture has no gatekeeper transcript); transcripts were produced under PR titles that leaked the case id",
   "replay_recall_actionable": 1.0,
+  "replay_recall_planted_actionable": 1.0,
+  "replay_recall_planted_actionable_model": 0.6667,
+  "replay_recall_planted_actionable_static": 1.0,
   "static_clean_fp": 0,
   "static_defect_recall": 1.0
 }

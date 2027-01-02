@@ -13,6 +13,9 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable
+from .writeguard import OutOfBoundsWrite
+from .telemetry import TelemetryCustodyError
+import contextlib
 
 
 class TransportCollector:
@@ -88,6 +91,8 @@ class TransportCollector:
             record["success"] = True
             record["error"] = ""
             return resp
+        except (OutOfBoundsWrite, TelemetryCustodyError):
+            raise
         except Exception as exc:
             if isinstance(exc, urllib.error.HTTPError):
                 record["http_status"] = exc.code
@@ -95,8 +100,9 @@ class TransportCollector:
             record["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
             raise
         finally:
-            record["response_ts"] = (datetime.datetime.now(
-                datetime.timezone.utc).isoformat())
+            with contextlib.suppress(OSError):  # a cleanup must never replace the in-flight exception
+                record["response_ts"] = (datetime.datetime.now(
+                    datetime.timezone.utc).isoformat())
             record["latency_s"] = round(time.monotonic() - t0, 4)
             with self._lock:
                 self.records.append(record)

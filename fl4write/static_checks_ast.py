@@ -8,7 +8,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 _STATEFUL_NAME_RE = re.compile(r"(?:json|state|receipt|artifact|cert|ledger|pending)", re.IGNORECASE)
-_GUARD_EXCEPTIONS = ("OutOfBoundsWrite", "TelemetryCustodyError")
 _BROAD_EXC_NAMES = frozenset({"Exception", "BaseException"})
 _NOQA_BLE_RE = re.compile(r"#\s*noqa:\s*[^#\n]*BLE001\s*(?:—|--|-|:)\s*\S", re.IGNORECASE)
 _XML_DANGEROUS = frozenset({
@@ -47,6 +46,11 @@ class AstContext:
     aliases: dict[str, str]
     is_suppressed: Callable[[list[str], int, str], bool]
     finding_cls: type
+    # project-specific exceptions a broad handler must re-raise (a repo law, from
+    # config). A universal reviewer has none: the finding is then advisory.
+    guard_exceptions: tuple[str, ...] = ()
+    # classes that catch a guard by ancestry (project metadata, from config)
+    guard_bases: tuple[str, ...] = ()
 
 
 def attr_chain(node: ast.AST | None) -> str:
@@ -114,10 +118,6 @@ def _is_pass_only(body: list[ast.stmt]) -> bool:
     return isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis
 
 
-def _has_raise(body: list[ast.stmt]) -> bool:
-    return any(isinstance(sub, ast.Raise) for stmt in body for sub in ast.walk(stmt))
-
-
 def _safe_yaml_loaders(tree: ast.AST) -> set[str]:
     loaders = {"SafeLoader", "CSafeLoader", "FullLoader"}
     for node in ast.walk(tree):
@@ -128,28 +128,11 @@ def _safe_yaml_loaders(tree: ast.AST) -> set[str]:
 
 
 def check_mp1(ctx: AstContext) -> list:
-    out: list = []
-    for node in ast.walk(ctx.tree):
-        if not isinstance(node, ast.Try):
-            continue
-        guards_preserved = any(_name_in_expr(h.type, _GUARD_EXCEPTIONS) for h in node.handlers)
-        for h in node.handlers:
-            if not _is_broad_handler(h, ctx.aliases) or ctx.is_suppressed(ctx.lines, h.lineno, "MP1"):
-                continue
-            line_text = ctx.lines[h.lineno - 1] if 0 <= h.lineno - 1 < len(ctx.lines) else ""
-            if _is_pass_only(h.body):
-                out.append(ctx.finding_cls(
-                    "MP1", "Major", ctx.rel, h.lineno,
-                    "broad/bare except swallows error silently with pass",
-                    ctx.sym_map.get(h.lineno, ""),
-                ))
-            elif not guards_preserved and not _has_raise(h.body) and not _NOQA_BLE_RE.search(line_text):
-                out.append(ctx.finding_cls(
-                    "MP1", "Major", ctx.rel, h.lineno,
-                    "broad/bare except omits OutOfBoundsWrite/TelemetryCustodyError re-raise",
-                    ctx.sym_map.get(h.lineno, ""),
-                ))
-    return out
+    """Guard propagation, delegated to static_checks_mp1 (sound-by-construction
+    forms, first-match dispatch, finally/suppress overrides, comment-only waivers)."""
+    from .static_checks_mp1 import check as _check_mp1  # noqa: PLC0415
+
+    return _check_mp1(ctx)
 
 
 def _has_empty_proxy_handler(call: ast.Call, aliases: dict[str, str]) -> bool:

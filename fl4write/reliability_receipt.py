@@ -8,6 +8,7 @@ out of fl4write/reliability.py, which re-exports these names.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import tempfile
@@ -30,8 +31,9 @@ def _save_artifact(content, path):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp_path, p)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
+    except BaseException:  # fl4write: allow-MP1: unlinks temp file (OSError suppressed) then bare re-raise preserves guard identity
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
     return hashlib.sha256(data).hexdigest()
 
