@@ -199,6 +199,31 @@ class TestS3S4RealRunnerWriters:
         )
         assert bad.returncode == 2
 
+    def test_emit_cycle_repo_in_process_and_edge_cases(self, tmp_path, monkeypatch, capsys):
+        tel_file = tmp_path / "inproc.jsonl"
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("FL4WRITE_TELEMETRY", str(tel_file))
+        monkeypatch.setattr(telemetry, "_STREAM", None)
+        monkeypatch.setattr(telemetry, "_STREAM_ENV", None)
+        assert telemetry.main(["--emit-cycle-repo", "--repo", "KyaniteLabs/demo", "--duration-s", "1.25", "--findings", "2", "--ok", "1"]) == 0
+        assert telemetry.main(["--emit-cycle-repo", "--repo", "KyaniteLabs/demo", "--duration-s", "nan", "--ok", "true"]) == 0
+        assert telemetry.main(["--emit-cycle-repo", "--repo", "KyaniteLabs/demo", "--duration-s", "-5", "--ok", "false"]) == 0
+        assert telemetry.main(["--emit-cycle-repo", "--repo", "KyaniteLabs/demo", "--duration-s", "bad", "--ok", "0"]) == 0
+        assert telemetry.main(["--emit-cycle-repo", "--repo", "KyaniteLabs/demo", "--ok", "bogus"]) == 2
+        assert "invalid boolean value" in capsys.readouterr().err
+        with tel_file.open("a", encoding="utf-8") as fh:
+            fh.write("{bad json\n")
+            fh.write(json.dumps({"kind": "other", "duration_s": 99.0}) + "\n")
+        events = [json.loads(ln) for ln in tel_file.read_text(encoding="utf-8").splitlines()[:4]]
+        assert [e["duration_s"] for e in events] == [1.25, 0.0, 0.0, 0.0]
+        assert [e["ok"] for e in events] == [True, True, False, False]
+        assert telemetry.cycle_repo_durations() == [1.25]
+        assert tiers._percentile([42.0], 0.80) == 42.0
+        assert tiers.estimate_cycle_s(1, pool=2, p80_s=100.0) == (50.0, 100.0, 0)
+        monkeypatch.delenv("FL4WRITE_TELEMETRY", raising=False)
+        monkeypatch.setattr(tiers, "STATE_DIR", tmp_path / "missing-dir")
+        assert tiers._p80_cycle_s() == (900.0, 0)
+
     def test_eight_runner_workers_emit_eight_intact_cycle_repo_lines(self, tmp_path):
         run_one_src = _extract_run_one()
         logs_dir = tmp_path / "logs"

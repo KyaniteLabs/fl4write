@@ -1,5 +1,5 @@
 {
-  "overall_pct": 87.38,
+  "overall_pct": 87.56,
   "security_min_pct": 76.34,
   "security_modules": {
     "fl4write/analyzer_gates.py": 98.98,

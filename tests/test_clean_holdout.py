@@ -57,6 +57,25 @@ class TestCleanHoldoutV1:
         with pytest.raises(RuntimeError, match="missing"):
             holdout.clean_holdout_cases(data_path=tmp_path / "absent.jsonl", manifest_path=m)
 
+        bad_schema = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        bad_schema["schema"] = "wrong/v0"
+        m.write_text(json.dumps(bad_schema), encoding="utf-8")
+        d.write_text(DATA.read_text(encoding="utf-8"), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="schema"):
+            holdout.clean_holdout_cases(data_path=d, manifest_path=m)
+
+        bad_count = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        bad_count["rows"] = bad_count["rows"][:-1]
+        m.write_text(json.dumps(bad_count), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="count"):
+            holdout.clean_holdout_cases(data_path=d, manifest_path=m)
+
+        bad_sha = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        bad_sha["dataset_sha256"] = "0" * 64
+        m.write_text(json.dumps(bad_sha), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="dataset_sha256"):
+            holdout.clean_holdout_cases(data_path=d, manifest_path=m)
+
     def test_holdout_is_sanitized_and_diffs_are_groundable(self):
         raw = DATA.read_text(encoding="utf-8")
         for pat in (
