@@ -16,9 +16,6 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from fl4write.telemetry import TelemetryCustodyError
-from fl4write.writeguard import OutOfBoundsWrite
-
 GATEKEEPER_MODULE = "fl4write/gatekeeper.py"
 GATEKEEPER_MIN_SCORE = 99.0
 TOLERANCE = 1.0
@@ -59,7 +56,7 @@ def _git_changed_files(base: str) -> list[str]:
         capture_output=True, text=True, timeout=30,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"git diff failed for base {base!r}: {proc.stderr.strip()[:200]}")
+        raise ValueError(f"git diff failed for base {base!r}: {proc.stderr.strip()[:200]}")
     return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
 
 
@@ -188,9 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         hits = all_security_files() if args.all else changed_security_files(_git_changed_files(args.base))
-    except (OutOfBoundsWrite, TelemetryCustodyError):
-        raise  # the law: these propagate as themselves, never reported as a tool error
-    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         print(f"diff-mutmut ERROR: {exc}", file=sys.stderr)
         return 1
     if args.check_only:
@@ -204,6 +199,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         print("diff-mutmut: dry-run targets=" + ",".join(hits))
         return 0
+    from fl4write.telemetry import TelemetryCustodyError
+    from fl4write.writeguard import OutOfBoundsWrite
+
     try:
         return _execute(hits, args.baseline, write=args.write, summary_out=args.summary_out)
     except (OutOfBoundsWrite, TelemetryCustodyError):

@@ -101,21 +101,26 @@ class TestCorpus:
         """'Clean by construction' is checked, not asserted: every clean case
         ships tests (org law), and those tests must pass on the case's code —
         otherwise a finding on it is not a false positive at all."""
+        import concurrent.futures
+        import os
         import subprocess
         import sys
-        failures = []
-        for case in corpus.CLEAN_CASES:
+
+        def _run_case(case: dict) -> str | None:
             case_dir = tmp_path / case["id"]
             case_dir.mkdir()
             assert any(Path(p).name.startswith("test_") for p in case["files"]), case["id"]
             for path, code in case["files"].items():
                 (case_dir / path).write_text(code, encoding="utf-8")
             run = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+                [sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
+                 "-p", "no:cov", "-p", "no:xdist", "-p", "no:hypothesis", "-p", "no:cacheprovider"],
                 cwd=case_dir, capture_output=True, text=True,
                 stdin=subprocess.DEVNULL, timeout=120)
-            if run.returncode != 0:
-                failures.append(f"{case['id']}: {run.stdout[-300:]}")
+            return f"{case['id']}: {run.stdout[-300:]}" if run.returncode != 0 else None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            failures = [err for err in pool.map(_run_case, corpus.CLEAN_CASES) if err]
         assert not failures, "clean cases whose own tests fail:\n" + "\n".join(failures)
 
     def test_corpus_size_supports_meaningful_rates(self):

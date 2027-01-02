@@ -38,7 +38,7 @@ class TestInTreeHistoryCorpus:
             n_lines = len(before.splitlines())
             assert all(1 <= ln <= n_lines for ln in row["before_lines"]), cid
             for text in (before, after):
-                assert not any(sf.pattern_id == "MP9" for sf in static_checks.scan_text(text, row["path"])), cid
+                assert not static_checks._check_mp9(text.splitlines(), row["path"]), cid
                 assert not HOST_RE.search(text), cid
             assert re.fullmatch(r"[0-9a-f]{40}", row["fix"]), cid
             assert row["tests"], cid  # every in-tree case ships its regression test

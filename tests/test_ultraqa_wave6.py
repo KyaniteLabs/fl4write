@@ -226,31 +226,40 @@ class TestShellScriptsAndCIParity:
         fg = yaml.safe_load((REPO_ROOT / ".forgejo" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
         gh = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
 
-        def _tooling_refs(job):
-            return {s["with"]["ref"] for s in job["steps"]
+        def _all_steps(wf):
+            return [step for job in wf["jobs"].values() for step in job["steps"]]
+
+        def _tooling_refs(wf):
+            return {s["with"]["ref"] for s in _all_steps(wf)
                     if s.get("with", {}).get("repository") == "KyaniteLabs/.github"}
 
+        pinned_image = fg["jobs"]["test"]["container"]["image"]
         refs = set()
         for wf in (fg, gh):
-            gate = wf["jobs"]["test"]
-            runs = "\n".join(str(s.get("run", "")) for s in gate["steps"])
+            steps = _all_steps(wf)
+            runs = "\n".join(str(s.get("run", "")) for s in steps)
             assert "./tools/ci-fast.sh" in runs
             assert "./tools/ci-layers.sh .l5-tools" in runs
-            assert gate["container"]["image"] == fg["jobs"]["test"]["container"]["image"]
-            job_refs = _tooling_refs(gate)
+            assert wf["jobs"]["test"]["container"]["image"] == pinned_image
+            for job in wf["jobs"].values():
+                if wf is fg or "container" in job:
+                    assert job["container"]["image"] == pinned_image
+            job_refs = _tooling_refs(wf)
             assert len(job_refs) == 1 and all(re.fullmatch(r"[0-9a-f]{40}", r) for r in job_refs)
             refs |= job_refs
             # The blocking gate must never be advisory.
             assert not any(s.get("continue-on-error") and "tools/ci-" in str(s.get("run", ""))
-                           for s in gate["steps"])
+                           for s in steps)
         # One shared tooling version, bumped in both workflows together.
         assert len(refs) == 1, refs
         # Layer 3/5/6 are all inside the shared, blocking layers script.
         layers = (REPO_ROOT / "tools" / "ci-layers.sh").read_text(encoding="utf-8")
         for script in ("readme_exec.py", "self_description_check.py", "structure_signals.py"):
             assert script in layers
-        # No advisory-only job left on Forgejo.
-        assert set(fg["jobs"]) == {"test"}
+        # All parallel worker jobs must fan into the single required gate job `test`.
+        assert set(fg["jobs"]) == {"static", "unit", "diff-mutmut", "test"}
+        assert set(fg["jobs"]["test"]["needs"]) == {"static", "unit", "diff-mutmut"}
+        assert fg["jobs"]["test"]["if"] == "${{ always() }}"
         # Non-duplicative: GitHub never re-runs mirror pushes to main.
         gh_on = gh.get("on", gh.get(True))
         assert "push" not in gh_on and "pull_request" in gh_on

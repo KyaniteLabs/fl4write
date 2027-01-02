@@ -230,18 +230,23 @@ class TestFrozenCorpusV2AndPromotionGate:
         assert len(EXTRA_DEFECT_CASES_V2) == 30
 
     def test_extra_clean_cases_v2_pass_their_own_tests(self, tmp_path):
-        failures = []
-        for case in EXTRA_CLEAN_CASES_V2:
+        import concurrent.futures
+        import os
+
+        def _run_case(case: dict) -> str | None:
             d = tmp_path / case["id"]
             d.mkdir()
             for name, code in case["files"].items():
                 (d / name).write_text(code, encoding="utf-8")
             run = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+                [sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
+                 "-p", "no:cov", "-p", "no:xdist", "-p", "no:hypothesis", "-p", "no:cacheprovider"],
                 cwd=d, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
             )
-            if run.returncode != 0:
-                failures.append(f"{case['id']}: {run.stdout[-300:]}")
+            return f"{case['id']}: {run.stdout[-300:]}" if run.returncode != 0 else None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            failures = [err for err in pool.map(_run_case, EXTRA_CLEAN_CASES_V2) if err]
         assert not failures, "\n".join(failures)
 
     def test_promotion_gate_enforces_all_four_cs_criteria(self):

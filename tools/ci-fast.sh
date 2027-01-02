@@ -49,35 +49,45 @@ JUNIT_TMP="$(mktemp "${TMPDIR:-/tmp}/fl4write-ci-junit.XXXXXX")"
 COV_TMP="$(mktemp "${TMPDIR:-/tmp}/fl4write-ci-cov.XXXXXX")"
 trap 'rm -f "$JUNIT_TMP" "$COV_TMP"' EXIT
 
-python3 -m ruff check .
-python3 -m mypy
-if [ -n "${FL4WRITE_SARIF_OUT:-}" ]; then
-  # The MP1 guard law is operator configuration (a CI variable or a local export);
-  # it is never read from the audited tree, which must not relax its own gate.
-  : "${FL4WRITE_GUARD_EXCEPTIONS:?set FL4WRITE_GUARD_EXCEPTIONS to this repository law, e.g. OutOfBoundsWrite,TelemetryCustodyError}"
-  : "${FL4WRITE_GUARD_BASES:?set FL4WRITE_GUARD_BASES to the classes that catch the guards by ancestry, e.g. RuntimeError}"
-  python3 -m fl4write.comorbidity . --format sarif --fail-on any > "$FL4WRITE_SARIF_OUT"
-else
-  FL4WRITE_GUARD_EXCEPTIONS="${FL4WRITE_GUARD_EXCEPTIONS:-OutOfBoundsWrite,TelemetryCustodyError}" \
-  FL4WRITE_GUARD_BASES="${FL4WRITE_GUARD_BASES:-RuntimeError}" \
-    python3 -m fl4write.comorbidity . --fail-on any
-fi
-python3 tools/fleet-config-audit.py . --fail-on-leak
-python3 tools/ci-replay-ratchet.py --fixture tests/fixtures/reliability_replay_v3.json --baseline tools/ci-replay-baseline.json
+mode="${FL4WRITE_CI_MODE:-all}"
+case "$mode" in
+  all|static|unit) ;;
+  *) echo "unknown FL4WRITE_CI_MODE='$mode' (expected all|static|unit)" >&2; exit 2 ;;
+esac
 
-workers="$(resolve_pytest_workers)"
-cov_args=(--cov=fl4write --cov-branch --cov-report="json:$COV_TMP")
-if [ "$workers" -gt 1 ]; then
-  HYPOTHESIS_PROFILE=ci FL4WRITE_DOC_TRUTH_NESTED=1 python3 -m pytest tests/ -n "$workers" --dist worksteal -q "${cov_args[@]}" --junitxml="$JUNIT_TMP"
-else
-  HYPOTHESIS_PROFILE=ci FL4WRITE_DOC_TRUTH_NESTED=1 python3 -m pytest tests/ -q "${cov_args[@]}" --junitxml="$JUNIT_TMP"
+if [ "$mode" = all ] || [ "$mode" = static ]; then
+  python3 -m ruff check .
+  python3 -m mypy
+  if [ -n "${FL4WRITE_SARIF_OUT:-}" ]; then
+    # The MP1 guard law is operator configuration (a CI variable or a local export);
+    # it is never read from the audited tree, which must not relax its own gate.
+    : "${FL4WRITE_GUARD_EXCEPTIONS:?set FL4WRITE_GUARD_EXCEPTIONS to this repository law, e.g. OutOfBoundsWrite,TelemetryCustodyError}"
+    : "${FL4WRITE_GUARD_BASES:?set FL4WRITE_GUARD_BASES to the classes that catch the guards by ancestry, e.g. RuntimeError}"
+    python3 -m fl4write.comorbidity . --format sarif --fail-on any > "$FL4WRITE_SARIF_OUT"
+  else
+    FL4WRITE_GUARD_EXCEPTIONS="${FL4WRITE_GUARD_EXCEPTIONS:-OutOfBoundsWrite,TelemetryCustodyError}" \
+    FL4WRITE_GUARD_BASES="${FL4WRITE_GUARD_BASES:-RuntimeError}" \
+      python3 -m fl4write.comorbidity . --fail-on any
+  fi
+  python3 tools/fleet-config-audit.py . --fail-on-leak
+  python3 tools/ci-replay-ratchet.py --fixture tests/fixtures/reliability_replay_v3.json --baseline tools/ci-replay-baseline.json
 fi
 
-stamp=()
-[ "${FL4WRITE_STAMP:-}" = 1 ] && stamp=(--write)
-diff_args=()
-if [ "${FL4WRITE_STAMP:-}" != 1 ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
-  diff_args=(--diff-base "origin/${GITHUB_BASE_REF}")
+if [ "$mode" = all ] || [ "$mode" = unit ]; then
+  workers="$(resolve_pytest_workers)"
+  cov_args=(--cov=fl4write --cov-branch --cov-report="json:$COV_TMP")
+  if [ "$workers" -gt 1 ]; then
+    HYPOTHESIS_PROFILE=ci FL4WRITE_DOC_TRUTH_NESTED=1 python3 -m pytest tests/ -n "$workers" --dist worksteal -q "${cov_args[@]}" --junitxml="$JUNIT_TMP"
+  else
+    HYPOTHESIS_PROFILE=ci FL4WRITE_DOC_TRUTH_NESTED=1 python3 -m pytest tests/ -q "${cov_args[@]}" --junitxml="$JUNIT_TMP"
+  fi
+
+  stamp=()
+  [ "${FL4WRITE_STAMP:-}" = 1 ] && stamp=(--write)
+  diff_args=()
+  if [ "${FL4WRITE_STAMP:-}" != 1 ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
+    diff_args=(--diff-base "origin/${GITHUB_BASE_REF}")
+  fi
+  python3 tools/ci-coverage-ratchet.py --measured "$COV_TMP" --baseline tools/ci-coverage-baseline.json "${diff_args[@]}" "${stamp[@]}"
+  python3 tools/verify-doc-truth.py --junit "$JUNIT_TMP" --readme README.md --cli fl4write/cli.py "${stamp[@]}"
 fi
-python3 tools/ci-coverage-ratchet.py --measured "$COV_TMP" --baseline tools/ci-coverage-baseline.json "${diff_args[@]}" "${stamp[@]}"
-python3 tools/verify-doc-truth.py --junit "$JUNIT_TMP" --readme README.md --cli fl4write/cli.py "${stamp[@]}"

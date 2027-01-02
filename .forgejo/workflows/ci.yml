@@ -1,9 +1,11 @@
 # Authoritative Forgejo CI for KyaniteLabs/fl4write.
-# One blocking gate (`ci / test`), no advisory-only steps:
-#   tools/ci-fast.sh   ruff + mypy + single-pass parallel pytest-xdist + JUnit doc-truth
-#   tools/ci-layers.sh Layer 3 README blocks + Layer 5 self-description + Layer 6 structure ratchet
-# Dependencies install from constraints/dev.txt (fully pinned tree). The pip
-# download cache is written only by main; PRs only read it.
+# Three parallel worker jobs (`static`, `unit`, `diff-mutmut`) fan into one
+# lightweight required gate job (`test`, preserving `ci / test (pull_request)`):
+#   static      shellcheck + ruff + mypy + comorbidity + replay + wheel smoke + pip-audit + layers
+#   unit        cgroup-aware parallel pytest-xdist (branch cov) + coverage ratchet + JUnit doc-truth
+#   diff-mutmut stdlib-only --check-only first; installs mutmut only when a protected module changed
+# Dependencies install via uv from constraints/dev.txt (fully pinned tree). The
+# uv download cache is written only by main; PRs only read it.
 # A red main push opens (or updates) a tracking issue; the next green main push
 # closes it, so an unattended failure is never silent.
 # Public GitHub Actions (.github/workflows/ci.yml) is non-duplicative: it does NOT
@@ -21,18 +23,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  test:
+  static:
     runs-on: fj-small
-    # Budget for the slow self-hosted runner that serves PR runs (measured
-    # 2026-12-30/31): setup + fast gate 15.9 min (run 375), wheel smoke +
-    # pip-audit + mutmut install ~3-7 min (scaled from its pip slowdown),
-    # diff-mutmut ~12-17 min for ~3.6k mutants (run 380: 377 mutants in 134 s,
-    # 5.4x the local run), layers 4 s (run 378), plus run-to-run variance.
-    # 20 min would time out a fully green PR run.
-    timeout-minutes: 50
+    timeout-minutes: 15
     permissions:
       contents: read
-      issues: write
     container:
       image: python@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
     steps:
@@ -46,27 +41,28 @@ jobs:
           # falsy), which made PR checkouts shallow and failed the gate with
           # "diff-base 'origin/main' could not be resolved or diffed".
           fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
-      # Download cache only (never installed site-packages); PRs only read, main writes.
-      # A cache outage only costs time, so restore/save may not fail the gate.
-      - name: Restore pip download cache
-        id: pip-cache
+      - name: Restore uv download cache
+        id: uv-cache
         continue-on-error: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ~/.cache/pip
-          key: fl4write-pip-v2-${{ runner.arch }}-${{ hashFiles('pyproject.toml', 'constraints/dev.txt') }}
+          path: ~/.cache/uv
+          key: fl4write-uv-v1-${{ runner.arch }}-${{ hashFiles('pyproject.toml', 'constraints/dev.txt', 'constraints/ci-tools.txt') }}
           restore-keys: |
-            fl4write-pip-v2-${{ runner.arch }}-
-      - name: Report pip cache result
-        run: 'echo "gate evidence: pip cache restore outcome=${{ steps.pip-cache.outcome }} hit=${{ steps.pip-cache.outputs.cache-hit }} key=${{ steps.pip-cache.outputs.cache-matched-key }}"'
-      - name: Install editable package and pinned dev dependencies
-        run: pip install -c constraints/dev.txt -e ".[dev]"
+            fl4write-uv-v1-${{ runner.arch }}-
+      - name: Report uv cache result
+        run: 'echo "gate evidence: uv cache restore outcome=${{ steps.uv-cache.outcome }} hit=${{ steps.uv-cache.outputs.cache-hit }} key=${{ steps.uv-cache.outputs.cache-matched-key }}"'
+      - name: Install uv and pinned dev dependencies
+        run: |
+          python3 -m pip install --no-cache-dir -q -c constraints/ci-tools.txt uv==0.11.22
+          uv pip install --system -c constraints/dev.txt -e ".[dev]"
       - name: Shellcheck runner and CI scripts
         shell: bash
         run: shellcheck -S warning run-cycle.sh tools/*.sh
-      - name: Fast gate (ruff + mypy + self-dogfood + replay + parallel pytest + cov ratchet + doc-truth)
+      - name: Static checks (ruff + mypy + self-dogfood + fleet audit + replay ratchet)
         shell: bash
         env:
+          FL4WRITE_CI_MODE: static
           FL4WRITE_SARIF_OUT: comorbidity.sarif
           # this repository's MP1 law is operator configuration (here), never read
           # from the audited tree (audit E): a PR cannot relax its own gate
@@ -83,29 +79,12 @@ jobs:
           retention-days: 30
       - name: Clean wheel install smoke (outside the source tree)
         shell: bash
-        run: |
-          python3 -m pip install -q -c constraints/ci-tools.txt build==1.6.1
-          ./tools/ci-wheel-smoke.sh
+        run: ./tools/ci-wheel-smoke.sh
       - name: Audit pinned dependency tree for known CVEs
         shell: bash
         run: |
-          python3 -m pip install -q -c constraints/ci-tools.txt pip-audit==2.10.1
+          uv pip install --system -q -c constraints/ci-tools.txt pip-audit==2.10.1
           pip-audit -r constraints/dev.txt -r constraints/ci-tools.txt --no-deps
-      - name: Diff-scoped security mutation gate (PRs touching protected modules)
-        if: ${{ github.event_name == 'pull_request' }}
-        shell: bash
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          status_out="$(python3 tools/ci-diff-mutmut.py --base "origin/$BASE_REF" --check-only)"
-          echo "$status_out"
-          if echo "$status_out" | grep -q '^changed=0$'; then
-            echo "diff-mutmut: skipped (no protected security modules changed)"
-          else
-            python3 -m pip install -q -c constraints/ci-tools.txt mutmut==3.8.1
-            python3 tools/ci-diff-mutmut.py --base "origin/$BASE_REF"
-          fi
       - name: Check out the shared CI tooling
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -116,13 +95,136 @@ jobs:
       - name: Layers 3/5/6 (README blocks, self-description, structure ratchet)
         shell: bash
         run: ./tools/ci-layers.sh .l5-tools
-      - name: Save pip download cache (main only)
-        if: ${{ github.ref == 'refs/heads/main' && steps.pip-cache.outputs.cache-hit != 'true' }}
+
+  unit:
+    runs-on: fj-small
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    container:
+      image: python@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
+    steps:
+      - name: Install checkout runtime
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
+      - name: Restore uv download cache
+        id: uv-cache
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/uv
+          key: fl4write-uv-v1-${{ runner.arch }}-${{ hashFiles('pyproject.toml', 'constraints/dev.txt', 'constraints/ci-tools.txt') }}
+          restore-keys: |
+            fl4write-uv-v1-${{ runner.arch }}-
+      - name: Report uv cache result
+        run: 'echo "gate evidence: uv cache restore outcome=${{ steps.uv-cache.outcome }} hit=${{ steps.uv-cache.outputs.cache-hit }} key=${{ steps.uv-cache.outputs.cache-matched-key }}"'
+      - name: Install uv and pinned dev dependencies
+        run: |
+          python3 -m pip install --no-cache-dir -q -c constraints/ci-tools.txt uv==0.11.22
+          uv pip install --system -c constraints/dev.txt -e ".[dev]"
+      - name: Unit tests, branch coverage ratchet, and doc-truth
+        shell: bash
+        env:
+          FL4WRITE_CI_MODE: unit
+        run: ./tools/ci-fast.sh
+      - name: Save uv download cache (main only)
+        if: ${{ github.ref == 'refs/heads/main' && steps.uv-cache.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ~/.cache/pip
-          key: ${{ steps.pip-cache.outputs.cache-primary-key }}
+          path: ~/.cache/uv
+          key: ${{ steps.uv-cache.outputs.cache-primary-key }}
+
+  diff-mutmut:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: fj-small
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    container:
+      image: python@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
+    steps:
+      - name: Install checkout runtime
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
+      - name: Check whether protected security modules changed
+        id: check
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          status_out="$(python3 tools/ci-diff-mutmut.py --base "origin/$BASE_REF" --check-only)"
+          echo "$status_out"
+          if echo "$status_out" | grep -q '^changed=0$'; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore uv download cache
+        if: ${{ steps.check.outputs.run == 'true' }}
+        id: uv-cache
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/uv
+          key: fl4write-uv-v1-${{ runner.arch }}-${{ hashFiles('pyproject.toml', 'constraints/dev.txt', 'constraints/ci-tools.txt') }}
+          restore-keys: |
+            fl4write-uv-v1-${{ runner.arch }}-
+      - name: Install uv, dev dependencies, and mutmut
+        if: ${{ steps.check.outputs.run == 'true' }}
+        run: |
+          python3 -m pip install --no-cache-dir -q -c constraints/ci-tools.txt uv==0.11.22
+          uv pip install --system -c constraints/dev.txt -e ".[dev]"
+          uv pip install --system -q -c constraints/ci-tools.txt mutmut==3.8.1
+      - name: Run diff-scoped security mutation gate
+        if: ${{ steps.check.outputs.run == 'true' }}
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 tools/ci-diff-mutmut.py --base "origin/$BASE_REF"
+
+  test:
+    needs: [static, unit, diff-mutmut]
+    if: ${{ always() }}
+    runs-on: fj-small
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    container:
+      image: python@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
+    steps:
+      - name: Verify parallel gates passed
+        shell: bash
+        env:
+          STATIC_RESULT: ${{ needs.static.result }}
+          UNIT_RESULT: ${{ needs.unit.result }}
+          MUTMUT_RESULT: ${{ needs.diff-mutmut.result }}
+        run: |
+          set -euo pipefail
+          echo "static=$STATIC_RESULT unit=$UNIT_RESULT diff-mutmut=$MUTMUT_RESULT"
+          [ "$STATIC_RESULT" = "success" ] || { echo "FAIL: static=$STATIC_RESULT" >&2; exit 1; }
+          [ "$UNIT_RESULT" = "success" ] || { echo "FAIL: unit=$UNIT_RESULT" >&2; exit 1; }
+          case "$MUTMUT_RESULT" in
+            success|skipped) ;;
+            *) echo "FAIL: diff-mutmut=$MUTMUT_RESULT" >&2; exit 1 ;;
+          esac
+      - name: Install git/nodejs for tracking issue notifier
+        if: ${{ always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git nodejs
+      - name: Check out notifier script
+        if: ${{ always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
       - name: Open/update tracking issue (red main)
         if: ${{ failure() && github.event_name == 'push' }}
         env:

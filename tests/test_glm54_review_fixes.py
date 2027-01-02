@@ -342,12 +342,14 @@ def test_mp9_catches_extended_home_username_and_history_credential_re_matches_pe
 
 def test_m5_minor_ci_tools_constrained_and_sarif_always_uploaded() -> None:
     ci_tools = (ROOT / "constraints/ci-tools.txt").read_text(encoding="utf-8")
-    for pkg in ("build==", "pip-audit==", "mutmut=="):
+    for pkg in ("build==", "pip-audit==", "mutmut==", "uv=="):
         assert pkg in ci_tools
     fg = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
     assert fg.count("-c constraints/ci-tools.txt") >= 3
     wf = yaml.safe_load(fg)
-    sarif_steps = [s for s in wf["jobs"]["test"]["steps"] if "SARIF" in str(s.get("name"))]
+    sarif_steps = [
+        s for job in wf["jobs"].values() for s in job["steps"] if "SARIF" in str(s.get("name"))
+    ]
     assert len(sarif_steps) == 1
     assert sarif_steps[0].get("if") == "${{ always() }}"
 
