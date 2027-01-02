@@ -27,9 +27,6 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-from fl4write.telemetry import TelemetryCustodyError
-from fl4write.writeguard import OutOfBoundsWrite
-
 Transport = Callable[[str, str, "dict[str, Any] | None"], Any]
 
 MAX_PAGES = 10
@@ -75,7 +72,7 @@ def _http_transport(token: str) -> Transport:
         with _OPENER.open(req, timeout=20) as resp:
             raw = resp.read(MAX_BODY + 1)
         if len(raw) > MAX_BODY:
-            raise RuntimeError(f"response exceeds {MAX_BODY} bytes")
+            raise ValueError(f"response exceeds {MAX_BODY} bytes")
         return json.loads(raw) if raw else None
     return call
 
@@ -87,7 +84,7 @@ def find_open_issue(call: Transport, api: str, repo: str, title: str) -> int | N
                                     "limit": 50, "page": page})
         items = call("GET", f"{api}/repos/{repo}/issues?{q}", None)
         if not isinstance(items, list):
-            raise RuntimeError(f"unexpected issues listing payload: {type(items).__name__}")
+            raise ValueError(f"unexpected issues listing payload: {type(items).__name__}")
         for it in items:
             if not isinstance(it, dict) or it.get("pull_request") is not None:
                 continue
@@ -109,7 +106,7 @@ def report(call: Transport, api: str, repo: str, mode: str, title: str, body: st
         created = call("POST", f"{api}/repos/{repo}/issues", {"title": title, "body": body})
         num = created.get("number") if isinstance(created, dict) else None
         if not isinstance(num, int) or isinstance(num, bool):
-            raise RuntimeError(f"issue creation returned no number: {created!r}"[:300])
+            raise ValueError(f"issue creation returned no number: {created!r}"[:300])
         return f"opened issue #{num}"
     if mode == "resolve":
         if existing is None:
@@ -121,7 +118,7 @@ def report(call: Transport, api: str, repo: str, mode: str, title: str, body: st
         created = call("POST", f"{api}/repos/{repo}/issues", {"title": title, "body": body})
         num = created.get("number") if isinstance(created, dict) else None
         if not isinstance(num, int) or isinstance(num, bool):
-            raise RuntimeError(f"selftest issue creation returned no number: {created!r}"[:300])
+            raise ValueError(f"selftest issue creation returned no number: {created!r}"[:300])
         call("PATCH", f"{api}/repos/{repo}/issues/{num}", {"state": "closed"})
         return f"selftest ok: opened and closed issue #{num}"
     raise ValueError(f"unknown mode {mode!r}")
@@ -143,9 +140,7 @@ def main(argv: list[str] | None = None, transport: Transport | None = None) -> i
         transport = _http_transport(token)
     try:
         print("ci-failure-issue:", report(transport, a.api, a.repo, a.mode, a.title, a.body))
-    except (OutOfBoundsWrite, TelemetryCustodyError):
-        raise  # the law: these propagate as themselves, never reported as a tool error
-    except (urllib.error.URLError, OSError, ValueError, RuntimeError) as exc:
+    except (urllib.error.URLError, OSError, ValueError) as exc:
         print(f"ci-failure-issue: FAILED to {a.mode} tracking issue: {exc}", file=sys.stderr)
         return 1
     return 0
