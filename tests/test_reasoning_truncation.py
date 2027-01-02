@@ -584,6 +584,24 @@ def test_cached_call_wrapper_forwards_the_retry_opt_out(monkeypatch):
         uninstall()
 
 
+@pytest.mark.parametrize("guard_cls", ["OutOfBoundsWrite", "TelemetryCustodyError"])
+def test_truncation_retry_never_swallows_guard_exceptions(monkeypatch, guard_cls):
+    from fl4write import telemetry, writeguard
+
+    if guard_cls == "OutOfBoundsWrite":
+        exc: Exception = writeguard.OutOfBoundsWrite(
+            "boundary violation", reason="boundary violation", host="example.invalid",
+            repo="owner/repo", method="POST", caller="test",
+        )
+        exc_type: type[Exception] = writeguard.OutOfBoundsWrite
+    else:
+        exc = telemetry.TelemetryCustodyError("boundary violation")
+        exc_type = telemetry.TelemetryCustodyError
+    _script(monkeypatch, [TRUNCATED, exc])
+    with pytest.raises(exc_type, match="boundary violation"):
+        analyzer._call_model(make_config().model, "prompt")
+
+
 def test_mixed_plane_down_and_truncated_vote_raises_model_truncated(monkeypatch):
     calls = iter([
         analyzer.ModelPlaneDown("transient outage"),

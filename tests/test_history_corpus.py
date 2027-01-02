@@ -216,3 +216,28 @@ class TestUnprovenSourcesStayOutOfTheDefectLane:
         (pin_dir / "swift_history.json").write_text(_json.dumps({"defect_lane": "unproven"}))
         assert hist.defect_lane_proven("swebench") and not hist.defect_lane_proven("swift_history")
         hist.polyglot_cases()  # must not raise, must not consult the unproven source
+
+    def test_swift_proof_summary_stays_unproven_unless_full_sample_is_proven(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("build_swift_corpus_test", REPO / "tools" / "build-swift-corpus.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        mixed = {"c0": {"before": "fail", "after": "pass"},
+                 **{f"c{i}": {"before": "pass", "after": "pass"} for i in range(1, 12)}}
+        lane, sample = mod.proof_summary(mixed)
+        assert lane == "unproven"
+        assert sample["sampled"] == 12
+        assert sample["fail_before_pass_after"] == 1
+        assert sample["pass_on_parent_too"] == 11
+        assert isinstance(sample["note"], str) and "unproven" in sample["note"]
+
+        small = {f"c{i}": {"before": "fail", "after": "pass"} for i in range(9)}
+        assert mod.proof_summary(small)[0] == "unproven"
+
+        full = {f"c{i}": {"before": "fail", "after": "pass"} for i in range(10)}
+        lane_full, sample_full = mod.proof_summary(full)
+        assert lane_full == "proven"
+        assert "10 of 10" in sample_full["note"]

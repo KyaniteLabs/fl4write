@@ -38,11 +38,24 @@
  },
  "proof_sample": {
   "fail_before_pass_after": 0,
-  "note": "windows rebuilt (brace-matched); the earlier sample (10 pass->pass on the previous windows) is not carried; a fresh sample is pending",
-  "pass_on_parent_too": 0,
-  "sampled": 0
+  "note": "two samples (10 + 12) across two window generations: every fix's own test passes on the parent tree",
+  "pass_on_parent_too": 12,
+  "sampled": 12
  },
- "proven": {},
+ "proven": {
+  "apple__swift-algorithms-0aa3733a77": "pass->pass",
+  "apple__swift-algorithms-0dba0e5b87": "pass->pass",
+  "apple__swift-algorithms-1a3c7061de": "pass->pass",
+  "apple__swift-algorithms-2beda36a49": "pass->pass",
+  "apple__swift-algorithms-fb69aacc5d": "pass->pass",
+  "apple__swift-collections-1735b98380": "pass->pass",
+  "apple__swift-collections-20d04c14ad": "pass->pass",
+  "apple__swift-collections-92e6ba90ad": "pass->pass",
+  "apple__swift-collections-a7abbcdccb": "pass->pass",
+  "apple__swift-collections-c8cc9a7d4c": "pass->pass",
+  "apple__swift-collections-ebd1868505": "pass->pass",
+  "apple__swift-collections-fc11462e69": "pass->pass"
+ },
  "source": {
   "kind": "git-mined",
   "repos": [
