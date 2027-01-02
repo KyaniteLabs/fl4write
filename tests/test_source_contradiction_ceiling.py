@@ -96,6 +96,11 @@ REFUTED = [
     # 2. a call called unbounded, written without the bound the source passes
     ("drain.py", DRAIN,
      "`conn.recv()` pulls the whole datagram into memory with no size limit."),
+    ("retry.py", RETRY, "run_with_retry stops after 9 attempts (range(1, 10))."),
+    ("worker.py", "def run(query):\n    return pool.execute(query, timeout=15, check=True)\n",
+     "pool.execute runs with no timeout and no check."),
+    ("drain.py", "def drain(conn):\n    return conn.recv(4096, timeout=5)\n",
+     "`conn.recv()` reads the entire datagram with no size limit and no timeout."),
     # 3. parenthetical code the file does not have: a body
     ("decode.py", DECODER,
      "StrictDecoder inherits the permissive decoder but overrides nothing (`pass`), so duplicate keys win."),
@@ -104,7 +109,8 @@ REFUTED = [
 
 @pytest.mark.parametrize("path, body, message", REFUTED,
                          ids=["guard-present-backticked", "guard-present-bare", "guard-named-in-backticks",
-                              "flag-present-true", "bound-dropped", "snippet-absent"])
+                              "flag-present-true", "bound-dropped", "dynamic-quote-absent",
+                              "both-guards-present", "bound-and-timeout", "snippet-absent"])
 def test_claim_the_hunk_contradicts_is_not_actionable(monkeypatch, path, body, message) -> None:
     assert _severity(monkeypatch, _new_file(path, body), path, message) == "Minor"
 
@@ -122,6 +128,18 @@ def test_a_minor_is_left_alone(monkeypatch) -> None:
 # --- not refuted: each is the twin of a refuted form on code that lacks the guard,
 
 KEPT = [
+    ("reader.py", "def read(url):\n    resp = _build_safe_opener().open(url, timeout=10)\n    return resp.read(65536)\n",
+     "`resp.read()` reads the entire response body with no size limit and no deadline.", "one-of-two-refuted"),
+    ("worker.py", "def run(query):\n    return pool.execute(query, timeout=15, check=True)\n",
+     "pool.execute runs with no timeout because no check exists.", "multi-absence-non-conjunction"),
+    ("worker.py", "def run(query):\n    return pool.execute(query, timeout=15, check=True)\n",
+     "pool.execute and helper.run execute with no timeout and no check.", "multi-absence-multi-subject"),
+    ("worker.py", "def run(query):\n    return pool.execute(query, timeout=15, check=False)\n",
+     "pool.execute runs with no timeout and no check.", "second-guard-off"),
+    ("retry.py", RETRY,
+     "run_with_retry stops after 9 attempts (range(1, 10)). Never validates the payload.", "quote-second-sentence"),
+    ("retry.py", "def retry(retries):\n    r = range\n    for i in r(1, retries + 1):\n        pass\n",
+     "run_with_retry stops after 9 attempts (range(1, 10)).", "range-aliased"),
     # 1. the call really has no timeout
     ("worker.py", "def run(query):\n    return pool.execute(query)\n",
      "`pool.execute` is invoked without a timeout. A stuck lock holder blocks the worker indefinitely.",

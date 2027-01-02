@@ -347,6 +347,7 @@ class _Quote(NamedTuple):
     open_at: int
     name: str
     ints: tuple[int, ...] | None  # None for `pass`: a body, not a call
+    close_at: int = 0
 
 
 def _quotes(low: str) -> list[_Quote]:
@@ -354,9 +355,10 @@ def _quotes(low: str) -> list[_Quote]:
     integers, or the one bare identifier that can only be a body, `pass`."""
     out: list[_Quote] = []
     for open_at, body in _paren_spans(low):
+        close_at = open_at + len(body) + 1
         text = body.strip()
         if text == "`pass`":
-            out.append(_Quote(open_at, "pass", None))
+            out.append(_Quote(open_at, "pass", None, close_at))
             continue
         m = _QUOTED_CALL_RE.fullmatch(text)
         if m:
@@ -364,7 +366,7 @@ def _quotes(low: str) -> list[_Quote]:
                 ints = tuple(int(n) for n in m.group(2).split(","))
             except ValueError:
                 continue  # more digits than int() reads: the message is untrusted text
-            out.append(_Quote(open_at, m.group(1), ints))
+            out.append(_Quote(open_at, m.group(1), ints, close_at))
     return out
 
 
@@ -375,6 +377,7 @@ class _Claim(NamedTuple):
     guard: str | None = None
     unbounded: bool = False
     quoted: tuple[int, ...] = ()
+    sole_quote: bool = False
 
 
 def _subjects(sentence: str, guard: str | None) -> list[str]:
@@ -388,11 +391,14 @@ def _subjects(sentence: str, guard: str | None) -> list[str]:
     return [n for n in dict.fromkeys(names) if n != guard]
 
 
-def _call_claim(sent: str, low: str, mark: re.Match[str], head: str | None) -> _Claim | None:
+def _call_claim(
+    sent: str, low: str, mark: re.Match[str], head: str | None, tail_end: int | None = None,
+) -> _Claim | None:
     subjects = _subjects(sent, head)
     if len(subjects) != 1:
         return None
-    tail = (low[mark.end(1):] if head is not None else low[mark.end():]).lstrip("`")
+    tail_start = mark.end(1) if head is not None else mark.end()
+    tail = low[tail_start:tail_end].lstrip("`")
     if _COMPOUND_TAIL_RE.match(tail):
         return None
     subject = subjects[0]
@@ -406,12 +412,37 @@ def _call_claim(sent: str, low: str, mark: re.Match[str], head: str | None) -> _
     return _Claim("call", sent, subject, guard=head, unbounded=unbounded)
 
 
-def _claim(message: str) -> _Claim | None:
-    """The one checkable claim a message makes, or None: none, several (one
-    refuted claim would not answer the others), or a hedged what-if."""
+def _multi_claims(
+    absences: list[tuple[str, str, re.Match[str], str | None]],
+) -> tuple[_Claim, ...]:
+    if len({sent for sent, _, _, _ in absences}) != 1 or _HEDGE_RE.search(absences[0][1]):
+        return ()
+    claims: list[_Claim] = []
+    for i, (sent, low, mark, head) in enumerate(absences):
+        tail_end = None
+        if i + 1 < len(absences):
+            next_start = absences[i + 1][2].start()
+            mark_end = mark.end(1) if head is not None else mark.end()
+            if not re.fullmatch(r"\s+(?:and|or)\s+|\s*,\s*(?:(?:and|or)\s+)?", low[mark_end:next_start]):
+                return ()
+            tail_end = mark_end
+        claim = _call_claim(sent, low, mark, head, tail_end)
+        if claim is None:
+            return ()
+        claims.append(claim)
+    return tuple(claims) if len({claim.subject for claim in claims}) == 1 else ()
+
+
+def _quote_ends_sentence(low: str, quote: _Quote) -> bool:
+    return not low[quote.close_at + 1:].strip(" .!?\t\n")
+
+
+def _claims(message: str) -> tuple[_Claim, ...]:
+    """Extract only claims whose subject and individual scope can be proven."""
     absences: list[tuple[str, str, re.Match[str], str | None]] = []
     quotes: list[tuple[str, str, _Quote]] = []
-    for sent in _sentences(message):
+    sents = _sentences(message)
+    for sent in sents:
         low = sent.lower()
         quotes += [(sent, low, q) for q in _quotes(low)]
         for m in _ABSENCE_RE.finditer(low):
@@ -419,22 +450,26 @@ def _claim(message: str) -> _Claim | None:
             one_word = head and (not m.group(2) or _NOT_A_HEAD_RE.match(m.group(2)))
             absences.append((sent, low, m, head if one_word else None))
     if not absences:
-        # a quoted call stands alone; `pass` explains an absence and needs one
         if quotes and quotes[0][2].ints is not None and not _HEDGE_RE.search(quotes[0][1]):
-            return _Claim("loop", quotes[0][0], quotes[0][2].name, quoted=quotes[0][2].ints)
-        return None
+            return (_Claim("loop", quotes[0][0], quotes[0][2].name, quoted=quotes[0][2].ints,
+                           sole_quote=(len(quotes) == 1 and len(sents) == 1
+                                       and _quote_ends_sentence(quotes[0][1], quotes[0][2]))),)
+        return ()
     if len(absences) > 1:
-        return None
+        return _multi_claims(absences) if not quotes else ()
     sent, low, mark, head = absences[0]
     if _HEDGE_RE.search(low):
-        return None
+        return ()
     explained = [q for s, _, q in quotes if s == sent and not low[mark.end():q.open_at].strip()]
     if len(quotes) != len(explained):
-        return None  # a quote that does not explain the absence is a second claim
+        return ()
+    claim: _Claim | None
     if explained:
         q = explained[0]
-        return _Claim("class", sent) if q.ints is None else _Claim("loop", sent, q.name, quoted=q.ints)
-    return _call_claim(sent, low, mark, head)
+        claim = _Claim("class", sent) if q.ints is None else _Claim("loop", sent, q.name, quoted=q.ints)
+    else:
+        claim = _call_claim(sent, low, mark, head)
+    return (claim,) if claim is not None else ()
 
 
 def _dotted(node: ast.AST) -> str | None:
@@ -616,14 +651,21 @@ def _prove_class(proof: _FileProof, sentence: str) -> str | None:
     return f"class overrides: {named[0]}"
 
 
-def _prove_loop(proof: _FileProof, name: str, quoted: tuple[int, ...]) -> str | None:
+def _prove_loop(
+    proof: _FileProof, name: str, quoted: tuple[int, ...], sole_quote: bool = False,
+) -> str | None:
     """The file's one loop over ``name`` runs a different number of times
     than the quoted call does, and the quoted call is nowhere in the file."""
     loops = proof.loops.get(name, [])
-    if len(loops) != 1 or loops[0] is None or loops[0] == quoted:
-        return None
     if any(_int_args(call) == quoted for call, _ in proof.sites.get(name, [])):
         return None  # the quote is real code somewhere: not a misquote
+    if len(loops) != 1 or loops[0] == quoted:
+        return None
+    if loops[0] is None:
+        sites = _sites(proof, name)
+        if sole_quote and sites is not None and len(sites) == 1:
+            return f"quoted call absent: {name}({', '.join(map(str, quoted))})"
+        return None
     extent = _extent(name, loops[0])
     if extent is None or extent == _extent(name, quoted):
         return None
@@ -635,7 +677,7 @@ def _prove(claim: _Claim, proof: _FileProof) -> str | None:
     if claim.form == "class":
         return _prove_class(proof, claim.sentence)
     if claim.form == "loop":
-        return _prove_loop(proof, claim.subject, claim.quoted)
+        return _prove_loop(proof, claim.subject, claim.quoted, claim.sole_quote)
     sites = _sites(proof, claim.subject)
     if not sites:
         return None
@@ -659,8 +701,8 @@ def _apply_source_contradiction_ceiling(findings: list[Finding], path_texts: dic
     for f in findings:
         if f.severity not in ("Critical", "Major"):
             continue
-        claim = _claim(f.message)
-        if claim is None:
+        claims = _claims(f.message)
+        if not claims:
             continue
         path_text = path_texts.get(f.path, "")
         if path_text not in proofs:
@@ -668,11 +710,12 @@ def _apply_source_contradiction_ceiling(findings: list[Finding], path_texts: dic
         proof = proofs[path_text]
         if proof is None:
             continue  # no complete new Python file for this path: nothing is proven
-        reason = _prove(claim, proof)
-        if reason:
+        reasons = [_prove(claim, proof) for claim in claims]
+        if all(reason is not None for reason in reasons):
             f.severity = "Minor"
             log.info("demoted finding->Minor (hunk contradicts claim, %s): %s:%s",
-                     reason, scrub.inline(f.path, 200), f.line)
+                     "; ".join(reason for reason in reasons if reason is not None),
+                     scrub.inline(f.path, 200), f.line)
 
 
 def _entropy(s: str) -> float:
