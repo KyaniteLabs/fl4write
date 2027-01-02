@@ -54,7 +54,7 @@ jobs:
         run: 'echo "gate evidence: uv cache restore outcome=${{ steps.uv-cache.outcome }} hit=${{ steps.uv-cache.outputs.cache-hit }} key=${{ steps.uv-cache.outputs.cache-matched-key }}"'
       - name: Install uv and pinned dev dependencies
         run: |
-          python3 -m pip install --no-cache-dir -q -c constraints/ci-tools.txt uv==0.11.22
+          python3 -m pip install --no-cache-dir -q -c constraints/ci-tools.txt uv==0.13.4
           uv pip install --system -c constraints/dev.txt -e ".[dev]"
       - name: Shellcheck runner and CI scripts
         shell: bash
@@ -123,7 +123,7 @@ jobs:
         run: 'echo "gate evidence: uv cache restore outcome=${{ steps.uv-cache.outcome }} hit=${{ steps.uv-cache.outputs.cache-hit }} key=${{ steps.uv-cache.outputs.cache-matched-key }}"'
       - name: Install uv and pinned dev dependencies
         run: |
-          python3 -m pip install --no-cache-dir -q -c constraints/ci-tools.txt uv==0.11.22
+          python3 -m pip install --no-cache-dir -q -c constraints/ci-tools.txt uv==0.13.4
           uv pip install --system -c constraints/dev.txt -e ".[dev]"
       - name: Unit tests, branch coverage ratchet, and doc-truth
         shell: bash
@@ -180,7 +180,7 @@ jobs:
       - name: Install uv, dev dependencies, and mutmut
         if: ${{ steps.check.outputs.run == 'true' }}
         run: |
-          python3 -m pip install --no-cache-dir -q -c constraints/ci-tools.txt uv==0.11.22
+          python3 -m pip install --no-cache-dir -q -c constraints/ci-tools.txt uv==0.13.4
           uv pip install --system -c constraints/dev.txt -e ".[dev]"
           uv pip install --system -q -c constraints/ci-tools.txt mutmut==3.8.1
       - name: Run diff-scoped security mutation gate
