@@ -49,9 +49,22 @@ LABEL_CORRECTIONS = [{
 }]
 
 # Determinism sample: FIXED case ids (never reordered/renamed without
-# invalidating comparability) — 2 defect + 1 clean, measured N>=5 times
-# each with FRESH calls (cache off: repeated samples are the measurement).
-DETERMINISM_SAMPLE = ["median-unsorted", "sql-string-concat", "clean-pagination"]
+# invalidating comparability) — 9 defect + 3 clean (>= 12 cases, G5), measured
+# N>=5 times each with FRESH calls (cache off: repeated samples are the measurement).
+DETERMINISM_SAMPLE = [
+    "median-unsorted",
+    "sql-string-concat",
+    "clean-pagination",
+    "off-by-one-boundary",
+    "hardcoded-token",
+    "file-never-closed",
+    "mutate-while-iterating",
+    "swallowed-error",
+    "path-join-escape",
+    "clean-median",
+    "clean-sql-params",
+    "clean-safe-path",
+]
 
 DEFECT_CASES = [
     {

@@ -1,0 +1,61 @@
+{
+  "schema": "fl4write.reliability-thresholds/v1",
+  "source": "docs/QUALITY-LOOP.md",
+  "cadence": {
+    "full": {
+      "runs": 5,
+      "min_determinism": 0.93,
+      "min_recall": 1.0,
+      "max_actionable_fp": 0.4
+    },
+    "quick": {
+      "runs": 3,
+      "min_determinism": 0.80,
+      "min_recall": 1.0,
+      "max_actionable_fp": 0.4
+    }
+  },
+  "sample_minimums": {
+    "planted_diff_cases": 10,
+    "determinism_cases": 12,
+    "clean_holdout_cases": 30
+  },
+  "staged_fp_bars": {
+    "ratified": false,
+    "active_stage": "T0",
+    "T0": {
+      "mode": "record_only"
+    },
+    "T1": {
+      "frozen_v2_max": 0.20,
+      "clean_holdout_max": 0.10,
+      "clean_critical_max": 0,
+      "independent_runs": 2
+    },
+    "T2": {
+      "frozen_v2_max": 0.10,
+      "clean_critical_max": 0
+    }
+  },
+  "fidelity_proposed_bars": {
+    "ratified": false,
+    "F_A": {
+      "min_pairs": 30,
+      "min_dropped_pairs": 20,
+      "max_false_call": 0.10,
+      "max_miss": 0.30
+    },
+    "F_B": {
+      "min_pairs": 60,
+      "max_false_call": 0.05,
+      "max_miss": 0.15,
+      "min_agreement": 0.93,
+      "min_agreement_pairs": 12,
+      "agreement_runs": 3
+    },
+    "F_C": {
+      "min_clean_days": 14,
+      "max_misfiled_issues": 0
+    }
+  }
+}

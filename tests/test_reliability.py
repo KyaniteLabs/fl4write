@@ -77,7 +77,8 @@ class TestCorpus:
         kinds = ["defect" if "defect_class" in corpus.case_by_id(cid) else "clean"
                  for cid in corpus.DETERMINISM_SAMPLE]
         assert "defect" in kinds and "clean" in kinds
-        assert len(corpus.DETERMINISM_SAMPLE) >= 3
+        assert len(corpus.DETERMINISM_SAMPLE) == len(set(corpus.DETERMINISM_SAMPLE))
+        assert len(corpus.DETERMINISM_SAMPLE) >= 12
 
     def test_diffs_are_realistic_and_groundable(self):
         from fl4write.analyzer import _diff_line_spans, _diff_path_texts
@@ -318,10 +319,10 @@ class TestRecallMetrics:
 
     def test_cadence_script_delegates_to_shared_trend_row(self):
         script = (Path(__file__).resolve().parents[1] / "tools/reliability-cadence.sh").read_text()
-        assert "from fl4write.reliability import trend_row" in script
-        assert "caught_any_cases" not in script
-        assert "fcntl.flock" in script
-        assert "MIN_DET=0.80" in script
+        for needle in ("from fl4write.reliability import trend_row", "fcntl.flock", "tools/reliability-thresholds.json",
+                       '--min-recall "$MIN_RECALL"', '--max-actionable-fp "$MAX_ACTIONABLE_FP"'):
+            assert needle in script
+        assert "caught_any_cases" not in script and "MIN_DET=0.80" not in script
 
     def test_cadence_script_preflights_env_before_state_capture(self):
         """Config env preflight names missing variables before any capture."""

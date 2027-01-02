@@ -19,10 +19,10 @@ set -euo pipefail
 REPO_HOME="${FL4WRITE_HOME:-$HOME/workspaces/fl4write}"
 OUT_BASE="$HOME/.fl4write/reliability"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-RUNS=5; MIN_DET=0.93; DRY_RUN_FILE=""; SERVING_HOST=""; SERVING_HOST_GIVEN=0
+LANE="full"; DRY_RUN_FILE=""; SERVING_HOST=""; SERVING_HOST_GIVEN=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --quick) RUNS=3; MIN_DET=0.80; shift ;;
+    --quick) LANE="quick"; shift ;;
     --dry-run)
       [ $# -ge 2 ] || { echo "ERROR: --dry-run requires a file path" >&2; exit 2; }
       DRY_RUN_FILE="$2"; shift 2 ;;
@@ -36,6 +36,44 @@ while [ $# -gt 0 ]; do
 done
 OUT_DIR="$OUT_BASE/run-$STAMP"
 mkdir -p "$OUT_DIR"
+
+# --- load thresholds from tools/reliability-thresholds.json (G4, fail closed) ---
+THRESHOLDS_FILE="${FL4WRITE_THRESHOLDS_FILE:-$REPO_HOME/tools/reliability-thresholds.json}"
+if ! _THR_EXPORTS=$(python3 - "$THRESHOLDS_FILE" "$LANE" <<'PY'
+import json, math, sys
+path, lane = sys.argv[1], sys.argv[2]
+try:
+    data = json.load(open(path, encoding="utf-8"))
+except (OSError, ValueError) as exc:
+    print(f"PREFLIGHT FAILED: cannot load thresholds {path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("schema") != "fl4write.reliability-thresholds/v1":
+    print(f"PREFLIGHT FAILED: unexpected thresholds schema in {path}", file=sys.stderr)
+    sys.exit(1)
+cfg = (data.get("cadence") or {}).get(lane)
+if not isinstance(cfg, dict):
+    print(f"PREFLIGHT FAILED: missing cadence.{lane} in {path}", file=sys.stderr)
+    sys.exit(1)
+runs = cfg.get("runs")
+if isinstance(runs, bool) or not isinstance(runs, int) or runs < 2:
+    print(f"PREFLIGHT FAILED: cadence.{lane}.runs must be an integer >= 2", file=sys.stderr)
+    sys.exit(1)
+vals = {}
+for key in ("min_determinism", "min_recall", "max_actionable_fp"):
+    v = cfg.get(key)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not (0.0 <= float(v) <= 1.0):
+        print(f"PREFLIGHT FAILED: cadence.{lane}.{key} must be a finite number in [0, 1]", file=sys.stderr)
+        sys.exit(1)
+    vals[key] = float(v)
+print(f"RUNS={runs}")
+print(f"MIN_DET={vals['min_determinism']}")
+print(f"MIN_RECALL={vals['min_recall']}")
+print(f"MAX_ACTIONABLE_FP={vals['max_actionable_fp']}")
+PY
+); then
+  exit 1
+fi
+eval "$_THR_EXPORTS"
 
 # --- endpoint: the CHAMPION route (configured via FL4WRITE_REL_ENDPOINT;
 # defaults to local loopback so no private/tailnet IP is committed).
@@ -136,7 +174,7 @@ python3 -m fl4write.reliability \
   --model "${FL4WRITE_REL_MODEL:-Qwen3.8-27B}" \
   --key-env "" --temperature 0.0 --max-tokens 4000 \
   --runs "$RUNS" \
-  --min-determinism "$MIN_DET" --min-recall 1.0 --max-actionable-fp 0.4 \
+  --min-determinism "$MIN_DET" --min-recall "$MIN_RECALL" --max-actionable-fp "$MAX_ACTIONABLE_FP" \
   --out "$OUT_DIR" > "$OUT_DIR/run.log" 2>&1
 
 # --- CAPTURE SERVING STATE AFTER measurement ---
